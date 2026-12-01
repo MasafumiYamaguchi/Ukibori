@@ -6,8 +6,8 @@ import { lightScene, computeNormals, shadeHeightField, directLightContributionCh
 import { createScene } from "./scene";
 import type { Scene, SurfaceNode } from "./scene";
 import { composeCasterHeightField, composeSdfHeightField } from "./geometry";
-import { computeVisibility } from "./shadow";
-import { reconstructVisibility, refineHardEdgeVisibility } from "./shadow-reconstruct";
+import { computeDecimatedVisibility, computeVisibility } from "./shadow";
+import { reconstructVisibility, refineHardEdgeVisibility, upsampleVisibility } from "./shadow-reconstruct";
 import { brdfDirect } from "./brdf";
 
 function heightFrom(values: number[][], width: number, height: number): HostBuffer {
@@ -491,7 +491,7 @@ describe("#43 lightScene reconstruction consumption (CPU oracle semantics)", () 
     // reconstructed field (reconstruction consumed, not discarded)
     const softScene = sceneWith(0.2);
     const soft = lightScene(softScene, {
-      shadow: { samples: 8, reconstruction: { enabled: true, radius: 2 } },
+      shadow: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 2 } },
     });
     const softRaw = rawFor(softScene);
     const recon = reconstructVisibility(
@@ -551,7 +551,7 @@ describe("#43 lightScene reconstruction consumption (CPU oracle semantics)", () 
 
     // disabled: visibility stays the raw field of the same soft scene
     const disabled = lightScene(softScene, {
-      shadow: { samples: 8, reconstruction: { enabled: false } },
+      shadow: { samples: 8, resolution: "full", reconstruction: { enabled: false } },
     });
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
@@ -564,7 +564,7 @@ describe("#43 lightScene reconstruction consumption (CPU oracle semantics)", () 
       [softScene, softRaw.raw, 8],
     ] as const) {
       const radiusZero = lightScene(scene, {
-        shadow: { samples, reconstruction: { enabled: true, radius: 0 } },
+        shadow: { samples, resolution: "full", reconstruction: { enabled: true, radius: 0 } },
       });
       for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
@@ -572,6 +572,61 @@ describe("#43 lightScene reconstruction consumption (CPU oracle semantics)", () 
         }
       }
     }
+  });
+});
+
+describe("lightScene half-resolution soft shadows", () => {
+  const slab = {
+    id: "slab",
+    position: { x: 10, y: 8 },
+    size: { x: 12, y: 12 },
+    elevation: 2,
+    thickness: 4,
+    shape: { kind: "roundedRect", radius: 0 } as const,
+    profile: { kind: "flat" } as const,
+    material: "silicone",
+    castsShadow: true,
+    receivesShadow: true,
+  } satisfies SurfaceNode;
+  const scene = createScene({
+    width: 47,
+    height: 45,
+    surfaces: [slab],
+    light: { direction: { x: -0.6, y: -0.4, z: 0.8 }, intensity: 1, angularRadius: 0.2 },
+  });
+
+  it("consumes the upsampled half-resolution raster by default, even with reconstruction disabled", () => {
+    const composed = composeSdfHeightField(scene);
+    const low = computeDecimatedVisibility(
+      scene,
+      composed.height,
+      { objectId: composed.objectId, casterHeight: composed.height },
+      2,
+    );
+    expect(low.spec.width).toBe(24);
+    expect(low.spec.height).toBe(23);
+    for (const reconstruction of [undefined, { enabled: false }, { radius: 4 }] as const) {
+      const lit = lightScene(scene, { shadow: { reconstruction } });
+      const expected = upsampleVisibility(
+        low,
+        composed.height,
+        { objectId: composed.objectId },
+        reconstruction,
+      );
+      expect(lit.visibility!.spec.width).toBe(47);
+      expect(lit.visibility!.spec.height).toBe(45);
+      expect(Array.from(lit.visibility!.data)).toEqual(Array.from(expected.data));
+    }
+  });
+
+  it("keeps hard shadows at full resolution regardless of the resolution option", () => {
+    const hardScene = { ...scene, light: { ...scene.light, angularRadius: 0 } };
+    const half = lightScene(hardScene, { shadow: { resolution: "half" } });
+    const full = lightScene(hardScene, { shadow: { resolution: "full" } });
+    expect(Array.from(half.color.data)).toEqual(Array.from(full.color.data));
+    const single = lightScene(scene, { shadow: { samples: 1 } });
+    const singleFull = lightScene(scene, { shadow: { samples: 1, resolution: "full" } });
+    expect(Array.from(single.color.data)).toEqual(Array.from(singleFull.color.data));
   });
 });
 

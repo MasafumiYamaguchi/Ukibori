@@ -162,7 +162,15 @@ import { WGSL_SCENE_BASE } from "./wgsl";
  * | 80     | 4    | angularRadius    | #41 light angular radius in radians   |
  * |        |      | (f32)            | (0 = hard path)                       |
  * | 84     | 4    | sampleCount (u32)| #41 area-light samples (1 = hard path)|
- * | 88     | 8    | _pad3 (vec2<f32>)| 0 (alignment)                         |
+ * | 88     | 4    | decimation (u32) | output raster decimation: 1 = one     |
+ * |        |      |                  | output texel per render texel, 2 =    |
+ * |        |      |                  | half-resolution soft raster (output   |
+ * |        |      |                  | texel (ox, oy) marches render texel   |
+ * |        |      |                  | (2ox, 2oy))                           |
+ * | 92     | 4    | outWidth (u32)   | output raster width                   |
+ * |        |      |                  | = ceil(width / decimation); the       |
+ * |        |      |                  | output height is ceil(height /        |
+ * |        |      |                  | decimation), derived in the shader    |
  * | 96..   | 2048 | sampleDirs       | #43 KERNEL_VARIANTS x MAX_SAMPLES     |
  * |        |      | (array<vec4<f32>>,| packed cone directions; variant v's   |
  * |        |      | 128 entries)     | sample s lives at index v*16 + s.     |
@@ -178,10 +186,15 @@ import { WGSL_SCENE_BASE } from "./wgsl";
  *
  * ## Output layout
  *
- * One tightly packed row-major scalar f32 per texel — `4 * width * height`
- * logical bytes; texel `(tx, ty)` lives at array index
- * `ty * width + tx`. Production usage is `STORAGE | COPY_SRC | COPY_DST`,
- * never mapped.
+ * One tightly packed row-major scalar f32 per OUTPUT texel —
+ * `4 * outWidth * outHeight` logical bytes; output texel `(ox, oy)` lives at
+ * array index `oy * outWidth + ox` and holds the visibility of render texel
+ * `(ox * decimation, oy * decimation)`. With decimation 1 this is the
+ * historical render-extent field. `yOffset`/`regionEnd` index OUTPUT texels.
+ * Every input (heights, ownership, kernel variant, bilinear sampling, bounds,
+ * tile bounds) stays in RENDER texels, so a decimated texel's value is
+ * exactly the full-resolution value of its render texel. Production usage is
+ * `STORAGE | COPY_SRC | COPY_DST`, never mapped.
  */
 
 /** Dispatch workgroup size for the shadow pass (documented, injected into WGSL). */
@@ -272,7 +285,8 @@ struct ShadowPassParams {
   regionEnd: u32,       // 76 #32 exclusive region end (== texelCount full)
   angularRadius: f32,   // 80 #41 light angular radius in radians (0 = hard)
   sampleCount: u32,     // 84 #41 area-light samples (1 = hard path)
-  _pad3: vec2<f32>,     // 88..95
+  decimation: u32,      // 88 output raster decimation (1 full, 2 half)
+  outWidth: u32,        // 92 output raster width = ceil(width / decimation)
   // #43 host-computed cone directions around lightDirection for EVERY kernel
   // variant (identical f32 components to the CPU oracle's per-variant
   // arrays; variant v's sample s lives at index v * SHADOW_MAX_SAMPLES + s).
@@ -774,20 +788,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // regionEnd alone) to stop the tail workgroup's padded invocations, which
   // lie inside the buffer but past the band end, so they can never write a
   // retained texel outside the band.
+  // g indexes the OUTPUT raster; with decimation 1 it is the render texel.
   let g = gid.x + params.yOffset;
-  let texelCount = params.width * params.height;
+  let outHeight = (params.height - 1u) / params.decimation + 1u;
+  let texelCount = params.outWidth * outHeight;
   if (g >= texelCount) {
     return; // in-shader bounds guard
   }
   if (params.regionEnd != 0u && g >= params.regionEnd) {
     return; // #32 region-bound guard (padding-safe; never active on a full frame)
   }
+  // Half-resolution soft raster: output texel (ox, oy) marches the render
+  // texel (ox * decimation, oy * decimation) with every render-texel input
+  // unchanged (receiver height, ownership, kernel variant), so its value is
+  // exactly that texel's full-resolution value.
+  let tx = (g % params.outWidth) * params.decimation;
+  let ty = (g / params.outWidth) * params.decimation;
+  let src = ty * params.width + tx;
   // Receiver rules (#17/#18/#27): NO_OWNER (base plane) RECEIVES shadows; a
   // valid owner whose FLAG_RECEIVES_SHADOW bit is clear returns 1.0 before
   // marching; an invalid owner follows the CPU defensive behavior and is
   // treated as receiving (the host validates owner < surfaceCount, so this
   // guard is defensive only).
-  let owner = objectId[g];
+  let owner = objectId[src];
   var receives = true;
   if (owner != NO_OWNER && owner < params.surfaceCount) {
     receives = (surfaces[owner].flags & FLAG_RECEIVES_SHADOW) != 0u;
@@ -801,11 +824,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     outVisibility[g] = 1.0;
     return;
   }
-  let tx = g % params.width;
-  let ty = g / params.width;
   let px = (f32(tx) + 0.5) / params.dpr;
   let py = (f32(ty) + 0.5) / params.dpr;
-  let rz0 = inHeight[g];
+  let rz0 = inHeight[src];
   // #41 hard/soft selection: with a degenerate cone (angularRadius 0 or a
   // single sample) the historical single-ray path runs and writes exactly
   // {1.0, 0.0}; otherwise each cone sample direction marches the same loop

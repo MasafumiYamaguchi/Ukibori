@@ -4,7 +4,8 @@
  *
  *     ShadowPass (rawVisibility, exact sampled k/n)
  *     -> ShadowReconstructionPass (mode 0: soft value-bilateral penumbra
- *        reconstruction | mode 1: hard ring-rule binomial edge refinement)
+ *        reconstruction | mode 1: hard ring-rule binomial edge refinement |
+ *        mode 2: edge-aware upsample of the half-resolution soft raster)
  *     -> reconstructedVisibility (the DISPLAY field)
  *     -> LightingPass / PresentationPass
  *
@@ -78,6 +79,30 @@
  * stays available verbatim as the oracle/debug source (pass snapshot +
  * the `enabled: false` bypass).
  *
+ * ### Mode 2 — upsample (half-resolution soft path)
+ *
+ * `inRawVisibility` is the `lowWidth x lowHeight` half-resolution raw raster
+ * (`ceil(width / 2) x ceil(height / 2)`; low texel (lx, ly) is the raw value
+ * of render texel (2lx, 2ly), its REPRESENTATIVE); every other binding and
+ * the output stay at the render extent. For render texel (tx, ty) the kernel
+ * walks the `(2r+1)^2` low texels around (tx >> 1, ty >> 1)
+ * (`r = upsampleRadius`, clamped at the raster edges) in row-major order:
+ *
+ * - gates at the representative texel against the center render texel:
+ *   same owner and `|Hc - Hrep| <= heightGate` (the soft mode's rules);
+ * - integer tent weight `(S - |2lx - tx|) * (S - |2ly - ty|)`, `S = 2r + 2`
+ *   (every tap positive; sums of the dyadic raw values are exact in f32);
+ * - pass 1 forms the tent-weighted sums of three relaxation stages
+ *   (owner + height gate, owner only, ungated) and picks the first stage with
+ *   any tap — parts narrower than the 2-texel tap spacing borrow from their
+ *   own surface across the height gate before borrowing from any neighbor;
+ * - pass 2 re-walks that stage's taps with the value weight
+ *   `exp(-(v - mean)^2 / (2 valueSigma^2))` against the stage mean;
+ * - output `sum(w v) / sum(w)` clamped into [0, 1].
+ *
+ * The CPU oracle is `upsampleVisibility`; parity uses the soft mode's
+ * documented tolerance.
+ *
  * ## Region dispatch / halo (#32/#43/#53)
  *
  * The pass supports the shared band dispatch (`yOffset`/`regionEnd`, same
@@ -89,7 +114,12 @@
  * planner's shadow halo proves unchanged. Reads never consult the
  * reconstruction output itself, so no cross-band feedback can occur.
  *
- * ## ReconstructionParams — 32 bytes, align 16, little-endian host packing
+ * Mode 2 reads LOW-resolution rows: the pipeline maps the render band to
+ * the low rows `floor(y0 / 2) .. floor(y1 / 2)` the shadow pass recomputed,
+ * and writes every render row whose window reaches them,
+ * `2 * (floor(y0 / 2) - r) .. 2 * (floor(y1 / 2) + r) + 1` (clipped).
+ *
+ * ## ReconstructionParams — 48 bytes, align 16, little-endian host packing
  *
  * | offset | size | field            | meaning                                |
  * |--------|------|------------------|----------------------------------------|
@@ -105,6 +135,12 @@
  * | 24     | 4    | valueSigma (f32) | #53 value-bilateral sigma (visibility  |
  * |        |      |                  | units; soft mode only)                 |
  * | 28     | 4    | mode (u32)       | 0 = soft bilateral, 1 = hard refinement|
+ * |        |      |                  | 2 = half-resolution upsample           |
+ * | 32     | 4    | lowWidth (u32)   | mode 2 raw raster width (else width)   |
+ * | 36     | 4    | lowHeight (u32)  | mode 2 raw raster height (else height) |
+ * | 40     | 4    | upsampleRadius   | mode 2 tap radius in LOW texels (>= 1; |
+ * |        |      | (u32)            | `upsampleTapRadius`); 0 otherwise      |
+ * | 44     | 4    | _pad (u32)       | 0                                      |
  *
  * All offsets are pinned by `reconstruction-pass.ts` (host) and by the Node
  * contract tests.
@@ -114,7 +150,7 @@
 export const RECONSTRUCTION_WORKGROUP_SIZE = 64;
 
 /** ReconstructionParams uniform byte length (16-byte aligned). */
-export const RECONSTRUCTION_PARAMS_BYTE_LENGTH = 32;
+export const RECONSTRUCTION_PARAMS_BYTE_LENGTH = 48;
 
 /**
  * #53 reconstruction mode selectors (packed into `ReconstructionParams.mode`).
@@ -123,12 +159,17 @@ export const RECONSTRUCTION_PARAMS_BYTE_LENGTH = 32;
  */
 export const RECONSTRUCTION_MODE_SOFT = 0;
 export const RECONSTRUCTION_MODE_HARD = 1;
+/**
+ * Mode 2 = edge-aware upsample of the half-resolution soft raw raster to the
+ * render extent (`upsampleVisibility` is the CPU oracle).
+ */
+export const RECONSTRUCTION_MODE_UPSAMPLE = 2;
 
 /** Logical output bytes per render texel: one tightly packed f32 scalar. */
 export const RECONSTRUCTION_OUTPUT_BYTES_PER_TEXEL = 4;
 
 export const RECONSTRUCTION_PASS_WGSL = /* wgsl */ `
-// #43/#53 reconstruction pass params (32 bytes, align 16; offsets pinned by
+// #43/#53 reconstruction pass params (48 bytes, align 16; offsets pinned by
 // reconstruction-pass.ts)
 struct ReconstructionParams {
   width: u32,          //  0 render width (texels)
@@ -139,7 +180,12 @@ struct ReconstructionParams {
   regionEnd: u32,      // 16 exclusive region end (0 = full-frame sentinel)
   heightGate: f32,     // 20 scene-unit height-discontinuity gate
   valueSigma: f32,     // 24 #53 value-bilateral sigma (visibility units)
-  mode: u32,           // 28 0 = soft bilateral, 1 = hard ring-binomial
+  mode: u32,           // 28 0 = soft bilateral, 1 = hard ring-binomial,
+                       //    2 = half-resolution upsample
+  lowWidth: u32,       // 32 mode 2 raw raster width (ceil(width / 2))
+  lowHeight: u32,      // 36 mode 2 raw raster height (ceil(height / 2))
+  upsampleRadius: u32, // 40 mode 2 tap radius in low texels (>= 1)
+  _pad: u32,           // 44
 }                      // size ${RECONSTRUCTION_PARAMS_BYTE_LENGTH}, align 16
 
 // The dispatch workgroup size, injected from the host constant above (the
@@ -157,7 +203,8 @@ const RING_EDGE_MIN_ARC: i32 = 3;
 const NO_OWNER: u32 = 0xffffffffu;
 
 @group(0) @binding(0) var<uniform> params: ReconstructionParams;
-// Exact #41 raw visibility field (read-only; NEVER written here).
+// Exact #41 raw visibility field (read-only; NEVER written here). Mode 2:
+// the half-resolution raw raster (lowWidth x lowHeight).
 @group(0) @binding(1) var<storage, read> inRawVisibility: array<f32>;
 // Full visible height field (edge-guidance input; soft mode only).
 @group(0) @binding(2) var<storage, read> inHeight: array<f32>;
@@ -196,6 +243,90 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let tx = g % params.width;
   let ty = g / params.width;
+
+  if (params.mode == 2u) {
+    // ---- HALF-RESOLUTION UPSAMPLE (mirrors upsampleVisibility) ----
+    let centerH = inHeight[g];
+    let centerOwner = objectId[g];
+    let cx = i32(tx >> 1u);
+    let cy = i32(ty >> 1u);
+    let r = i32(params.upsampleRadius);
+    let support = 2 * r + 2;
+    let lowMaxX = i32(params.lowWidth) - 1;
+    let lowMaxY = i32(params.lowHeight) - 1;
+    // Pass 1: exact tent-weighted sums for the three relaxation stages
+    // (0 = owner + height gate, 1 = owner only, 2 = ungated).
+    var sumGated = 0.0;
+    var wGated = 0.0;
+    var sumOwner = 0.0;
+    var wOwner = 0.0;
+    var sumAll = 0.0;
+    var wAll = 0.0;
+    for (var dy = -r; dy <= r; dy += 1) {
+      let ly = clamp(cy + dy, 0, lowMaxY);
+      let ry = 2 * ly;
+      let wy = support - abs(ry - i32(ty));
+      for (var dx = -r; dx <= r; dx += 1) {
+        let lx = clamp(cx + dx, 0, lowMaxX);
+        let rx = 2 * lx;
+        let ws = f32((support - abs(rx - i32(tx))) * wy);
+        let v = inRawVisibility[u32(ly) * params.lowWidth + u32(lx)];
+        sumAll = sumAll + ws * v;
+        wAll = wAll + ws;
+        let rg = u32(ry) * params.width + u32(rx);
+        if (objectId[rg] != centerOwner) {
+          continue;
+        }
+        sumOwner = sumOwner + ws * v;
+        wOwner = wOwner + ws;
+        if (abs(centerH - inHeight[rg]) > params.heightGate) {
+          continue;
+        }
+        sumGated = sumGated + ws * v;
+        wGated = wGated + ws;
+      }
+    }
+    var stage = 2u;
+    var base = sumAll / wAll;
+    if (wGated > 0.0) {
+      stage = 0u;
+      base = sumGated / wGated;
+    } else if (wOwner > 0.0) {
+      stage = 1u;
+      base = sumOwner / wOwner;
+    }
+    // Pass 2: the selected stage's taps, value-weighted against its mean.
+    let twoSigma2Up = 2.0 * params.valueSigma * params.valueSigma;
+    var sumUp = 0.0;
+    var wsumUp = 0.0;
+    for (var dy = -r; dy <= r; dy += 1) {
+      let ly = clamp(cy + dy, 0, lowMaxY);
+      let ry = 2 * ly;
+      let wy = support - abs(ry - i32(ty));
+      for (var dx = -r; dx <= r; dx += 1) {
+        let lx = clamp(cx + dx, 0, lowMaxX);
+        let rx = 2 * lx;
+        let rg = u32(ry) * params.width + u32(rx);
+        if (stage < 2u && objectId[rg] != centerOwner) {
+          continue;
+        }
+        if (stage == 0u && abs(centerH - inHeight[rg]) > params.heightGate) {
+          continue;
+        }
+        let ws = f32((support - abs(rx - i32(tx))) * wy);
+        let v = inRawVisibility[u32(ly) * params.lowWidth + u32(lx)];
+        let dv = v - base;
+        let w = ws * exp(-(dv * dv) / twoSigma2Up);
+        sumUp = sumUp + w * v;
+        wsumUp = wsumUp + w;
+      }
+    }
+    // Every selected tap has an integer tent weight >= 1 and |dv| <= 1, so
+    // wsumUp >= exp(-8) > 0; the select only keeps the quotient total.
+    let visUp = select(sumUp / wsumUp, base, wsumUp <= 0.0);
+    outReconstructed[g] = clamp(visUp, 0.0, 1.0);
+    return;
+  }
 
   if (params.mode == 1u) {
     // ---- #53 HARD MODE: ring-rule binomial edge refinement ----

@@ -6,9 +6,7 @@ import { grainRoughness, sanitizeGrain } from "./grain";
 import { HostBuffer } from "./buffer";
 import { F32_MAX, clamp, saturatingAdd, saturatingMulF32 } from "./math";
 import { composeCasterHeightField, composeSdfHeightField } from "./geometry";
-import { computeVisibility } from "./shadow";
-import { reconstructVisibility, refineHardEdgeVisibility, sanitizeReconstructionOptions } from "./shadow-reconstruct";
-import { sanitizeAngularRadius, sanitizeShadowSamples } from "./shadow-sampling";
+import { computeDisplayVisibility } from "./shadow-display";
 import { brdfDirect } from "./brdf";
 import type { BrdfResult } from "./brdf";
 import {
@@ -381,31 +379,17 @@ export function lightScene(scene: Scene, options: LightingOptions = {}): Lightin
   const composed = composeSdfHeightField(scene);
   const needsCasterField = scene.surfaces.some((s) => !s.castsShadow);
   const shadowOptions = options.shadow ?? {};
-  const visibility = computeVisibility(scene, composed.height, {
+  // #43/#53 + half-resolution soft shadows: the shared CPU display chain
+  // (`computeDisplayVisibility`) takes exactly the GPU pipeline's branch —
+  // soft + half -> decimated raw march + mandatory upsample; otherwise the
+  // full-resolution raw field, then the soft value-bilateral reconstruction
+  // (soft) or the hard ring-rule refinement (hard), or the raw field when
+  // reconstruction is disabled.
+  const displayVisibility = computeDisplayVisibility(scene, composed.height, {
     ...shadowOptions,
     objectId: composed.objectId,
     casterHeight: needsCasterField ? composeCasterHeightField(scene) : undefined,
-  });
-  // #43/#53 display-field reconstruction of the RAW visibility field.
-  // SOFT path (area light active): the value-bilateral penumbra
-  // reconstruction. HARD path (#53): the ring-rule binomial edge refinement
-  // (a pure display postprocess —the raw {0,1} bytes stay the oracle; the
-  // refined field is what lighting/presentation consume). A disabled
-  // reconstruction option bypasses BOTH (the raw field flows through, the
-  // historical presentation bytes).
-  const softActive =
-    sanitizeAngularRadius(
-      typeof scene.light.angularRadius === "number" ? scene.light.angularRadius : undefined,
-    ) > 0 && sanitizeShadowSamples(shadowOptions.samples) > 1;
-  const reconstruction = sanitizeReconstructionOptions(shadowOptions.reconstruction);
-  const reconstructionActive = reconstruction.enabled && reconstruction.radiusTexels > 0;
-  const displayVisibility = !reconstructionActive
-    ? visibility
-    : softActive
-      ? reconstructVisibility(visibility, composed.height, {
-          objectId: composed.objectId,
-        }, shadowOptions.reconstruction)
-      : refineHardEdgeVisibility(visibility);
+  }).display;
   return shadeHeightField(
     scene,
     { height: composed.height, objectId: composed.objectId, visibility: displayVisibility },

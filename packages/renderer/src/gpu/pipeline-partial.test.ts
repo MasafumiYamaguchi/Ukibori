@@ -327,19 +327,19 @@ function uniformWrites(device: MockFullDevice) {
     // #43: 2144 bytes — 96 scalar/pad bytes + 8 kernel variants x 16 packed
     // vec4 cone directions
     shadow: all.filter((w) => w.bytes.byteLength === 96 + 8 * 16 * 16),
-    // #43/#53 reconstruction: 32 bytes, width 100 at 0, height 200 at 4, the
+    // #43/#53 reconstruction: 48 bytes, width 100 at 0, height 200 at 4, the
     // f32 height gate 0.5 at 20, the #53 value sigma 0.25 at 24 and the
-    // #53 kernel mode (0 soft / 1 hard) at 28 (distinct from the 32-byte
-    // presentation uniform whose shadowAlphaByte sits at 20; the normal
-    // uniform carries the render width at 12 instead)
+    // kernel mode (0 soft / 1 hard / 2 upsample) at 28 (distinct from the
+    // 48-byte lighting uniform, whose f32 ambient sits at 0 and workgroup
+    // size at 4)
     reconstruction: all.filter(
       (w) =>
-        w.bytes.byteLength === 32 &&
+        w.bytes.byteLength === 48 &&
         view(w).getUint32(0, true) === RENDER_WIDTH &&
         view(w).getUint32(4, true) === RENDER_HEIGHT &&
         view(w).getFloat32(20, true) === Math.fround(0.5) &&
         view(w).getFloat32(24, true) === Math.fround(0.25) &&
-        (view(w).getUint32(28, true) === 0 || view(w).getUint32(28, true) === 1),
+        view(w).getUint32(28, true) <= 2,
     ),
     // 48 bytes with the ambient f32 at 0 and workgroupSize 64 at 4
     lighting: all.filter(
@@ -791,6 +791,7 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
   const SOFT_RECON_SHADOW = {
     ...BOUNDED_SHADOW,
     samples: 8 as const,
+    resolution: "full" as const,
     reconstruction: { enabled: true, radius: 2 },
   };
   const RADIUS_TEXELS = 2;
@@ -857,7 +858,12 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
 
   it("keeps the historical band for normal/lighting on a partial frame when reconstruction is disabled", () => {
     const { device, pipeline } = setup();
-    const shadowOptions = { ...BOUNDED_SHADOW, samples: 8 as const, reconstruction: { enabled: false } };
+    const shadowOptions = {
+      ...BOUNDED_SHADOW,
+      samples: 8 as const,
+      resolution: "full" as const,
+      reconstruction: { enabled: false },
+    };
     const renderDisabled = (scene: Scene) =>
       pipeline.render({ scene, dpr: 1, shadowOptions, tileSize: 32 });
     renderDisabled(softTallScene());
@@ -879,6 +885,83 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
     expect(lightingView.getUint32(12, true)).toBe((y1 + 1) * RENDER_WIDTH);
     // no reconstruction pass was dispatched
     expect(uniforms.reconstruction).toHaveLength(0);
+  });
+});
+
+describe("GpuScenePipeline — half-resolution soft shadows on partial frames", () => {
+  function softTallScene(): Scene {
+    return createScene({
+      ...TALL_SCENE,
+      light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
+    });
+  }
+  function moved(): Scene {
+    return createScene({
+      ...TALL_SCENE,
+      light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
+      surfaces: [
+        { ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } },
+        TALL_SCENE.surfaces![1]!,
+        TALL_SCENE.surfaces![2]!,
+      ],
+    });
+  }
+
+  for (const [label, reconstruction, tapRadius] of [
+    ["default radius", { enabled: true, radius: 2 }, 1],
+    ["radius 4", { enabled: true, radius: 4 }, 2],
+    ["reconstruction disabled", { enabled: false }, 1],
+  ] as const) {
+    it(`maps the render band to low rows and expands the upsample halo (${label})`, () => {
+      const { device, pipeline } = setup();
+      const shadowOptions = { ...BOUNDED_SHADOW, reconstruction };
+      pipeline.render({ scene: softTallScene(), dpr: 1, shadowOptions, tileSize: 32 });
+      const stats = pipeline.render({ scene: moved(), dpr: 1, shadowOptions, tileSize: 32 });
+      expect(stats.planning.mode).toBe("partial");
+      expect(stats.reconstructionActive).toBe(true);
+      const snapshot = pipeline.getSnapshot();
+      expect(snapshot.shadowPass.decimation).toBe(2);
+      expect(snapshot.reconstructionPass!.lastDispatch.mode).toBe(2);
+      const { y0, y1 } = stats.planning.band!;
+      const lowWidth = Math.ceil(RENDER_WIDTH / 2);
+      const lowY0 = Math.floor(y0 / 2);
+      const lowY1 = Math.floor(y1 / 2);
+      const uniforms = uniformWrites(device);
+      // the shadow pass marches the low rows covering the render band
+      const shadowView = new DataView(uniforms.shadow.at(-1)!.bytes.buffer);
+      expect(shadowView.getUint32(72, true)).toBe(lowY0 * lowWidth);
+      expect(shadowView.getUint32(76, true)).toBe((lowY1 + 1) * lowWidth);
+      // every render row whose upsample window reaches a recomputed low row
+      // is rewritten, and normal/lighting follow that band
+      const haloY0 = Math.max(0, 2 * (lowY0 - tapRadius));
+      const haloY1 = Math.min(RENDER_HEIGHT - 1, 2 * (lowY1 + tapRadius) + 1);
+      expect(haloY0).toBeLessThanOrEqual(y0);
+      expect(haloY1).toBeGreaterThanOrEqual(y1);
+      const reconView = new DataView(uniforms.reconstruction.at(-1)!.bytes.buffer);
+      expect(reconView.getUint32(28, true)).toBe(2);
+      expect(reconView.getUint32(12, true)).toBe(haloY0 * RENDER_WIDTH);
+      expect(reconView.getUint32(16, true)).toBe((haloY1 + 1) * RENDER_WIDTH);
+      const normalView = new DataView(uniforms.normal.at(-1)!.bytes.buffer);
+      expect(normalView.getUint32(24, true)).toBe(haloY0 * RENDER_WIDTH);
+      expect(normalView.getUint32(28, true)).toBe((haloY1 + 1) * RENDER_WIDTH);
+      const lightingView = new DataView(uniforms.lighting.at(-1)!.bytes.buffer);
+      expect(lightingView.getUint32(8, true)).toBe(haloY0 * RENDER_WIDTH);
+      expect(lightingView.getUint32(12, true)).toBe((haloY1 + 1) * RENDER_WIDTH);
+    });
+  }
+
+  it("geometry + resolution change plans full (option-change-with-scene)", () => {
+    const { pipeline } = setup();
+    pipeline.render({ scene: softTallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    const stats = pipeline.render({
+      scene: moved(),
+      dpr: 1,
+      shadowOptions: { ...BOUNDED_SHADOW, resolution: "full" },
+      tileSize: 32,
+    });
+    expect(stats.invalidation.reasons).toContain("shadow-options");
+    expect(stats.planning.mode).toBe("full");
+    expect(stats.planning.reason).toBe("option-change-with-scene");
   });
 });
 
@@ -948,7 +1031,12 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
       light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
       surfaces: [{ ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } }, TALL_SCENE.surfaces![1]!, TALL_SCENE.surfaces![2]!],
     });
-    const disabledOpts = { ...BOUNDED_SHADOW, samples: 8 as const, reconstruction: { enabled: false } };
+    const disabledOpts = {
+      ...BOUNDED_SHADOW,
+      samples: 8 as const,
+      resolution: "full" as const,
+      reconstruction: { enabled: false },
+    };
     const stats = pipeline.render({ scene: moved, dpr: 1, shadowOptions: disabledOpts, tileSize: 32 });
     expect(stats.invalidation.reasons).toContain("scene");
     expect(stats.invalidation.reasons).toContain("reconstruction-options");

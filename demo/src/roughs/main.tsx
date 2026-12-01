@@ -153,7 +153,7 @@ function Sundial() {
       {profile.hud}
       <Ukibori backend={backend} {...profile.props} materials={materials} light={light} intensity={2.6}
         environment={{ intensity: 0.5 }} angularRadius={0.03}
-        shadow={{ samples: 8, maxDistance: 420, reconstruction: { enabled: true } }}
+        shadow={{ maxDistance: 420, reconstruction: { enabled: true } }}
         compositing={{ finish: finish({ radius: 8, intensity: 0.7 }) }}
         basePlaneColor="#e6e0d6" margin={0} className="stage" style={{ background: "#e6e0d6" }}>
         <p className="kicker">UKIBORI — 2.5D PHYSICAL UI FOR REACT</p>
@@ -290,7 +290,7 @@ function Night() {
       {profile.hud}
       <Ukibori backend={backend} {...profile.props} materials={materials} light={light} lightPosition={position} intensity={1.9}
         environment={{ intensity: 0.6, specularIntensity: 0.12 }} angularRadius={0.018}
-        shadow={{ samples: 8, maxDistance: 320, reconstruction: { enabled: true } }}
+        shadow={{ maxDistance: 320, reconstruction: { enabled: true } }}
         compositing={{ finish: finish({ radius: 10, intensity: 0.9 }),
           emissive: { illumination: { intensity: 0.12, radius: 20 }, bloom: { intensity: 0.25, radius: 8, threshold: 1 }, quality: 4 } }}
         basePlaneColor="#bcc0c6" margin={0} className="stage" style={{ background: "#bcc0c6" }}>

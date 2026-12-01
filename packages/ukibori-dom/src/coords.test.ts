@@ -103,6 +103,12 @@ describe("scaleShadowOptions", () => {
     });
   });
 
+  it("forwards resolution unscaled and only when specified", () => {
+    expect(scaleShadowOptions({ resolution: "full" }, 2).resolution).toBe("full");
+    expect(scaleShadowOptions({ resolution: "half" }, 3).resolution).toBe("half");
+    expect("resolution" in scaleShadowOptions({}, 2)).toBe(false);
+  });
+
   it("omits maxDistance when not configured (renderer derives it from the scaled diagonal)", () => {
     expect(scaleShadowOptions({}, 3)).toEqual({
       stepSize: 1.5,

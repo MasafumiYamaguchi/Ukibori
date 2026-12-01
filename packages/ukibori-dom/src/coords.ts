@@ -136,6 +136,8 @@ export interface ScaledShadowOptions {
   maxDistance?: number;
   /** #41 area-light sample count, forwarded UNSCALED */
   samples?: 1 | 4 | 8 | 16;
+  /** shadow raster resolution, forwarded UNSCALED */
+  resolution?: "half" | "full";
   /** #43 reconstruction options mapped to scene units (see `scaleShadowOptions`) */
   reconstruction?: { enabled?: boolean; radius: number; heightGate: number };
 }
@@ -186,6 +188,7 @@ export function scaleShadowOptions(
     bias?: number;
     maxDistance?: number;
     samples?: 1 | 4 | 8 | 16;
+    resolution?: "half" | "full";
     reconstruction?: { enabled?: boolean; radius?: number; heightGate?: number };
   },
   dpr: number,
@@ -215,6 +218,7 @@ export function scaleShadowOptions(
     bias,
     ...(maxDistance !== undefined ? { maxDistance } : {}),
     ...(options.samples !== undefined ? { samples: options.samples } : {}),
+    ...(options.resolution !== undefined ? { resolution: options.resolution } : {}),
     reconstruction: {
       ...(options.reconstruction?.enabled !== undefined
         ? { enabled: options.reconstruction.enabled }

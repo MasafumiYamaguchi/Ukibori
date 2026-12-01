@@ -229,9 +229,19 @@ export interface DomShadowOptions {
    * #41 area-light sample count for soft cast shadows (only effective when
    * the light carries `angularRadius > 0`). Restricted to the documented
    * power-of-two candidates so visibility fractions stay exactly
-   * representable; anything else falls back to the renderer default (8).
+   * representable; anything else falls back to the renderer default (4).
    */
   samples?: 1 | 4 | 8 | 16;
+  /**
+   * Shadow raster resolution. Only affects soft shadows (light
+   * `angularRadius > 0` and `samples > 1`): `"half"` (default) computes the
+   * shadow on a half-width, half-height grid and upsamples it to full
+   * resolution; `"full"` restores the previous full-resolution computation.
+   * Hard shadows are always computed at full resolution. With `"half"` the
+   * upsample always runs, even when `reconstruction.enabled` is false.
+   * Any other value falls back to `"half"`. Forwarded unscaled.
+   */
+  resolution?: "half" | "full";
   /**
    * #43 edge-aware penumbra reconstruction of the SOFT visibility field.
    *
@@ -243,8 +253,11 @@ export interface DomShadowOptions {
    * renderer's texel cost cap is sized `round(4 * 4)` = 16 texels exactly
    * for this; beyond DPR 4 the cap reduces the effective CSS footprint),
    * and edge preservation does not change with dpr.
-   * `enabled` defaults true; hard-path frames (angularRadius 0 / samples 1)
-   * always bypass the filter regardless of this option.
+   * `enabled` defaults true. Hard-path frames (angularRadius 0 / samples 1)
+   * do not use the soft bilateral filter; with `enabled` and a non-zero
+   * radius they get a 3x3 edge refinement (hard mode) instead. A zero radius
+   * or `enabled: false` bypasses it (soft frames at half resolution still
+   * run the upsample).
    */
   reconstruction?: { enabled?: boolean; radius?: number; heightGate?: number };
 }

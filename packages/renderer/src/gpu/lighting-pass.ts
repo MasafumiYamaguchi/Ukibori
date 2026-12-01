@@ -343,6 +343,14 @@ export function lightingNormalBindingFromNormalPass(
 export function lightingVisibilityBindingFromShadowPass(
   snapshot: ShadowPassSnapshot,
 ): LightingFieldBinding {
+  if (snapshot.decimation !== 1) {
+    // A half-resolution soft raster is not a render-extent field: it must go
+    // through the reconstruction pass's upsample mode first.
+    throw new Error(
+      `shadow visibility is a decimated ${snapshot.outputWidth}x${snapshot.outputHeight} ` +
+        `raster (decimation ${snapshot.decimation}); bind the reconstruction output instead`,
+    );
+  }
   const output = snapshot.output;
   return {
     buffer: output.buffer,

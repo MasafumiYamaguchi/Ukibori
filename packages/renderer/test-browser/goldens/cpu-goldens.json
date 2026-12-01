@@ -1,6 +1,6 @@
 {
   "format": "ukibori-cpu-goldens-v1",
-  "catalogVersion": 11,
+  "catalogVersion": 12,
   "policyTable": [
     {
       "buffer": "encodedHeader",

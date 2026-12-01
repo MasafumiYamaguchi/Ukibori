@@ -6,10 +6,12 @@ import type { Scene } from "./scene";
 import type { ShadowReconstructionOptions } from "./shadow-reconstruct";
 import {
   computeSoftSampleDirectionVariants,
+  decimatedExtent,
   sanitizeAngularRadius,
   sanitizeShadowSamples,
   softKernelVariant,
 } from "./shadow-sampling";
+import type { ShadowResolution } from "./shadow-sampling";
 
 /**
  * #17 shadow: height-field ray-traced cast shadows.
@@ -95,7 +97,7 @@ export interface ShadowOptions {
    * #41 area-light sample count for SOFT cast shadows: one of {1, 4, 8, 16}
    * (deterministic golden-angle disk pattern). Only effective when the scene
    * light carries `angularRadius > 0`; otherwise the historical single-ray
-   * hard-shadow path runs regardless. Invalid values fall back to 8. Powers
+   * hard-shadow path runs regardless. Invalid values fall back to 4. Powers
    * of two keep `visible/samples` exactly representable, so CPU and GPU
    * visibility values are identical without tolerance.
    */
@@ -108,6 +110,18 @@ export interface ShadowOptions {
    * defaults 2. See `shadow-reconstruct.ts`.
    */
   reconstruction?: ShadowReconstructionOptions;
+  /**
+   * Raster resolution of the SOFT visibility field (default `"half"`; any
+   * value other than `"full"` sanitizes to `"half"`). With `"half"` the soft
+   * march runs only on render texels with even x and even y and the
+   * reconstruction stage upsamples the result to the render extent (it then
+   * runs even with `reconstruction.enabled: false`, at its minimum radius).
+   * Hard shadows always run at full resolution. `computeVisibility` itself
+   * always produces the full-resolution field; the half-resolution raw field
+   * is `computeDecimatedVisibility(..., 2)`. See `shadowDecimation` in
+   * `shadow-sampling.ts`.
+   */
+  resolution?: ShadowResolution;
 }
 
 /** Shadow-pass options including the ownership/caster buffers (#18 castsShadow/receivesShadow). */
@@ -596,11 +610,38 @@ export function computeVisibility(
   height: HostBuffer,
   options: VisibilityOptions = {},
 ): HostBuffer {
+  return computeDecimatedVisibility(scene, height, options, 1);
+}
+
+/**
+ * Decimated raw visibility (the half-resolution soft-shadow raster): a
+ * `ceil(width / decimation) x ceil(height / decimation)` field whose texel
+ * `(lx, ly)` is EXACTLY the `computeVisibility` value of render texel
+ * `(lx * decimation, ly * decimation)` — the same receiver position, height,
+ * ownership, kernel variant (`softKernelVariant` of the RENDER texel) and
+ * march; only the set of evaluated texels shrinks. `decimation` 1 is
+ * `computeVisibility`. The GPU shadow pass evaluates the identical texel set,
+ * so raw parity stays exact. Pass-wide state (including the default
+ * `maxDistance` scene diagonal) still derives from the full render extent.
+ */
+export function computeDecimatedVisibility(
+  scene: Scene,
+  height: HostBuffer,
+  options: VisibilityOptions,
+  decimation: number,
+): HostBuffer {
+  if (!Number.isInteger(decimation) || decimation < 1) {
+    throw new Error(`shadow decimation must be a positive integer, got ${decimation}`);
+  }
   const ctx = prepareShadowContext(scene, height, options);
   const { width, height: h } = height.spec;
-  const out = new HostBuffer(VISIBILITY_SPEC(width, h));
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < width; x++) {
+  const outWidth = decimatedExtent(width, decimation);
+  const outHeight = decimatedExtent(h, decimation);
+  const out = new HostBuffer(VISIBILITY_SPEC(outWidth, outHeight));
+  for (let ly = 0; ly < outHeight; ly++) {
+    const y = ly * decimation;
+    for (let lx = 0; lx < outWidth; lx++) {
+      const x = lx * decimation;
       // DPR-aware sampling (#27): texel (x, y) samples the logical scene
       // position ((x + 0.5) / dpr, (y + 0.5) / dpr); at dpr 1 this is the
       // historical pixel-center convention.
@@ -618,7 +659,7 @@ export function computeVisibility(
       } else {
         vis = visibilityWithContext(ctx, height, px, py, x, y);
       }
-      out.set(x, y, 0, vis);
+      out.set(lx, ly, 0, vis);
     }
   }
   return out;

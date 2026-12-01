@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { HostBuffer } from "./buffer";
-import { computeVisibility, prepareShadowContext } from "./shadow";
+import { computeDecimatedVisibility, computeVisibility, prepareShadowContext } from "./shadow";
 import {
   ALLOWED_SHADOW_SAMPLES,
+  DEFAULT_SHADOW_RESOLUTION,
   DEFAULT_SHADOW_SAMPLES,
   KERNEL_VARIANT_ROTATION,
   SHADOW_KERNEL_VARIANTS,
@@ -10,7 +11,10 @@ import {
   computeSoftSampleDirectionVariants,
   computeSoftSampleDirections,
   sanitizeAngularRadius,
+  decimatedExtent,
+  sanitizeShadowResolution,
   sanitizeShadowSamples,
+  shadowDecimation,
   softKernelVariant,
 } from "./shadow-sampling";
 import { createScene } from "./scene";
@@ -427,5 +431,67 @@ describe("#43 kernel-variant decorrelation", () => {
     // hard paths never build variants
     const hard = prepareShadowContext(sceneWithLight(LIGHT_FROM_RIGHT, 0), receivers, { samples: 8 });
     expect(hard.sampleDirVariants).toBeNull();
+  });
+});
+
+describe("half-resolution soft raster (decimated march)", () => {
+  it("sanitizes the resolution and selects decimation 2 only on the soft path", () => {
+    expect(DEFAULT_SHADOW_SAMPLES).toBe(4);
+    expect(DEFAULT_SHADOW_RESOLUTION).toBe("half");
+    expect(sanitizeShadowResolution(undefined)).toBe("half");
+    expect(sanitizeShadowResolution("full")).toBe("full");
+    expect(sanitizeShadowResolution("FULL")).toBe("half");
+    expect(sanitizeShadowResolution(2)).toBe("half");
+    expect(shadowDecimation(0.1, 4, "half")).toBe(2);
+    expect(shadowDecimation(0.1, 4, "full")).toBe(1);
+    expect(shadowDecimation(0, 4, "half")).toBe(1);
+    expect(shadowDecimation(0.1, 1, "half")).toBe(1);
+    expect(decimatedExtent(9, 2)).toBe(5);
+    expect(decimatedExtent(8, 2)).toBe(4);
+    expect(decimatedExtent(1, 2)).toBe(1);
+    expect(decimatedExtent(7, 1)).toBe(7);
+  });
+
+  it("equals the full-resolution value at every even render texel (DPR, odd extents, caster field, receivers)", () => {
+    for (const [size, dpr] of [[16, 1], [15, 1], [17, 1.5], [13, 2]] as const) {
+      const height = flatReceivers(size);
+      const caster = slabCaster(size, 5, 10, 4, 8, 5);
+      // a non-receiving surface owner on a few texels exercises the
+      // receivesShadow rule at representative texels
+      const objectId = new HostBuffer({ width: size, height: size, channels: 1, format: "u32" });
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          objectId.set(x, y, 0, x < 3 && y < 3 ? 1 : 0xffffffff);
+        }
+      }
+      const scene = createScene({
+        width: size,
+        height: size,
+        surfaces: [slabSurface(), slabSurface({ id: "deaf", receivesShadow: false })],
+        light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius: 0.15 },
+      });
+      for (const samples of [4, 8]) {
+        const options = { samples, dpr, casterHeight: caster, objectId };
+        const full = computeVisibility(scene, height, options);
+        const low = computeDecimatedVisibility(scene, height, options, 2);
+        expect(low.spec.width).toBe(Math.ceil(size / 2));
+        expect(low.spec.height).toBe(Math.ceil(size / 2));
+        for (let ly = 0; ly < low.spec.height; ly++) {
+          for (let lx = 0; lx < low.spec.width; lx++) {
+            expect(low.get(lx, ly, 0)).toBe(full.get(2 * lx, 2 * ly, 0));
+          }
+        }
+        expect(Array.from(computeDecimatedVisibility(scene, height, options, 1).data)).toEqual(
+          Array.from(full.data),
+        );
+      }
+    }
+  });
+
+  it("rejects a non-positive or fractional decimation", () => {
+    const scene = createScene({ width: 4, height: 4, surfaces: [], light: { direction: LIGHT_FROM_RIGHT, intensity: 1 } });
+    for (const d of [0, -1, 1.5]) {
+      expect(() => computeDecimatedVisibility(scene, flatReceivers(4), {}, d)).toThrow(/decimation/);
+    }
   });
 });

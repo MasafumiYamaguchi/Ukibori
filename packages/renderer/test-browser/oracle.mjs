@@ -42,9 +42,14 @@ export function createOracle(api) {
     surfaceHeight,
     computeNormals,
     computeVisibility,
+    computeDecimatedVisibility,
     reconstructVisibility,
     refineHardEdgeVisibility,
+    upsampleVisibility,
     sanitizeReconstructionOptions,
+    sanitizeAngularRadius,
+    shadowDecimation,
+    decimatedExtent,
     shadePreparedFields,
     resolveMaterial,
     HostBuffer,
@@ -159,7 +164,9 @@ export function createOracle(api) {
    * from the header uniform, the same DPR, the light's f32 angular radius
    * (#41) and the SAME effective (sanitized, f32-rounded) options. Returns
    * the field as a Float32Array — binary 0/1 on the hard path, dyadic
-   * fractions on the #41 soft path.
+   * fractions on the #41 soft path. On the half-resolution soft path
+   * (`shadowDecimationFor`) the field is the decimated raster the GPU
+   * ShadowPass writes (`computeDecimatedVisibility`, ceil(rw/2) x ceil(rh/2)).
    */
   function shadowOracleCPU(scene, rw, rh, height, casterHeight, objectId, dpr, effectiveOptions) {
     const oracleScene = {
@@ -182,19 +189,36 @@ export function createOracle(api) {
       }
       return buf;
     };
-    const visibility = computeVisibility(oracleScene, load(HEIGHT_SPEC, height), {
+    const decimation = shadowDecimationFor(scene, effectiveOptions);
+    const visibility = computeDecimatedVisibility(oracleScene, load(HEIGHT_SPEC, height), {
       objectId: load(OBJECT_ID_SPEC, objectId),
       casterHeight: load(HEIGHT_SPEC, casterHeight),
       dpr: Math.fround(dpr),
       ...effectiveOptions,
-    });
-    const out = new Float32Array(rw * rh);
-    for (let y = 0; y < rh; y++) {
-      for (let x = 0; x < rw; x++) {
-        out[y * rw + x] = visibility.get(x, y, 0);
+    }, decimation);
+    const ow = visibility.spec.width;
+    const oh = visibility.spec.height;
+    const out = new Float32Array(ow * oh);
+    for (let y = 0; y < oh; y++) {
+      for (let x = 0; x < ow; x++) {
+        out[y * ow + x] = visibility.get(x, y, 0);
       }
     }
     return out;
+  }
+
+  /**
+   * Shadow raster decimation the GPU pipeline/ShadowPass choose for this
+   * scene and the EFFECTIVE (sanitized) shadow options: 2 on the soft path
+   * with `resolution: "half"` (the default), else 1. Derived independently
+   * from the f32 light angular radius, never read back from the GPU.
+   */
+  function shadowDecimationFor(scene, effectiveOptions) {
+    return shadowDecimation(
+      sanitizeAngularRadius(Math.fround(scene.light.angularRadius ?? 0)),
+      effectiveOptions.samples,
+      effectiveOptions.resolution,
+    );
   }
 
   /**
@@ -225,8 +249,10 @@ export function createOracle(api) {
     // condition itself; mirror the pass contract before calling the actual
     // TypeScript oracle for scenes that do contain casters.
     if (!scene.surfaces.some((surface) => surface.castsShadow)) {
-      return new Float32Array(rw * rh).fill(1);
+      const d = shadowDecimationFor(scene, effectiveOptions);
+      return new Float32Array(decimatedExtent(rw, d) * decimatedExtent(rh, d)).fill(1);
     }
+    const ow = decimatedExtent(rw, shadowDecimationFor(scene, effectiveOptions));
     const oracle = (h, c) =>
       shadowOracleCPU(scene, rw, rh, h, c, objectId, dpr, effectiveOptions);
     const base = oracle(height, casterHeight);
@@ -246,8 +272,8 @@ export function createOracle(api) {
         base[g] !== receiverUpCasterDown[g] ||
         base[g] !== receiverDownCasterUp[g]
       ) {
-        const tx = g % rw;
-        const ty = Math.floor(g / rw);
+        const tx = g % ow;
+        const ty = Math.floor(g / ow);
         throw new Error(
           `razor-edge fixture texel(${tx},${ty}): the CPU decision flips within ` +
             `+/-${SHADOW_PERTURBATION} field perturbation ` +
@@ -288,18 +314,37 @@ export function createOracle(api) {
     reconOptions,
     mode,
   ) {
-    if (!scene.surfaces.some((surface) => surface.castsShadow)) {
-      return rawVisibility;
-    }
-    const load = (spec, data, channels) => {
-      const buf = new HostBuffer(spec(rw, rh));
-      for (let g = 0; g < rw * rh; g++) {
+    const load = (spec, data, channels, w = rw, h = rh) => {
+      const buf = new HostBuffer(spec(w, h));
+      for (let g = 0; g < w * h; g++) {
         for (let c = 0; c < channels; c++) {
-          buf.set(g % rw, Math.floor(g / rw), c, data[g * channels + c]);
+          buf.set(g % w, Math.floor(g / w), c, data[g * channels + c]);
         }
       }
       return buf;
     };
+    if (mode === 2) {
+      // Half-resolution upsample (kernel mode 2): the ACTUAL
+      // upsampleVisibility of the decimated raw raster. It runs even for a
+      // scene without casters (the GPU pipeline always upsamples the
+      // half-resolution raster; an all-lit raster upsamples to all-lit).
+      const lw = decimatedExtent(rw, 2);
+      const lh = decimatedExtent(rh, 2);
+      const up = upsampleVisibility(
+        load(VISIBILITY_SPEC, rawVisibility, 1, lw, lh),
+        load(HEIGHT_SPEC, height, 1),
+        { objectId: load(OBJECT_ID_SPEC, objectId, 1), dpr },
+        reconOptions ?? {},
+      );
+      const out = new Float32Array(rw * rh);
+      for (let g = 0; g < rw * rh; g++) {
+        out[g] = up.get(g % rw, Math.floor(g / rw), 0);
+      }
+      return out;
+    }
+    if (!scene.surfaces.some((surface) => surface.castsShadow)) {
+      return rawVisibility;
+    }
     if (mode === 1) {
       const recon = refineHardEdgeVisibility(load(VISIBILITY_SPEC, rawVisibility, 1));
       const out = new Float32Array(rw * rh);
@@ -566,8 +611,9 @@ export function createOracle(api) {
    * a mismatch).
    */
   function compareVisibility(fixture, oracle, gpu, width) {
+    // an omitted sample count is the renderer default (4, soft)
     const softMode =
-      (fixture.shadowOptions?.samples ?? 0) > 1 &&
+      (fixture.shadowOptions?.samples ?? (fixture.shadowOptions !== undefined ? 4 : 0)) > 1 &&
       Math.fround(fixture.scene?.light?.angularRadius ?? 0) > 0;
     const texels = oracle.length;
     let mismatches = 0;
@@ -1073,11 +1119,15 @@ export function createOracle(api) {
     // reconstruction bypassed keep the raw bytes.
     const softActive =
       Math.fround(scene.light.angularRadius ?? 0) > 0 &&
-      (effectiveShadowOptions.samples ?? 8) > 1;
+      (effectiveShadowOptions.samples ?? 4) > 1;
+    // the half-resolution soft raster is ALWAYS upsampled (kernel mode 2)
+    const halfResolution = shadowDecimationFor(scene, effectiveShadowOptions) === 2;
     const reconOptions = sanitizeReconstructionOptions(reconstructionOptions ?? {}, Math.fround(dpr));
     // enabled=false or an effective configured radius of zero bypasses both
-    // modes. Once active, the soft halo uses that radius and hard uses 1.
-    const reconActive = reconOptions.enabled && reconOptions.radiusTexels > 0;
+    // full-resolution modes. Once active, the soft halo uses that radius and
+    // hard uses 1.
+    const reconActive = halfResolution || (reconOptions.enabled && reconOptions.radiusTexels > 0);
+    const reconMode = halfResolution ? 2 : softActive ? 0 : 1;
     const visibility = !reconActive
       ? rawVisibility
       : reconstructionOracle(
@@ -1089,7 +1139,7 @@ export function createOracle(api) {
           rawVisibility,
           dpr,
           reconstructionOptions,
-          softActive ? 0 : 1,
+          reconMode,
         );
     const lighting = lightingOracleCPU(
       scene,
@@ -1137,7 +1187,7 @@ export function createOracle(api) {
       visibility,
       objectId: oracle.objectId,
       reconstructed: reconActive,
-      reconstructionMode: reconActive ? (softActive ? 0 : 1) : null,
+      reconstructionMode: reconActive ? reconMode : null,
     };
   }
 
@@ -1275,6 +1325,7 @@ export function createOracle(api) {
     normalOracle,
     cpuCasterOracle,
     shadowOracleCPU,
+    shadowDecimationFor,
     stableShadowOracle,
     reconstructionOracle,
     compareReconstructedVisibility,

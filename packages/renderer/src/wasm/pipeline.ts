@@ -1,7 +1,5 @@
 import { composeCasterHeightField, composeSdfHeightField } from "../geometry";
-import { computeVisibility } from "../shadow";
-import { reconstructVisibility, refineHardEdgeVisibility, sanitizeReconstructionOptions } from "../shadow-reconstruct";
-import { sanitizeAngularRadius, sanitizeShadowSamples } from "../shadow-sampling";
+import { computeDisplayVisibility } from "../shadow-display";
 import { shadePreparedFields } from "../lighting";
 import type { LightingBuffers, LightingOptions } from "../lighting";
 import { HostBuffer } from "../buffer";
@@ -19,8 +17,8 @@ import type { WasmSelectionReport } from "./selection";
  * ```text
  *   composeSdfHeightField (TypeScript oracle)
  *        -> WASM normal kernel (the ONLY WASM stage)
- *        -> computeVisibility (TypeScript oracle)
- *        -> soft bilateral reconstruction / hard ring refinement (#43/#53)
+ *        -> computeDisplayVisibility (TypeScript oracle: raw march, then
+ *           upsample / soft bilateral reconstruction / hard ring refinement)
  *        -> shadePreparedFields (TypeScript oracle)
  * ```
  *
@@ -150,35 +148,19 @@ export class WasmCpuPipeline {
     );
     throwIfAborted(signal);
 
-    // ---- stage 3: cast shadows (TypeScript oracle) ----
+    // ---- stage 3: cast shadows + #43/#53 display-field reconstruction
+    // (TypeScript oracle) ---- The shared CPU display chain mirrors lightScene (and the
+    // GPU pipeline) exactly: soft + half resolution runs the decimated march
+    // plus the mandatory upsample, otherwise the soft value-bilateral
+    // reconstruction / hard ring-rule refinement, or the raw field when
+    // reconstruction is disabled.
     const needsCasterField = scene.surfaces.some((s) => !s.castsShadow);
     const shadowOptions = lighting.shadow ?? {};
-    const visibility = computeVisibility(scene, composed.height, {
+    const reconstructedVisibility = computeDisplayVisibility(scene, composed.height, {
       ...shadowOptions,
       objectId: composed.objectId,
       casterHeight: needsCasterField ? composeCasterHeightField(scene) : undefined,
-    });
-    throwIfAborted(signal);
-
-    // ---- stage 3b: #43/#53 display-field reconstruction (TypeScript
-    // oracle) ---- Mirrors lightScene exactly: the soft path consumes the
-    // value-bilateral reconstruction, the hard path the ring-rule binomial
-    // edge refinement (#53), disabled options keep the raw field.
-    const softActive =
-      sanitizeAngularRadius(
-        typeof scene.light.angularRadius === "number" ? scene.light.angularRadius : undefined,
-      ) > 0 && sanitizeShadowSamples(shadowOptions.samples) > 1;
-    const reconstruction = sanitizeReconstructionOptions(
-      shadowOptions.reconstruction,
-    );
-    const reconstructionActive = reconstruction.enabled && reconstruction.radiusTexels > 0;
-    const reconstructedVisibility = !reconstructionActive
-      ? visibility
-      : softActive
-        ? reconstructVisibility(visibility, composed.height, {
-            objectId: composed.objectId,
-          }, shadowOptions.reconstruction)
-        : refineHardEdgeVisibility(visibility);
+    }).display;
     throwIfAborted(signal);
 
     // ---- stage 4: BRDF + environment + exposure (TypeScript oracle) ----

@@ -210,6 +210,9 @@ export type {
   ShadowSanitizeContext,
 } from "./gpu/shadow-pass";
 export {
+  RECONSTRUCTION_MODE_HARD,
+  RECONSTRUCTION_MODE_SOFT,
+  RECONSTRUCTION_MODE_UPSAMPLE,
   RECONSTRUCTION_OUTPUT_BYTES_PER_TEXEL,
   RECONSTRUCTION_PARAMS_BYTE_LENGTH,
   RECONSTRUCTION_PASS_WGSL,
@@ -310,6 +313,7 @@ export type {
   ShadeInput,
 } from "./lighting";
 export {
+  computeDecimatedVisibility,
   computeVisibility,
   isOccludedWithContext,
   marchShadowRay,
@@ -330,7 +334,11 @@ export {
   reconstructVisibility,
   refineHardEdgeVisibility,
   sanitizeReconstructionOptions,
+  upsampleTapRadius,
+  upsampleVisibility,
 } from "./shadow-reconstruct";
+export { computeDisplayVisibility } from "./shadow-display";
+export type { DisplayVisibility, DisplayVisibilityStage } from "./shadow-display";
 export type {
   ReconstructVisibilityOptions,
   ShadowReconstructionEffectiveOptions,
@@ -338,16 +346,21 @@ export type {
 } from "./shadow-reconstruct";
 export {
   ALLOWED_SHADOW_SAMPLES,
+  DEFAULT_SHADOW_RESOLUTION,
   DEFAULT_SHADOW_SAMPLES,
   KERNEL_VARIANT_ROTATION,
   SHADOW_KERNEL_VARIANTS,
   SHADOW_MAX_SAMPLES,
   computeSoftSampleDirectionVariants,
   computeSoftSampleDirections,
+  decimatedExtent,
   sanitizeAngularRadius,
+  sanitizeShadowResolution,
   sanitizeShadowSamples,
+  shadowDecimation,
   softKernelVariant,
 } from "./shadow-sampling";
+export type { ShadowResolution } from "./shadow-sampling";
 export {
   BASE_MATERIAL,
   DEFAULT_IOR,

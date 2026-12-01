@@ -56,20 +56,25 @@ function tileSkipScene(light, angularRadius) {
   };
 }
 
-// Hard (angularRadius 0) and soft (8 samples) paths, non-dyadic steps, every
-// DPR, elevations 10..20 degrees and axis-aligned directions.
+// Hard (angularRadius 0) and soft (8 samples, full-resolution raster; plus
+// two half-resolution soft cases) paths, non-dyadic steps, every DPR,
+// elevations 10..20 degrees and axis-aligned directions.
 const CASES = [
   { id: 'hard-dpr1-15deg', dpr: 1, el: 15, az: 216, radius: 0, options: { stepSize: 0.5 } },
-  { id: 'soft8-dpr1-15deg', dpr: 1, el: 15, az: 216, radius: 0.03, options: { stepSize: 0.5, samples: 8 } },
-  { id: 'soft8-dpr0.75-10deg', dpr: 0.75, el: 10, az: 230, radius: 0.03, options: { stepSize: 0.5, samples: 8 } },
+  { id: 'soft8-dpr1-15deg', dpr: 1, el: 15, az: 216, radius: 0.03, options: { stepSize: 0.5, samples: 8, resolution: 'full' } },
+  { id: 'soft8-dpr0.75-10deg', dpr: 0.75, el: 10, az: 230, radius: 0.03, options: { stepSize: 0.5, samples: 8, resolution: 'full' } },
   { id: 'hard-dpr1.5-20deg', dpr: 1.5, el: 20, az: 200, radius: 0, options: { stepSize: 0.5 } },
-  { id: 'soft8-dpr2-15deg', dpr: 2, el: 15, az: 216, radius: 0.03, options: { stepSize: 0.5, samples: 8 } },
+  { id: 'soft8-dpr2-15deg', dpr: 2, el: 15, az: 216, radius: 0.03, options: { stepSize: 0.5, samples: 8, resolution: 'full' } },
   { id: 'hard-dpr2-12deg-step0.3', dpr: 2, el: 12, az: 225, radius: 0, options: { stepSize: 0.3 } },
   { id: 'hard-dpr1-18deg-step0.1', dpr: 1, el: 18, az: 210, radius: 0, options: { stepSize: 0.1 } },
-  { id: 'soft8-dpr1.5-15deg-step0.3', dpr: 1.5, el: 15, az: 240, radius: 0.03, options: { stepSize: 0.3, samples: 8 } },
+  { id: 'soft8-dpr1.5-15deg-step0.3', dpr: 1.5, el: 15, az: 240, radius: 0.03, options: { stepSize: 0.3, samples: 8, resolution: 'full' } },
   { id: 'hard-dpr0.75-14deg-step0.1', dpr: 0.75, el: 14, az: 190, radius: 0, options: { stepSize: 0.1 } },
   { id: 'hard-dpr1-15deg-axis-x', dpr: 1, el: 15, az: 180, radius: 0, options: { stepSize: 0.5 } },
   { id: 'hard-dpr1.5-15deg-axis-y', dpr: 1.5, el: 15, az: 270, radius: 0, options: { stepSize: 0.5 } },
+  // half-resolution soft raster (the default): the decimated march must
+  // match computeDecimatedVisibility exactly, tile skip included
+  { id: 'soft4-half-dpr1.5-15deg', dpr: 1.5, el: 15, az: 216, radius: 0.03, options: { stepSize: 0.5 } },
+  { id: 'soft8-half-dpr2-12deg', dpr: 2, el: 12, az: 230, radius: 0.03, options: { stepSize: 0.5, samples: 8, resolution: 'half' } },
 ];
 
 async function readback(device, buffer, byteLength) {
@@ -194,7 +199,11 @@ function checkTileBounds(label, tiles, caster, rw, rh, tileSize) {
 
 /**
  * Demo-sized report-only timing: the sundial rough's pegs (heights up to 56)
- * under its low light, 8 samples, at 1280x800 and DPR 2.
+ * under its low light at 1280x800 and DPR 2. Each row times the shadow
+ * stage AS CONSUMED (ShadowPass + the reconstruction pass that turns the raw
+ * field into the display field: mode 2 upsample for the half-resolution
+ * raster, mode 0 value-bilateral reconstruction for the full one) for the
+ * half / full raster at 8 and 4 samples. `shadowMs` is the ShadowPass alone.
  */
 export async function runTallPostShadowBenchmark(api, device) {
   const light = { x: -0.6, y: -0.8, z: 0.32 };
@@ -208,26 +217,73 @@ export async function runTallPostShadowBenchmark(api, device) {
     light: { direction: { x: light.x / length, y: light.y / length, z: light.z / length }, intensity: 1, angularRadius: 0.03 },
     materials: { m: material },
   };
+  const median = (samples) => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    return Number(sorted[Math.floor(sorted.length / 2)].toFixed(2));
+  };
   const rows = [];
   for (const variant of ['tall-pegs', 'without-56-peg']) {
     const s = variant === 'tall-pegs' ? scene : { ...scene, surfaces: scene.surfaces.filter((x) => x.id !== 'peg-4') };
     const chain = await runChain(api, device, api.createScene(s), 2);
-    const shadowPass = new api.ShadowPass(device);
     try {
-      const options = { samples: 8, maxDistance: 420 };
-      shadowPass.dispatch({ ...chain.input, options });
-      await device.queue.onSubmittedWorkDone();
-      const samples = [];
-      for (let i = 0; i < 7; i++) {
-        const started = performance.now();
-        shadowPass.dispatch({ ...chain.input, options });
-        await device.queue.onSubmittedWorkDone();
-        samples.push(performance.now() - started);
+      for (const resolution of ['full', 'half']) {
+        for (const samples of [8, 4]) {
+          const shadowPass = new api.ShadowPass(device);
+          const reconPass = new api.ReconstructionPass(device);
+          try {
+            const options = { samples, maxDistance: 420, resolution };
+            const runShadow = () => shadowPass.dispatch({ ...chain.input, options });
+            const runRecon = () => {
+              const snap = shadowPass.getSnapshot();
+              reconPass.dispatch({
+                rawVisibility: {
+                  buffer: snap.output.buffer,
+                  byteLength: snap.output.byteLength,
+                  format: 'f32',
+                  usage: snap.output.usage,
+                  width: snap.outputWidth,
+                  height: snap.outputHeight,
+                  provenance: snap.provenance,
+                },
+                height: chain.input.height,
+                objectId: chain.input.objectId,
+                dpr: 2,
+                mode: snap.decimation === 2 ? 2 : 0,
+              });
+            };
+            runShadow();
+            runRecon();
+            await device.queue.onSubmittedWorkDone();
+            const shadowSamples = [];
+            const totalSamples = [];
+            for (let i = 0; i < 7; i++) {
+              let started = performance.now();
+              runShadow();
+              await device.queue.onSubmittedWorkDone();
+              shadowSamples.push(performance.now() - started);
+              started = performance.now();
+              runShadow();
+              runRecon();
+              await device.queue.onSubmittedWorkDone();
+              totalSamples.push(performance.now() - started);
+            }
+            const snap = shadowPass.getSnapshot();
+            rows.push({
+              variant,
+              resolution,
+              samples,
+              render: `${chain.rw}x${chain.rh}`,
+              raster: `${snap.outputWidth}x${snap.outputHeight}`,
+              shadowMs: median(shadowSamples),
+              medianMs: median(totalSamples),
+            });
+          } finally {
+            reconPass.dispose();
+            shadowPass.dispose();
+          }
+        }
       }
-      samples.sort((a, b) => a - b);
-      rows.push({ variant, render: `${chain.rw}x${chain.rh}`, medianMs: Number(samples[3].toFixed(2)) });
     } finally {
-      shadowPass.dispose();
       chain.dispose();
     }
   }
@@ -256,9 +312,14 @@ export async function runTileSkipShadowParity(api, device) {
         const cpu = oracle.shadowOracleCPU(
           scene, chain.rw, chain.rh, chain.height, chain.caster, chain.objectId, c.dpr, effective,
         );
-        texels += compareExact(c.id, gpu, cpu, chain.rw);
+        // output raster width (half of the render width on the decimated
+        // soft raster, cross-checked against the CPU-derived decimation)
+        const snap = shadowPass.getSnapshot();
+        check(snap.decimation === oracle.shadowDecimationFor(scene, effective), `${c.id}: decimation mismatch`);
+        const ow = snap.outputWidth;
+        texels += compareExact(c.id, gpu, cpu, ow);
         const shadowed = countShadowed(cpu);
-        check(shadowed > chain.rw * chain.rh * 0.02, `${c.id}: only ${shadowed} shadowed texels`);
+        check(shadowed > cpu.length * 0.02, `${c.id}: only ${shadowed} shadowed texels`);
         const tileBuffer = shadowPass.allocations.get('casterTileMax');
         check(tileBuffer !== undefined, 'missing casterTileMax allocation');
         const tileCount = (Math.floor((chain.rw - 1) / tileSize) + 1) * (Math.floor((chain.rh - 1) / tileSize) + 1);
@@ -298,7 +359,7 @@ export async function runTileSkipShadowParity(api, device) {
           // band with another. The band rows must match the second oracle and
           // the retained rows the first; the tile bounds are rebuilt over the
           // whole frame for the band dispatch.
-          const bandOptions = { stepSize: 0.5, samples: 4 };
+          const bandOptions = { stepSize: 0.5, samples: 4, resolution: 'full' };
           const y0 = 37;
           const y1 = 101;
           shadowPass.dispatch({ ...chain.input, options: bandOptions, region: { y0, y1 } });

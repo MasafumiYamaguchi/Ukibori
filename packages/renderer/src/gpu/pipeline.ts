@@ -44,14 +44,21 @@ import {
 } from "./lighting-pass";
 import { normalHeightBindingFromHeightPass } from "./normal-pass";
 import { shadowHeightBindingsFromHeightPass } from "./shadow-pass";
-import { sanitizeAngularRadius, sanitizeShadowSamples } from "../shadow-sampling";
+import {
+  sanitizeAngularRadius,
+  sanitizeShadowResolution,
+  sanitizeShadowSamples,
+  shadowDecimation,
+} from "../shadow-sampling";
 import {
   sanitizeReconstructionOptions,
+  upsampleTapRadius,
 } from "../shadow-reconstruct";
 import type { ShadowReconstructionOptions } from "../shadow-reconstruct";
 import {
   RECONSTRUCTION_MODE_HARD,
   RECONSTRUCTION_MODE_SOFT,
+  RECONSTRUCTION_MODE_UPSAMPLE,
 } from "./reconstruction-pass-wgsl";
 import { computeFrameKey, reportInvalidations, ALL_STAGES } from "./dirty";
 import type { FrameKey, InvalidationReport, PipelineStage } from "./dirty";
@@ -78,11 +85,14 @@ import { parseHeader } from "./encode";
  *
  * The #43 reconstruction stage consumes the #41 raw visibility field plus
  * the retained height/ownership fields and feeds the reconstructed field to
- * lighting/presentation. It is BYPASSED (never dispatched, raw visibility
- * consumed directly) whenever the shadow path is hard (`angularRadius <= 0`
- * or sanitized `samples <= 1`), the effective radius is 0, or
- * `reconstruction.enabled === false` — hard-shadow frames keep every
- * historical byte.
+ * lighting/presentation. Its kernel follows the shadow path: the soft
+ * value-bilateral reconstruction (mode 0) for a full-resolution soft raster,
+ * the #53 hard ring-rule refinement (mode 1) for the hard path, and the
+ * upsample (mode 2) for the half-resolution soft raster (`resolution:
+ * "half"`, the default). Modes 0/1 are BYPASSED (never dispatched, raw
+ * visibility consumed directly) when the effective radius is 0 or
+ * `reconstruction.enabled === false`; mode 2 always runs because the
+ * half-resolution raster must be brought back to the render extent.
  *
  * ## Retained resources
  *
@@ -261,8 +271,9 @@ export interface GpuScenePipelineFrameStats {
   readonly shadow: ShadowPassDispatchStats;
   /**
    * #43 reconstruction-stage statistics: zeroed activity when the stage was
-   * skipped or BYPASSED (hard-shadow frames and `enabled: false` never
-   * dispatch the filter — see `reconstructionActive`).
+   * skipped or BYPASSED (a full-resolution frame with `enabled: false` or a
+   * zero radius never dispatches the filter; the half-resolution soft raster
+   * always dispatches its upsample — see `reconstructionActive`).
    */
   readonly reconstruction: ReconstructionPassDispatchStats;
   /** whether the frame consumed the reconstructed (true) or raw (false) visibility */
@@ -290,8 +301,8 @@ export interface GpuScenePipelineSnapshot {
   readonly shadowPass: ShadowPassSnapshot;
   /**
    * #43 reconstruction snapshot; null when the frame bypassed the stage
-   * (hard-shadow path or `enabled: false`) — lighting/presentation then
-   * consume the RAW shadow visibility.
+   * (a full-resolution raster with `enabled: false` or a zero radius) —
+   * lighting/presentation then consume the RAW shadow visibility.
    */
   readonly reconstructionPass: ReconstructionPassSnapshot | null;
   readonly lightingPass: LightingPassSnapshot;
@@ -621,10 +632,21 @@ export class GpuScenePipeline {
     // option bypasses the stage so the RAW field — and therefore every
     // downstream byte — flows through unchanged (historical presentation
     // bytes); lighting/presentation then consume the RAW shadow output.
+    // Half-resolution soft frames run the mandatory upsample instead.
     const parsedFrameHeader = parseHeader(scene.bytes);
-    const softShadowActive =
-      sanitizeAngularRadius(parsedFrameHeader.lightAngularRadius) > 0 &&
-      sanitizeShadowSamples(input.shadowOptions?.samples) > 1;
+    const frameAngularRadius = sanitizeAngularRadius(parsedFrameHeader.lightAngularRadius);
+    const frameSamples = sanitizeShadowSamples(input.shadowOptions?.samples);
+    const softShadowActive = frameAngularRadius > 0 && frameSamples > 1;
+    // Half-resolution soft raster (`resolution: "half"`, the default): the
+    // shadow pass marches only the even-x/even-y render texels and the
+    // reconstruction stage MUST upsample the raster (mode 2), even when the
+    // options disable reconstruction. Same decision as ShadowPass.dispatch.
+    const halfResolutionShadow =
+      shadowDecimation(
+        frameAngularRadius,
+        frameSamples,
+        sanitizeShadowResolution(input.shadowOptions?.resolution),
+      ) === 2;
     const reconEffective = sanitizeReconstructionOptions(
       input.shadowOptions?.reconstruction,
       heightSnapshot.dpr,
@@ -633,8 +655,14 @@ export class GpuScenePipeline {
     // region expansion): the soft bilateral filter's texel radius, or the
     // hard refinement's fixed 1-texel ring. A zero effective configured
     // radius bypasses either mode before this mode-specific read radius is used.
-    const reconstructionActive = reconEffective.enabled && reconEffective.radiusTexels > 0;
+    const reconstructionActive =
+      halfResolutionShadow || (reconEffective.enabled && reconEffective.radiusTexels > 0);
     const reconReadRadiusTexels = softShadowActive ? reconEffective.radiusTexels : 1;
+    const reconstructionMode = halfResolutionShadow
+      ? RECONSTRUCTION_MODE_UPSAMPLE
+      : softShadowActive
+        ? RECONSTRUCTION_MODE_SOFT
+        : RECONSTRUCTION_MODE_HARD;
     // #43 partial-recompute halo: when the reconstruction filter is active on
     // a PARTIAL frame, its output — and therefore the shading that consumes
     // it — must be recomputed for the band EXPANDED by the texel radius on
@@ -644,10 +672,13 @@ export class GpuScenePipeline {
     // would keep stale color while their reconstructed visibility changed.
     // Out-of-band READS (raw visibility / height within the filter radius)
     // hit retained texels the #32 planner's shadow halo proves unchanged, so
-    // the shadow and height passes keep their historical band.
+    // the shadow and height passes keep their historical band. The upsample
+    // halo is expressed in half-resolution rows (`upsampleBandRows`).
     const reconRegion: BandRegion | undefined =
       reconstructionActive && region !== undefined
-        ? (expandBandRows(region, reconReadRadiusTexels, heightSnapshot.height) ??
+        ? ((halfResolutionShadow
+            ? upsampleBandRows(region, upsampleTapRadius(reconEffective), heightSnapshot.height)
+            : expandBandRows(region, reconReadRadiusTexels, heightSnapshot.height)) ??
           undefined)
         : undefined;
     const lightingRegion = reconRegion ?? region;
@@ -714,16 +745,18 @@ export class GpuScenePipeline {
           byteLength: shadowSnapshot.output.byteLength,
           format: "f32",
           usage: shadowSnapshot.output.usage,
-          width: shadowSnapshot.width,
-          height: shadowSnapshot.height,
+          // the shadow OUTPUT raster (half resolution on the mode 2 path)
+          width: shadowSnapshot.outputWidth,
+          height: shadowSnapshot.outputHeight,
           provenance: shadowSnapshot.provenance,
         },
         ...shadowHeightBindingsFromHeightPass(heightSnapshot),
         options: input.shadowOptions?.reconstruction,
-        // #53: the kernel mode follows the shadow path — soft frames run the
-        // value-bilateral penumbra reconstruction, hard frames the ring-rule
-        // binomial edge refinement.
-        mode: softShadowActive ? RECONSTRUCTION_MODE_SOFT : RECONSTRUCTION_MODE_HARD,
+        // #53: the kernel mode follows the shadow path — full-resolution soft
+        // frames run the value-bilateral penumbra reconstruction, hard frames
+        // the ring-rule binomial edge refinement, half-resolution soft frames
+        // the upsample.
+        mode: reconstructionMode,
         dpr: heightSnapshot.dpr,
         region: reconRegion,
         timestampWrites: timestampFrame.getTimestampWrites("reconstruction"),
@@ -1133,6 +1166,34 @@ export class GpuScenePipeline {
       throw new Error("device is lost: the pipeline rejects without submitting more work");
     }
   }
+}
+
+/**
+ * Write band of the half-resolution upsample (mode 2) for a #32 render band
+ * `[y0, y1]`. The shadow pass recomputed the low rows
+ * `ly0 = floor(y0 / 2) .. ly1 = floor(y1 / 2)` (`ShadowPass.dispatch`), and
+ * the guidance fields changed only inside the render band, whose
+ * representative rows `2ly` lie in `[ly0, ly1]` as well. Render row `ty`
+ * reads the low rows `(ty >> 1) - r .. (ty >> 1) + r`, so the rows whose
+ * output can change are exactly those reaching `[ly0, ly1]`:
+ * `2 * (ly0 - r) .. 2 * (ly1 + r) + 1`, a superset of `[y0, y1]` (clipped to
+ * the frame). Rows outside it read only retained low rows and guidance that
+ * the planner proves unchanged, so they keep their retained values.
+ */
+function upsampleBandRows(
+  region: BandRegion | null,
+  tapRadius: number,
+  frameHeight: number,
+): BandRegion | null {
+  if (region === null) {
+    return null;
+  }
+  const lowY0 = Math.floor(region.y0 / 2);
+  const lowY1 = Math.floor(region.y1 / 2);
+  return {
+    y0: Math.max(0, 2 * (lowY0 - tapRadius)),
+    y1: Math.min(frameHeight - 1, 2 * (lowY1 + tapRadius) + 1),
+  };
 }
 
 // -- skipped-stage stats (activity zeroed, retained allocation counts) ------

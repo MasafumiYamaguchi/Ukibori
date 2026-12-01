@@ -37,9 +37,13 @@ import type {
 import type { ShadowOptions } from "../shadow";
 import {
   computeSoftSampleDirectionVariants,
+  decimatedExtent,
   sanitizeAngularRadius,
+  sanitizeShadowResolution,
   sanitizeShadowSamples,
+  shadowDecimation,
 } from "../shadow-sampling";
+import type { ShadowResolution } from "../shadow-sampling";
 import {
   MAX_SHADOW_STEP_COUNT,
   SHADOW_KERNEL_VARIANTS,
@@ -133,8 +137,14 @@ import {
  *
  * ## Output
  *
- * One tightly packed row-major scalar f32 per texel
- * (`SHADOW_OUTPUT_BYTES_PER_TEXEL = 4` logical bytes per texel). The
+ * One tightly packed row-major scalar f32 per OUTPUT texel
+ * (`SHADOW_OUTPUT_BYTES_PER_TEXEL = 4` logical bytes per texel). The output
+ * raster is the render extent, except on the SOFT path with the sanitized
+ * `resolution: "half"` (the default), where it is the half-resolution
+ * `ceil(W / 2) x ceil(H / 2)` raster whose texel `(ox, oy)` holds exactly the
+ * full-resolution value of render texel `(2ox, 2oy)` (see `shadowDecimation`);
+ * the reconstruction pass's upsample mode brings it back to the render
+ * extent. The snapshot reports `decimation` and the output extent. The
  * production allocation is `STORAGE | COPY_SRC | COPY_DST`, never mapped,
  * and exposed through the stable read-only snapshot. Normal-frame execution
  * performs only a uniform upload and a compute submission — no map, no
@@ -215,8 +225,14 @@ export interface ShadowEffectiveOptions {
   readonly stepSize: number;
   readonly bias: number;
   readonly maxDistance: number;
-  /** #41 sanitized area-light sample count ({1,4,8,16}; default 8) */
+  /** #41 sanitized area-light sample count ({1,4,8,16}; default 4) */
   readonly samples: number;
+  /**
+   * Sanitized soft-shadow raster resolution (default `"half"`). Only
+   * effective on the soft path (see `shadowDecimation`), but it participates
+   * in the scheduler's option fingerprint either way.
+   */
+  readonly resolution: ShadowResolution;
 }
 
 /** Sanitization context: the #17-compatible stable defaults. */
@@ -241,8 +257,10 @@ export interface ShadowPassInput {
   /** CPU-compatible shadow options; sanitized like the oracle */
   readonly options?: ShadowOptions;
   /**
-   * #32 optional dispatch region (inclusive texel rows): only those rows
-   * are computed (`ceil(bandTexels / SHADOW_WORKGROUP_SIZE)` workgroups;
+   * #32 optional dispatch region (inclusive RENDER texel rows): only those
+   * rows are computed — on a half-resolution soft raster, the output rows
+   * `floor(y0 / 2) .. floor(y1 / 2)` (every output row whose render row lies
+   * in the band, plus at most one recomputed row above it) (`ceil(bandTexels / SHADOW_WORKGROUP_SIZE)` workgroups;
    * the in-shader index adds `y0 * width`), so texels outside the band are
    * never written. The march samples the retained height fields outside the
    * band (the scheduler guarantees they are unaffected). Bounds-safe by
@@ -269,6 +287,11 @@ export interface ShadowOutputBinding {
 export interface ShadowPassLastDispatch {
   readonly renderWidth: number;
   readonly renderHeight: number;
+  /** output raster decimation: 1 = render extent, 2 = half-resolution soft raster */
+  readonly decimation: number;
+  /** output raster extent (`ceil(render extent / decimation)`) */
+  readonly outputWidth: number;
+  readonly outputHeight: number;
   /** ceil(texels / SHADOW_WORKGROUP_SIZE) */
   readonly workgroupCountX: number;
   /** sanitized in-shader march iteration count (<= MAX_SHADOW_STEP_COUNT) */
@@ -284,10 +307,16 @@ export interface ShadowPassLastDispatch {
 
 /** Stable read-only snapshot of the visibility field after the last dispatch. */
 export interface ShadowPassSnapshot {
+  /** render extent (the input fields' extent) */
   readonly width: number;
   readonly height: number;
   readonly dpr: number;
   readonly workgroupSize: number;
+  /** output raster decimation (1 = render extent, 2 = half-resolution soft raster) */
+  readonly decimation: number;
+  /** output raster extent (`ceil(width / decimation) x ceil(height / decimation)`) */
+  readonly outputWidth: number;
+  readonly outputHeight: number;
   readonly output: ShadowOutputBinding;
   /** the effective (sanitized, f32-rounded) options that ran */
   readonly options: ShadowEffectiveOptions;
@@ -361,11 +390,13 @@ export function sanitizeShadowOptions(
     stepSize,
     bias: sanitizeF32NonNegative(options.bias, DEFAULT_BIAS),
     maxDistance,
-    // #41 area-light sample count ({1,4,8,16}; default 8). Only effective
+    // #41 area-light sample count ({1,4,8,16}; default 4). Only effective
     // when the scene light carries angularRadius > 0 (the shader's hard
     // path ignores it), but the sanitized value participates in the
     // scheduler's option fingerprint either way.
     samples: sanitizeShadowSamples(options.samples),
+    // soft-shadow raster resolution (default "half"); same fingerprint rule
+    resolution: sanitizeShadowResolution(options.resolution),
   };
 }
 
@@ -475,14 +506,37 @@ export class ShadowPass {
           `the scene diagonal/options are too large for a terminating march`,
       );
     }
+    // #41 area-light sampling state: the light's angular radius comes from
+    // the encoded scene header (scene-level truth, f32-packed), the sample
+    // count from the sanitized options. A degenerate cone (radius 0 or a
+    // single sample) selects the hard path in the shader.
+    const angularRadius = sanitizeAngularRadius(parsed.lightAngularRadius);
+    const softActive = angularRadius > 0 && options.samples > 1;
+    // Output raster: the render extent, or the half-resolution soft raster
+    // (output texel (ox, oy) = render texel (2ox, 2oy)).
+    const decimation = shadowDecimation(angularRadius, options.samples, options.resolution);
+    const outWidth = decimatedExtent(header.renderWidth, decimation);
+    const outHeight = decimatedExtent(header.renderHeight, decimation);
+    const outTexelCount = outWidth * outHeight;
     // #32 region dispatch: only the band rows are dispatched; the in-shader
     // guard is the exclusive region end, so the band stays in bounds and its
-    // dispatch padding never writes a retained texel.
-    const region = assertBandRegion(input.region, header.renderHeight);
-    const bandRows = region === null ? header.renderHeight : region.y1 - region.y0 + 1;
-    const bandTexels = header.renderWidth * bandRows;
+    // dispatch padding never writes a retained texel. The region names
+    // RENDER rows; on a decimated raster it maps to the output rows
+    // floor(y0 / d) .. floor(y1 / d) — a superset of the output rows whose
+    // render row lies in the band (the extra row above recomputes values the
+    // planner proved unchanged, so it is harmless) that is never empty.
+    const renderRegion = assertBandRegion(input.region, header.renderHeight);
+    const region =
+      renderRegion === null
+        ? null
+        : {
+            y0: Math.floor(renderRegion.y0 / decimation),
+            y1: Math.floor(renderRegion.y1 / decimation),
+          };
+    const bandRows = region === null ? outHeight : region.y1 - region.y0 + 1;
+    const bandTexels = outWidth * bandRows;
     const dispatchCountX = Math.ceil(bandTexels / SHADOW_WORKGROUP_SIZE);
-    const yOffset = region === null ? 0 : region.y0 * header.renderWidth;
+    const yOffset = region === null ? 0 : region.y0 * outWidth;
     // exclusive texel end of the dispatched region: 0 = full-frame sentinel;
     // on a band the shader guard regionEnd != 0 && g >= regionEnd stops the
     // dispatch padding from ever writing a retained texel outside the band
@@ -494,12 +548,12 @@ export class ShadowPass {
     const maxWorkgroups = this.assertDeviceLimits(dispatchCountX);
     const chunks = planDispatchChunks(
       region === null ? 0 : region.y0,
-      region === null ? header.renderHeight - 1 : region.y1,
-      header.renderWidth,
+      region === null ? outHeight - 1 : region.y1,
+      outWidth,
       SHADOW_WORKGROUP_SIZE,
       maxWorkgroups,
     );
-    const outputBytes = texelCount * SHADOW_OUTPUT_BYTES_PER_TEXEL;
+    const outputBytes = outTexelCount * SHADOW_OUTPUT_BYTES_PER_TEXEL;
     const fieldBindingBytes = texelCount * 4;
     const tileCount = shadowTileCount(header.renderWidth) * shadowTileCount(header.renderHeight);
     const tileMaxBytes = tileCount * 4;
@@ -593,14 +647,8 @@ export class ShadowPass {
     };
 
     let submissions = 0;
-    // #41 area-light sampling state: the light's angular radius comes from
-    // the encoded scene header (scene-level truth, f32-packed), the sample
-    // count from the sanitized options. The cone directions are computed
-    // ONCE here — identical f32 components to the CPU oracle's array — so
-    // both backends march the same directions. A degenerate cone (radius 0
-    // or a single sample) selects the hard path in the shader.
-    const angularRadius = sanitizeAngularRadius(parsed.lightAngularRadius);
-    const softActive = angularRadius > 0 && options.samples > 1;
+    // The cone directions are computed ONCE here — identical f32 components
+    // to the CPU oracle's array — so both backends march the same directions.
     const sampleCount = softActive ? options.samples : 1;
     // #43 ALL kernel variants' direction arrays — identical f32 components
     // to the CPU oracle's per-variant arrays, so both backends trace byte-
@@ -611,7 +659,7 @@ export class ShadowPass {
       : null;
     if (chunks === null) {
       // Historical frame: one params write + one encoder + one submission.
-      this.packUniform(header, parsed, options, stepCount, caster, yOffset, regionEnd, angularRadius, sampleCount, sampleDirVariants);
+      this.packUniform(header, parsed, options, stepCount, caster, yOffset, regionEnd, angularRadius, sampleCount, sampleDirVariants, decimation, outWidth);
       this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
       const encoder = this.device.createCommandEncoder({ label: "ukibori-shadow-pass" });
       const pass = encoder.beginComputePass(
@@ -637,7 +685,7 @@ export class ShadowPass {
       // happens).
       for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
         const chunk = chunks[chunkIndex];
-        const chunkYOffset = chunk.y0 * header.renderWidth;
+        const chunkYOffset = chunk.y0 * outWidth;
         this.packUniform(
           header,
           parsed,
@@ -649,6 +697,8 @@ export class ShadowPass {
           angularRadius,
           sampleCount,
           sampleDirVariants,
+          decimation,
+          outWidth,
         );
         this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
         const encoder = this.device.createCommandEncoder({ label: "ukibori-shadow-pass" });
@@ -671,6 +721,9 @@ export class ShadowPass {
     this.lastDispatch = {
       renderWidth: header.renderWidth,
       renderHeight: header.renderHeight,
+      decimation,
+      outputWidth: outWidth,
+      outputHeight: outHeight,
       workgroupCountX: dispatchCountX,
       stepCount,
       surfaceCount: header.surfaceCount,
@@ -704,12 +757,15 @@ export class ShadowPass {
     if (this.lastDispatch === null || this.lastOptions === null) {
       throw new Error("no dispatch: dispatch() has not completed or dispose() was called");
     }
-    const texelCount = this.lastDispatch.renderWidth * this.lastDispatch.renderHeight;
+    const texelCount = this.lastDispatch.outputWidth * this.lastDispatch.outputHeight;
     return {
       width: this.lastDispatch.renderWidth,
       height: this.lastDispatch.renderHeight,
       dpr: this.lastDpr,
       workgroupSize: SHADOW_WORKGROUP_SIZE,
+      decimation: this.lastDispatch.decimation,
+      outputWidth: this.lastDispatch.outputWidth,
+      outputHeight: this.lastDispatch.outputHeight,
       output: {
         buffer: this.allocation("outVisibility"),
         byteLength: texelCount * SHADOW_OUTPUT_BYTES_PER_TEXEL,
@@ -997,6 +1053,8 @@ export class ShadowPass {
     angularRadius: number,
     sampleCount: number,
     sampleDirVariants: Float32Array[] | null,
+    decimation: number,
+    outWidth: number,
   ): void {
     const view = new DataView(this.uniformBytes.buffer);
     view.setFloat32(0, header.dpr, true);
@@ -1026,8 +1084,9 @@ export class ShadowPass {
     // xyz only.
     view.setFloat32(80, angularRadius, true);
     view.setUint32(84, sampleCount, true);
-    view.setFloat32(88, 0, true);
-    view.setFloat32(92, 0, true);
+    // output raster decimation + width (the shader derives the output height)
+    view.setUint32(88, decimation, true);
+    view.setUint32(92, outWidth, true);
     if (sampleDirVariants === null) {
       for (let offset = 96; offset < SHADOW_PARAMS_BYTE_LENGTH; offset += 4) {
         view.setFloat32(offset, 0, true);

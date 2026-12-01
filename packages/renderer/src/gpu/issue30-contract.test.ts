@@ -80,9 +80,9 @@ interface PolicyEntry {
 const policyEntries = POLICY_TABLE as PolicyEntry[];
 
 describe("#30 catalog — every fixture has explicit metadata", () => {
-  it("pins the catalog version and fixture totals (121 compute + 22 presentation)", () => {
-    expect(CATALOG_VERSION).toBe(11);
-    expect(catalog.computeFixtures.length).toBe(121);
+  it("pins the catalog version and fixture totals (129 compute + 22 presentation)", () => {
+    expect(CATALOG_VERSION).toBe(12);
+    expect(catalog.computeFixtures.length).toBe(129);
     expect(catalog.presentationFixtures.length).toBe(22);
   });
 

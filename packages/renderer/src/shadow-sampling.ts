@@ -43,8 +43,56 @@ export const SHADOW_MAX_SAMPLES = 16;
 /** The documented candidate counts (powers of two; see the determinism note). */
 export const ALLOWED_SHADOW_SAMPLES: readonly number[] = [1, 4, 8, 16];
 
-/** Default sample count when `ShadowOptions.samples` is absent/invalid. */
-export const DEFAULT_SHADOW_SAMPLES = 8;
+/**
+ * Default sample count when `ShadowOptions.samples` is absent/invalid. Four
+ * samples keep the soft path affordable together with the half-resolution
+ * shadow raster; the reconstruction/upsample stage smooths the coarser
+ * sampling noise.
+ */
+export const DEFAULT_SHADOW_SAMPLES = 4;
+
+/**
+ * Raster resolution of the SOFT shadow visibility field:
+ *
+ * - `"half"` (default): the soft march runs only on the render texels with
+ *   even x AND even y (a `ceil(W / 2) x ceil(H / 2)` field whose texel
+ *   `(lx, ly)` is exactly the full-resolution value of texel `(2lx, 2ly)`),
+ *   and the reconstruction stage's upsample mode brings it back to the
+ *   render extent;
+ * - `"full"`: the historical one-march-per-render-texel field.
+ *
+ * Hard shadows (no area light, or a single sample) always run at full
+ * resolution; the option only affects the soft path.
+ */
+export type ShadowResolution = "half" | "full";
+
+/** Default soft-shadow raster resolution. */
+export const DEFAULT_SHADOW_RESOLUTION: ShadowResolution = "half";
+
+/** Sanitize `ShadowOptions.resolution`: only the literal `"full"` opts out of `"half"`. */
+export function sanitizeShadowResolution(resolution: unknown): ShadowResolution {
+  return resolution === "full" ? "full" : DEFAULT_SHADOW_RESOLUTION;
+}
+
+/**
+ * The shadow raster decimation shared by every backend (GPU pipeline, CPU
+ * `lightScene`, the WASM fallback and the browser oracle): `2` only when the
+ * SOFT path is active (sanitized `angularRadius > 0` and sanitized
+ * `samples > 1`) and the sanitized resolution is `"half"`, else `1`.
+ * Callers pass already-sanitized values.
+ */
+export function shadowDecimation(
+  angularRadius: number,
+  samples: number,
+  resolution: ShadowResolution,
+): 1 | 2 {
+  return angularRadius > 0 && samples > 1 && resolution === "half" ? 2 : 1;
+}
+
+/** Decimated raster extent along one axis (`ceil(extent / decimation)`). */
+export function decimatedExtent(extent: number, decimation: number): number {
+  return Math.floor((extent + decimation - 1) / decimation);
+}
 
 /**
  * #43 deterministic kernel-variant count. Neighboring texels must not share

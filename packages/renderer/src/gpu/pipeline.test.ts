@@ -924,12 +924,12 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
       active: boolean;
       mode: number;
     }> = [
-      { name: "angularRadius 0 (hard refine)", scene: sceneA(), shadowOptions: { samples: 8 }, active: true, mode: 1 },
-      { name: "samples 1 (hard refine)", scene: softSceneA, shadowOptions: { samples: 1 }, active: true, mode: 1 },
-      { name: "enabled false", scene: softSceneA, shadowOptions: { samples: 8, reconstruction: { enabled: false } }, active: false, mode: 0 },
-      { name: "radius 0 (soft bypass)", scene: softSceneA, shadowOptions: { samples: 8, reconstruction: { radius: 0 } }, active: false, mode: 0 },
-      { name: "radius 0 (hard bypass)", scene: sceneA(), shadowOptions: { samples: 8, reconstruction: { radius: 0 } }, active: false, mode: 0 },
-      { name: "radius 0 (samples 1 hard bypass)", scene: softSceneA, shadowOptions: { samples: 1, reconstruction: { radius: 0 } }, active: false, mode: 0 },
+      { name: "angularRadius 0 (hard refine)", scene: sceneA(), shadowOptions: { samples: 8, resolution: "full" }, active: true, mode: 1 },
+      { name: "samples 1 (hard refine)", scene: softSceneA, shadowOptions: { samples: 1, resolution: "full" }, active: true, mode: 1 },
+      { name: "enabled false", scene: softSceneA, shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: false } }, active: false, mode: 0 },
+      { name: "radius 0 (soft bypass)", scene: softSceneA, shadowOptions: { samples: 8, resolution: "full", reconstruction: { radius: 0 } }, active: false, mode: 0 },
+      { name: "radius 0 (hard bypass)", scene: sceneA(), shadowOptions: { samples: 8, resolution: "full", reconstruction: { radius: 0 } }, active: false, mode: 0 },
+      { name: "radius 0 (samples 1 hard bypass)", scene: softSceneA, shadowOptions: { samples: 1, resolution: "full", reconstruction: { radius: 0 } }, active: false, mode: 0 },
     ];
     for (const c of cases) {
       const { device, pipeline } = setup();
@@ -958,13 +958,13 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
     // #53: the hard frame runs the ring-rule refinement; the display field
     // is the refined output (the RAW {0,1} bytes stay the oracle source and
     // are exposed by the shadow snapshot for debugging/parity).
-    const hard = pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { samples: 8 } });
+    const hard = pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { samples: 8, resolution: "full" } });
     expect(hard.reconstructionActive).toBe(true);
     expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(1);
     const soft = pipeline.render({
       scene: softScene(Math.fround(0.2)),
       dpr: 1,
-      shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 2 } },
+      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 2 } },
     });
     expect(soft.invalidation.reasons).toEqual(["light-angular-radius"]);
     expect(soft.invalidation.executed).toEqual([
@@ -985,7 +985,7 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
     const reconOnly = pipeline.render({
       scene: softScene(Math.fround(0.2)),
       dpr: 1,
-      shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 4 } },
+      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 4 } },
     });
     expect(reconOnly.invalidation.reasons).toEqual(["reconstruction-options"]);
     expect(reconOnly.invalidation.executed).toEqual([
@@ -1005,14 +1005,14 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
     const soft = pipeline.render({
       scene: softScene(Math.fround(0.2)),
       dpr: 1,
-      shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 2 } },
+      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 2 } },
     });
     expect(soft.reconstructionActive).toBe(true);
     expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(0);
     // back to hard: the angularRadius change re-runs shadow/reconstruction/
     // lighting/presentation and MUST re-run the refinement in HARD mode
     // against the CURRENT raw field (never a stale soft-mode field)
-    const hard = pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { samples: 8 } });
+    const hard = pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { samples: 8, resolution: "full" } });
     expect(hard.invalidation.reasons).toEqual(["light-angular-radius"]);
     expect(hard.reconstructionActive).toBe(true);
     expect(pipeline.getSnapshot().reconstructionPass).not.toBeNull();
@@ -1021,7 +1021,7 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
     const softAgain = pipeline.render({
       scene: softScene(Math.fround(0.2)),
       dpr: 1,
-      shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 2 } },
+      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 2 } },
     });
     expect(softAgain.reconstructionActive).toBe(true);
     expect(pipeline.getSnapshot().reconstructionPass).not.toBeNull();
@@ -1033,16 +1033,75 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
     pipeline.render({
       scene: softScene(Math.fround(0.2)),
       dpr: 1,
-      shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 2 } },
+      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 2 } },
     });
     const disabled = pipeline.render({
       scene: softScene(Math.fround(0.2)),
       dpr: 1,
-      shadowOptions: { samples: 8, reconstruction: { enabled: false } },
+      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: false } },
     });
     expect(disabled.invalidation.reasons).toEqual(["reconstruction-options"]);
     expect(disabled.reconstructionActive).toBe(false);
     expect(pipeline.getSnapshot().reconstructionPass).toBeNull();
+  });
+
+  it("half-resolution soft frames (the default) always upsample through mode 2", () => {
+    const softSceneA = softScene(Math.fround(0.2));
+    for (const reconstruction of [undefined, { enabled: false }, { radius: 0 }, { radius: 4 }]) {
+      const { pipeline } = setup();
+      const stats = pipeline.render({ scene: softSceneA, dpr: 1, shadowOptions: { reconstruction } });
+      const name = JSON.stringify(reconstruction);
+      expect(stats.reconstructionActive, name).toBe(true);
+      const snapshot = pipeline.getSnapshot();
+      expect(snapshot.shadowPass.decimation, name).toBe(2);
+      expect(snapshot.shadowPass.options.samples, name).toBe(4);
+      expect(snapshot.shadowPass.outputWidth, name).toBe(50);
+      expect(snapshot.shadowPass.outputHeight, name).toBe(40);
+      expect(snapshot.reconstructionPass!.lastDispatch.mode, name).toBe(2);
+      expect(snapshot.reconstructionPass!.width, name).toBe(100);
+      expect(snapshot.reconstructionPass!.lastDispatch.upsampleRadius, name).toBe(
+        reconstruction?.radius === 4 ? 2 : 1,
+      );
+      // lighting consumes the render-extent upsampled field
+      expect(snapshot.lightingPass.width, name).toBe(100);
+    }
+  });
+
+  it("switching resolution half <-> full re-runs the shadow stage and swaps the kernel", () => {
+    const { pipeline } = setup();
+    const scene = softScene(Math.fround(0.2));
+    pipeline.render({ scene, dpr: 1, shadowOptions: { samples: 8 } });
+    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(2);
+    const full = pipeline.render({ scene, dpr: 1, shadowOptions: { samples: 8, resolution: "full" } });
+    expect(full.invalidation.reasons).toEqual(["shadow-options"]);
+    expect(full.invalidation.executed).toEqual(["shadow", "reconstruction", "lighting", "presentation"]);
+    expect(pipeline.getSnapshot().shadowPass.decimation).toBe(1);
+    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(0);
+    // full + disabled bypasses; switching back to half must re-enable mode 2
+    pipeline.render({
+      scene,
+      dpr: 1,
+      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: false } },
+    });
+    expect(pipeline.getSnapshot().reconstructionPass).toBeNull();
+    const half = pipeline.render({
+      scene,
+      dpr: 1,
+      shadowOptions: { samples: 8, reconstruction: { enabled: false } },
+    });
+    expect(half.invalidation.reasons).toEqual(["shadow-options"]);
+    expect(half.reconstructionActive).toBe(true);
+    expect(pipeline.getSnapshot().shadowPass.decimation).toBe(2);
+    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(2);
+  });
+
+  it("a resolution change on a hard frame keeps the full-resolution hard path", () => {
+    const { pipeline } = setup();
+    pipeline.render({ scene: sceneA(), dpr: 1 });
+    pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { resolution: "full" } });
+    const snapshot = pipeline.getSnapshot();
+    expect(snapshot.shadowPass.decimation).toBe(1);
+    expect(snapshot.reconstructionPass!.lastDispatch.mode).toBe(1);
   });
 });
 

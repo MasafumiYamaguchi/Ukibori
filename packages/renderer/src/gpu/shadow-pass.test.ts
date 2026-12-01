@@ -42,6 +42,8 @@ import {
 import type { ShadowPassInput } from "./shadow-pass";
 import { GPU_USAGE_STORAGE } from "./layout";
 import { computeSoftSampleDirections } from "../shadow-sampling";
+import { lightingVisibilityBindingFromShadowPass } from "./lighting-pass";
+import { presentationVisibilityBindingFromShadowPass } from "./presentation-pass";
 
 // ---------------------------------------------------------------------------
 // Realistic structural mock: implements the same GpuComputeDeviceLike surface
@@ -795,7 +797,7 @@ describe("ShadowPass — uniform packing and caster info", () => {
     const pass = new ShadowPass(mock);
     pass.dispatch({ ...input, options: { stepSize: 0.25, bias: 0.1, maxDistance: 12 } });
     const snapshot = pass.getSnapshot();
-      expect(snapshot.options).toEqual({ stepSize: 0.25, bias: Math.fround(0.1), maxDistance: 12, samples: 8 });
+      expect(snapshot.options).toEqual({ stepSize: 0.25, bias: Math.fround(0.1), maxDistance: 12, samples: 4, resolution: "half" });
     expect(snapshot.lastDispatch).toMatchObject({
       renderWidth: 100,
       renderHeight: 80,
@@ -899,7 +901,7 @@ describe("ShadowPass — command order and dispatch dims", () => {
     expect(view.getFloat32(36, true)).toBe(0); // new bias
     expect(view.getFloat32(40, true)).toBe(20); // new maxDistance
     expect(view.getUint32(64, true)).toBe(20); // new stepCount
-      expect(pass.getSnapshot().options).toEqual({ stepSize: 1, bias: 0, maxDistance: 20, samples: 8 });
+      expect(pass.getSnapshot().options).toEqual({ stepSize: 1, bias: 0, maxDistance: 20, samples: 4, resolution: "half" });
   });
 
   it("never maps or reads back during normal dispatch (no readback surface)", () => {
@@ -1212,6 +1214,116 @@ describe("ShadowPass — pre-device rejection", () => {
 // only — numeric parity is the real-GPU browser test, never a mock claim.
 // ---------------------------------------------------------------------------
 
+describe("ShadowPass — half-resolution soft raster", () => {
+  // 100x80 render extent at DPR 1 (shadowScene); 125x100 at DPR 1.25 gives
+  // an odd width.
+  const marchEntry = (mock: MockDevice) =>
+    mock.bindGroups.find((g) => g.bindGroup.label === "ukibori-shadow-pass")!;
+
+  it("defaults the soft path to a ceil(W/2) x ceil(H/2) output raster", () => {
+    const { mock } = setup();
+    const { input } = dispatchHeightAndInput(heightSetup(), shadowScene(0.2));
+    const pass = new ShadowPass(mock);
+    const stats = pass.dispatch(input);
+    const snapshot = pass.getSnapshot();
+    expect(snapshot.options.resolution).toBe("half");
+    expect(snapshot.width).toBe(100);
+    expect(snapshot.height).toBe(80);
+    expect(snapshot.decimation).toBe(2);
+    expect(snapshot.outputWidth).toBe(50);
+    expect(snapshot.outputHeight).toBe(40);
+    expect(snapshot.output.byteLength).toBe(50 * 40 * 4);
+    expect(snapshot.lastDispatch).toMatchObject({ decimation: 2, outputWidth: 50, outputHeight: 40 });
+    expect(stats.workgroupCountX).toBe(Math.ceil((50 * 40) / SHADOW_WORKGROUP_SIZE));
+    // the output binding range is the low raster; the inputs stay full size
+    const entries = marchEntry(mock).entries;
+    expect((entries.find((e) => e.binding === 5)!.resource as { size: number }).size).toBe(50 * 40 * 4);
+    expect((entries.find((e) => e.binding === 1)!.resource as { size: number }).size).toBe(100 * 80 * 4);
+    const view = new DataView(mock.writes.at(-1)!.bytes.buffer);
+    expect(view.getUint32(48, true)).toBe(100); // render width (input indexing)
+    expect(view.getUint32(52, true)).toBe(80);
+    expect(view.getUint32(88, true)).toBe(2); // decimation
+    expect(view.getUint32(92, true)).toBe(50); // output width
+  });
+
+  it("keeps the render extent for resolution: full and for every hard path", () => {
+    for (const [angularRadius, options] of [
+      [0.2, { resolution: "full" as const }],
+      [undefined, {}],
+      [0.2, { samples: 1 }],
+    ] as const) {
+      const { mock } = setup();
+      const { input } = dispatchHeightAndInput(heightSetup(), shadowScene(angularRadius));
+      const pass = new ShadowPass(mock);
+      pass.dispatch({ ...input, options });
+      const snapshot = pass.getSnapshot();
+      expect(snapshot.decimation).toBe(1);
+      expect(snapshot.outputWidth).toBe(100);
+      expect(snapshot.outputHeight).toBe(80);
+      expect(snapshot.output.byteLength).toBe(100 * 80 * 4);
+      const view = new DataView(mock.writes.at(-1)!.bytes.buffer);
+      expect(view.getUint32(88, true)).toBe(1);
+      expect(view.getUint32(92, true)).toBe(100);
+    }
+  });
+
+  it("sanitizes the resolution option (anything but 'full' is 'half')", () => {
+    const ctx = { sceneDiagonal: 100, lightXYLength: 1 };
+    expect(sanitizeShadowOptions({}, ctx).resolution).toBe("half");
+    expect(sanitizeShadowOptions({ resolution: "full" }, ctx).resolution).toBe("full");
+    expect(
+      sanitizeShadowOptions({ resolution: "quarter" as unknown as "half" }, ctx).resolution,
+    ).toBe("half");
+  });
+
+  it("rounds odd render extents up", () => {
+    const { mock } = setup();
+    const { input } = dispatchHeightAndInput(heightSetup(), shadowScene(0.2), 1.25);
+    const pass = new ShadowPass(mock);
+    pass.dispatch(input);
+    const snapshot = pass.getSnapshot();
+    expect(snapshot.width).toBe(125);
+    expect(snapshot.height).toBe(100);
+    expect(snapshot.outputWidth).toBe(63);
+    expect(snapshot.outputHeight).toBe(50);
+  });
+
+  it("maps a render band to the output rows floor(y0/2)..floor(y1/2)", () => {
+    for (const [region, low] of [
+      [{ y0: 10, y1: 20 }, { y0: 5, y1: 10 }],
+      [{ y0: 11, y1: 21 }, { y0: 5, y1: 10 }],
+      [{ y0: 7, y1: 7 }, { y0: 3, y1: 3 }],
+      [{ y0: 0, y1: 79 }, { y0: 0, y1: 39 }],
+    ] as const) {
+      const { mock } = setup();
+      const { input } = dispatchHeightAndInput(heightSetup(), shadowScene(0.2));
+      const pass = new ShadowPass(mock);
+      const stats = pass.dispatch({ ...input, region });
+      const rows = low.y1 - low.y0 + 1;
+      expect(stats.workgroupCountX).toBe(Math.ceil((50 * rows) / SHADOW_WORKGROUP_SIZE));
+      const view = new DataView(mock.writes.at(-1)!.bytes.buffer);
+      expect(view.getUint32(72, true)).toBe(low.y0 * 50); // yOffset (output texels)
+      expect(view.getUint32(76, true)).toBe((low.y1 + 1) * 50); // regionEnd
+    }
+  });
+
+  it("refuses to hand a decimated raster to lighting/presentation directly", () => {
+    const { mock } = setup();
+    const { input } = dispatchHeightAndInput(heightSetup(), shadowScene(0.2));
+    const pass = new ShadowPass(mock);
+    pass.dispatch(input);
+    expect(() => lightingVisibilityBindingFromShadowPass(pass.getSnapshot())).toThrow(/decimated/);
+    expect(() => presentationVisibilityBindingFromShadowPass(pass.getSnapshot())).toThrow(/decimated/);
+    pass.dispatch({ ...input, options: { resolution: "full" } });
+    expect(lightingVisibilityBindingFromShadowPass(pass.getSnapshot()).byteLength).toBe(100 * 80 * 4);
+  });
+
+  it("pins the decimation fields in the params struct", () => {
+    expect(SHADOW_PASS_WGSL).toContain("decimation: u32,      // 88");
+    expect(SHADOW_PASS_WGSL).toContain("outWidth: u32,        // 92");
+  });
+});
+
 describe("ShadowPass shader — binding contract", () => {
   it("declares the exact group-0 bindings with the documented meanings", () => {
     expect(SHADOW_PASS_WGSL).toContain("@group(0) @binding(0) var<uniform> params: ShadowPassParams;");
@@ -1262,7 +1374,10 @@ describe("ShadowPass shader — binding contract", () => {
 
   it("keeps the documented workgroup size and in-shader bounds guards", () => {
     expect(SHADOW_PASS_WGSL).toContain("@workgroup_size(SHADOW_WORKGROUP_SIZE)");
-    expect(SHADOW_PASS_WGSL).toContain("let texelCount = params.width * params.height;");
+    // g indexes the OUTPUT raster (the render extent, or the half-resolution
+    // soft raster whose height the shader derives from the decimation)
+    expect(SHADOW_PASS_WGSL).toContain("let outHeight = (params.height - 1u) / params.decimation + 1u;");
+    expect(SHADOW_PASS_WGSL).toContain("let texelCount = params.outWidth * outHeight;");
     expect(SHADOW_PASS_WGSL).toContain("if (g >= texelCount) {");
     expect(SHADOW_PASS_WGSL).toContain("if (params.regionEnd != 0u && g >= params.regionEnd) {");
   });
@@ -1323,7 +1438,11 @@ describe("ShadowPass shader — CPU shadow semantics pinned in WGSL", () => {
   it("maps render texels through the DPR center convention", () => {
     expect(SHADOW_PASS_WGSL).toContain("let px = (f32(tx) + 0.5) / params.dpr;");
     expect(SHADOW_PASS_WGSL).toContain("let py = (f32(ty) + 0.5) / params.dpr;");
-    expect(SHADOW_PASS_WGSL).toContain("let rz0 = inHeight[g];");
+    // output texel (ox, oy) marches render texel (ox * d, oy * d)
+    expect(SHADOW_PASS_WGSL).toContain("let tx = (g % params.outWidth) * params.decimation;");
+    expect(SHADOW_PASS_WGSL).toContain("let ty = (g / params.outWidth) * params.decimation;");
+    expect(SHADOW_PASS_WGSL).toContain("let src = ty * params.width + tx;");
+    expect(SHADOW_PASS_WGSL).toContain("let rz0 = inHeight[src];");
   });
 
   it("marches toward the light with the fixed signs and the inclusive pixel-center bounds", () => {
@@ -1382,7 +1501,7 @@ describe("ShadowPass shader — CPU shadow semantics pinned in WGSL", () => {
   it("implements the receiver/background rules and the no-caster early exit", () => {
     // NO_OWNER (base plane) receives shadows; the flag gate is
     // receivesShadow (bit 1), never castsShadow
-    expect(SHADOW_PASS_WGSL).toContain("let owner = objectId[g];");
+    expect(SHADOW_PASS_WGSL).toContain("let owner = objectId[src];");
     expect(SHADOW_PASS_WGSL).toContain("if (owner != NO_OWNER && owner < params.surfaceCount) {");
     expect(SHADOW_PASS_WGSL).toContain(
       "receives = (surfaces[owner].flags & FLAG_RECEIVES_SHADOW) != 0u;",

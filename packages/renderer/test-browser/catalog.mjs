@@ -27,7 +27,7 @@
 // supported by the scene contract —there is NO rotation/skew support, and
 // the catalog never claims any.
 
-export const CATALOG_VERSION = 11;
+export const CATALOG_VERSION = 12;
 
 // #48 adversarial ShadowPass fixtures.  The real-WebGPU parity harness uses
 // this explicit set as a runtime gate (rather than relying on fixture names
@@ -637,7 +637,9 @@ export function createCatalog(api) {
         })],
         light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius },
       }),
-      shadowOptions: { samples },
+      // the historical FULL-resolution soft raster (the half-resolution
+      // default has its own fixtures, `halfResolutionSoftScene`)
+      shadowOptions: { samples, resolution: "full" },
     };
   }
 
@@ -696,7 +698,53 @@ export function createCatalog(api) {
           ...lightOverrides,
         },
       }),
-      shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 4 } },
+      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 4 } },
+    };
+  }
+
+  /**
+   * Half-resolution soft raster fixture (`resolution: "half"`, the default):
+   * the ShadowPass writes the ceil(W/2) x ceil(H/2) raster that must equal the
+   * CPU `computeDecimatedVisibility` EXACTLY, and the harness always runs the
+   * reconstruction pass in upsample mode (2) against `upsampleVisibility`
+   * with the reconstruction tolerance. `samples` undefined uses the renderer
+   * default (4). `extraSurfaces` adds receivers (thin parts) next to the slab.
+   */
+  function halfResolutionSoftScene({
+    width = 16,
+    height = 16,
+    separation = 10,
+    samples,
+    reconstruction,
+    extraSurfaces = [],
+    mask = false,
+  } = {}) {
+    const caster = mask
+      ? shadowSurface({
+          id: "glyph",
+          position: { x: 6, y: 6 },
+          size: { x: 8, y: 8 },
+          elevation: 4,
+          shape: { kind: "mask", mask: { width: 4, height: 4, alpha: new Float32Array(16).fill(1) } },
+        })
+      : shadowSurface({
+          id: "slab",
+          position: { x: 8, y: 2 },
+          size: { x: 6, y: 3 },
+          elevation: separation,
+        });
+    return {
+      scene: createScene({
+        width,
+        height,
+        surfaces: [caster, ...extraSurfaces],
+        light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius: Math.fround(0.2) },
+      }),
+      shadowOptions: {
+        ...(samples !== undefined ? { samples } : {}),
+        ...(reconstruction !== undefined ? { reconstruction } : {}),
+      },
+      ...(reconstruction !== undefined ? { reconstructionOptions: reconstruction } : {}),
     };
   }
 
@@ -830,7 +878,9 @@ export function createCatalog(api) {
         })],
         light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius },
       }),
-      shadowOptions: { samples },
+      // the historical FULL-resolution soft raster (the half-resolution
+      // default has its own fixtures, `halfResolutionSoftScene`)
+      shadowOptions: { samples, resolution: "full" },
     };
   }
 
@@ -1023,7 +1073,7 @@ export function createCatalog(api) {
         shape: { kind: "roundedRect", radius: 4 },
         profile: { kind: "bevel" },
       }),
-    ], LIGHT_FROM_RIGHT, { stepSize: 0.5, bias: 0.5, maxDistance: 32, samples });
+    ], LIGHT_FROM_RIGHT, { stepSize: 0.5, bias: 0.5, maxDistance: 32, samples, resolution: "full" });
     return {
       ...base,
       scene: createScene({
@@ -1247,6 +1297,41 @@ export function createCatalog(api) {
     {
       ...softShadowReconstructionScene(Math.fround(0.25), 4, 6, 1),
       name: "shadow-reconstruction-nondyadic-9-tap-r1",
+      dpr: 1,
+    },
+    // Half-resolution soft raster (the default `resolution: "half"`): the raw
+    // decimated raster must match computeDecimatedVisibility EXACTLY and the
+    // mode 2 upsample must match upsampleVisibility within the
+    // reconstruction tolerance (DPR 1 / 1.5 / 2, odd extents, a mask
+    // caster, parts narrower than the 2-texel tap spacing, and
+    // reconstruction disabled — the upsample still runs at radius 1).
+    { ...halfResolutionSoftScene(), name: "shadow-half-dpr1", dpr: 1 },
+    { ...halfResolutionSoftScene(), name: "shadow-half-dpr1.5", dpr: 1.5 },
+    { ...halfResolutionSoftScene({ reconstruction: { enabled: true, radius: 2 } }), name: "shadow-half-dpr2", dpr: 2 },
+    { ...halfResolutionSoftScene({ width: 15, height: 13 }), name: "shadow-half-odd-extent", dpr: 1 },
+    { ...halfResolutionSoftScene({ samples: 8, mask: true }), name: "shadow-half-mask-caster", dpr: 1 },
+    {
+      ...halfResolutionSoftScene({
+        width: 24,
+        extraSurfaces: [
+          // a 1-texel strip at an odd column (no representative of its own)
+          // and a 2-texel strip with a height step inside it
+          shadowSurface({ id: "thin-1", position: { x: 17, y: 4 }, size: { x: 1, y: 10 }, elevation: 1, castsShadow: false }),
+          shadowSurface({ id: "thin-2a", position: { x: 19, y: 4 }, size: { x: 1, y: 10 }, elevation: 3, castsShadow: false }),
+          shadowSurface({ id: "thin-2b", position: { x: 20, y: 4 }, size: { x: 1, y: 10 }, elevation: 1, castsShadow: false }),
+        ],
+      }),
+      name: "shadow-half-thin-parts",
+      dpr: 1,
+    },
+    {
+      ...halfResolutionSoftScene({ reconstruction: { enabled: false } }),
+      name: "shadow-half-reconstruction-disabled",
+      dpr: 1,
+    },
+    {
+      ...halfResolutionSoftScene({ reconstruction: { enabled: true, radius: 4 } }),
+      name: "shadow-half-radius-4",
       dpr: 1,
     },
     // #53 HARD-mode ring-rule edge refinement: the reconstruction pass runs
@@ -1833,10 +1918,11 @@ export function createCatalog(api) {
     // (128 * 0.25 = 32, 128 * 0.5 = 64, 128 * 0.75 = 96), so NO texel ever
     // lands on a halfway quantization boundary —the fixture stays portable
     // across WebGPU backends instead of depending on a rounding tie-break.
-    // samples=4 deliberately DIFFERS from the renderer default (8): if the
+    // resolution "full" deliberately DIFFERS from the renderer default
+    // ("half", which would upsample into non-dyadic values): if the
     // fixture's shadowOptions stopped being forwarded to pipeline.render,
-    // the canvas would silently fall back to 8-sample visibility and this
-    // fixture would fail.
+    // the canvas would silently fall back to the half-resolution upsample
+    // and this fixture would fail. (samples=4 is now also the default.)
     // #43: the pipeline reconstructs the soft field by DEFAULT, which would
     // break this fixture's integral-product portability argument (recon
     // quotients are non-dyadic); this fixture tests the RAW dyadic field
@@ -1846,7 +1932,7 @@ export function createCatalog(api) {
     {
       name: "present-soft-shadow-custom-tint-alpha",
       ...softShadowScene(Math.fround(0.25), 4, 6),
-      shadowOptions: { samples: 4, reconstruction: { enabled: false } },
+      shadowOptions: { samples: 4, resolution: "full", reconstruction: { enabled: false } },
       dpr: 1,
       compositeOptions: { shadowColor: [200, 40, 220], shadowAlpha: 0.5 },
     },
@@ -2111,6 +2197,14 @@ export function createCatalog(api) {
     "shadow-reconstruction-dpr1.5": ["shadow-visibility", "soft-shadow", "reconstruction", "dpr-1.5", "fractional-extent"],
     "shadow-reconstruction-dpr2": ["shadow-visibility", "soft-shadow", "reconstruction", "dpr-2"],
     "shadow-reconstruction-nondyadic-9-tap-r1": ["shadow-visibility", "soft-shadow", "reconstruction"],
+    "shadow-half-dpr1": ["shadow-visibility", "soft-shadow", "reconstruction"],
+    "shadow-half-dpr1.5": ["shadow-visibility", "soft-shadow", "reconstruction", "dpr-1.5", "fractional-extent"],
+    "shadow-half-dpr2": ["shadow-visibility", "soft-shadow", "reconstruction", "dpr-2"],
+    "shadow-half-odd-extent": ["shadow-visibility", "soft-shadow", "reconstruction", "fractional-extent"],
+    "shadow-half-mask-caster": ["shadow-visibility", "soft-shadow", "reconstruction", "mask-shape", "glyph-shape"],
+    "shadow-half-thin-parts": ["shadow-visibility", "soft-shadow", "reconstruction", "sampling-boundary"],
+    "shadow-half-reconstruction-disabled": ["shadow-visibility", "soft-shadow", "reconstruction"],
+    "shadow-half-radius-4": ["shadow-visibility", "soft-shadow", "reconstruction"],
     "shadow-reconstruction-hard-slab-r2": ["shadow-visibility", "reconstruction", "static-golden"],
     "shadow-reconstruction-hard-mask-caster": ["shadow-visibility", "reconstruction", "mask-shape", "glyph-shape", "static-golden"],
     "shadow-reconstruction-hard-thin-caster": ["shadow-visibility", "reconstruction", "sampling-boundary", "clipping", "static-golden"],

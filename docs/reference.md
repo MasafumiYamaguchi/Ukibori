@@ -40,7 +40,7 @@ React層は薄いlifecycle/API層であり、rendererのセマンティクスを
 | `backend` | `"auto"` / `"cpu"` / `"webgpu"` / `"css"`。auto=実WebGPU(直接canvas提示)を最優先、失敗時はCPU reference rendererへ一度だけfallback。`"cpu"`=物理層(CPU reference renderer)。`"webgpu"`=WebGPU専用(失敗時は明示ラベルのCSS近似へ)。`"css"`=**明示的に近似とラベル付けされたbox-shadowフォールバック**(物理レンダリングではない) |
 | `quality` / `dpr` | レンダーターゲットのスケール方針(`low` 0.75× / `medium` 1× / `high` 1.5× devicePixelRatio)。scene単位は常にCSS px(#13) |
 | `stage` | #20 stage-root overlay契約。既定はprovider自身のwrapper要素(surfaceはその中に置く)。unmountでクリーンに破棄 |
-| `shadow` / `margin` / `compositing` | 影パス(#17、CSS px、DPR不変) / シーン余白 / overlay合成マッピング |
+| `shadow` / `margin` / `compositing` | 影パス(#17、CSS px、DPR不変) / シーン余白 / overlay合成マッピング。`shadow.samples`(1/4/8/16)はソフトシャドウのサンプル数で、既定は4。`shadow.resolution`(`"half"` / `"full"`)は影の計算解像度で、既定の`"half"`はソフトシャドウ(`angularRadius > 0` かつ `samples > 1`)だけを縦横半分の格子で計算して全解像度へ拡大します。ハードシャドウは常に全解像度です。`"full"`で従来の全解像度計算に戻せます。半解像度では`shadow.reconstruction.enabled: false`でも拡大は必ず走ります |
 | `highContrast` | `"auto"`(既定): `prefers-contrast: more` / `forced-colors: active` で物理層を無効化し、アプリ自身のハイコントラストCSSがそのまま効くようにする(明確なseam) |
 | `onError` / `onReady` / `schedule` | エラー報告 / レイヤー取得(テストseam) / render scheduler(テストseam) |
 
