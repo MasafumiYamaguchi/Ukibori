@@ -1209,18 +1209,20 @@ describe("HeightPass shaders  ECPU semantics pinned in WGSL", () => {
     }
   });
 
-  it("mirrors computeMaskSdf thresholds, padding, 2x boundary grid and bilinear sampling", () => {
+  it("mirrors computeMaskSdf coverage, padding, contour segments and bilinear sampling", () => {
     expect(MASK_SDF_WGSL).toContain("const PAD: u32 = 1u;");
-    expect(MASK_SDF_WGSL).toContain("const U8_INK_THRESHOLD: u32 = 128u;");
-    expect(MASK_SDF_WGSL).toContain("const F32_INK_THRESHOLD: f32 = 0.5;");
-    expect(MASK_SDF_WGSL).toContain(">= U8_INK_THRESHOLD");
-    expect(MASK_SDF_WGSL).toContain(">= F32_INK_THRESHOLD");
-    // exact boundary scan: perpendicular distances per row/column band plus
-    // Euclidean distance to the nearest segment endpoint
-    expect(MASK_SDF_WGSL).toContain("vert = min(vert, abs(px - f32(2u * cc + 2u)));");
-    expect(MASK_SDF_WGSL).toContain("hor = min(hor, abs(py - f32(2u * rr + 2u)));");
-    expect(MASK_SDF_WGSL).toContain("corner = min(corner,");
-    expect(MASK_SDF_WGSL).toContain("let dist2x = min(vert, min(hor, sqrt(corner)));");
+    // coverage: u8 alpha / 255, f32 alpha as stored, transparent padding
+    expect(MASK_SDF_WGSL).toContain("return f32(readAlphaByte(blob, i)) / 255.0;");
+    expect(MASK_SDF_WGSL).toContain("return 0.0; // virtual transparent padding");
+    // marching squares over the padded centers: ink is coverage >= 0.5, the
+    // contour crosses where linear interpolation reaches 0.5
+    expect(MASK_SDF_WGSL).toContain("if (a00 >= 0.5) { code |= 1u; }");
+    expect(MASK_SDF_WGSL).toContain("return (0.5 - a) / (b - a);");
+    expect(MASK_SDF_WGSL).toContain("let connected = ((a00 + a10) + (a01 + a11)) * 0.25 >= 0.5;");
+    // a block without partial coverage keeps a square corner
+    expect(MASK_SDF_WGSL).toContain("let hard = isHard(a00) && isHard(a10) && isHard(a01) && isHard(a11);");
+    expect(MASK_SDF_WGSL).toContain("return min(segmentDistance2(p, a, center), segmentDistance2(p, center, b));");
+    expect(MASK_SDF_WGSL).toContain("let inside = coverageAt(maskIndex, r, c) >= 0.5;");
     expect(MASK_SDF_WGSL).toContain("select(distance, -distance, inside);");
     // composition samples the padded grid bilinearly with raster-edge clamping
     for (const wgsl of COMPOSE_MODULES) {

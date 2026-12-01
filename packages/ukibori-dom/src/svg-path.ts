@@ -6,7 +6,8 @@ const DEFAULT_CACHE_LIMIT = 64;
 
 /**
  * Option A quality policy: keep Canvas2D's antialiased coverage at the
- * effective device footprint and feed it to the existing binary SDF path.
+ * effective device footprint. The renderer reads the outline from that
+ * coverage at sub-pixel precision, so the raster is not supersampled.
  * This token is part of the cache key so a future quality policy cannot
  * accidentally reuse masks made with different raster settings.
  */

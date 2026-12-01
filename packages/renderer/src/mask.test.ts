@@ -118,3 +118,66 @@ describe("sampleMaskSdfAt", () => {
     expect(at(sdf, 1, 0)).toBeCloseTo(-0.5, 6);
   });
 });
+
+describe("sub-pixel contour from anti-aliased coverage", () => {
+  /** Supersampled coverage of a disc: what a canvas rasterizer would produce. */
+  function disc(size: number, cx: number, cy: number, radius: number): { width: number; height: number; alpha: Float32Array } {
+    const alpha = new Float32Array(size * size), ss = 8;
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      let hit = 0;
+      for (let j = 0; j < ss; j++) for (let i = 0; i < ss; i++) if (Math.hypot(x + (i + 0.5) / ss - cx, y + (j + 0.5) / ss - cy) <= radius) hit++;
+      alpha[y * size + x] = hit / (ss * ss);
+    }
+    return { width: size, height: size, alpha };
+  }
+  const worstError = (mask: { width: number; height: number; alpha: Float32Array }, cx: number, cy: number, radius: number) => {
+    const sdf = computeMaskSdf(mask);
+    let worst = 0;
+    for (let y = 2; y < mask.height - 2; y += 0.37) for (let x = 2; x < mask.width - 2; x += 0.41) {
+      const truth = Math.hypot(x - cx, y - cy) - radius;
+      if (Math.abs(truth) < 3) worst = Math.max(worst, Math.abs(sampleMaskSdfAt(sdf, x, y) - truth));
+    }
+    return worst;
+  };
+
+  it("places a circle's outline well inside a pixel, at any sub-pixel offset", () => {
+    for (const [cx, cy, radius] of [[16, 16, 9], [15.6, 16.3, 9.4], [16.25, 15.75, 6.7]]) {
+      expect(worstError(disc(32, cx, cy, radius), cx, cy, radius)).toBeLessThan(0.2);
+    }
+  });
+
+  it("is far closer to the true outline than the thresholded raster", () => {
+    const cx = 15.6, cy = 16.3, radius = 9.4, soft = disc(32, cx, cy, radius);
+    const hard = { ...soft, alpha: soft.alpha.map(a => (a >= 0.5 ? 1 : 0)) };
+    expect(worstError(soft, cx, cy, radius) * 2.5).toBeLessThan(worstError(hard, cx, cy, radius));
+  });
+
+  it("follows a straight edge at a fractional position exactly", () => {
+    // Ink covers x < 3.3: the fourth column is 30% covered.
+    const alpha = new Float32Array(8 * 8);
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) alpha[y * 8 + x] = x < 3 ? 1 : x === 3 ? 0.3 : 0;
+    const sdf = computeMaskSdf({ width: 8, height: 8, alpha });
+    // Linear interpolation between the 1.0 and 0.3 columns reaches 0.5 at x = 3.214.
+    const edge = 2.5 + 0.5 / 0.7;
+    // (Left of x = 1.6 the raster's own left edge is nearer.)
+    for (const x of [2.5, 3.5, 4.5, 5.5]) expect(sampleMaskSdfAt(sdf, x, 4)).toBeCloseTo(x - edge, 5);
+  });
+
+  it("handles a center at exactly one half and a mask with no contour", () => {
+    const half = computeMaskSdf({ width: 3, height: 3, alpha: new Float32Array([0, 0, 0, 0, 0.5, 0, 0, 0, 0]) });
+    expect(Array.from(half.sdf).every(Number.isFinite)).toBe(true);
+    expect(half.sdf[2 * 5 + 2]).toBeLessThanOrEqual(0);
+    const empty = computeMaskSdf({ width: 3, height: 3, alpha: new Float32Array(9) });
+    expect(Array.from(empty.sdf).every(d => d > 3)).toBe(true);
+  });
+
+  it("stays fast on a large solid shape", () => {
+    const size = 400, alpha = new Float32Array(size * size);
+    for (let y = 40; y < 360; y++) for (let x = 40; x < 360; x++) alpha[y * size + x] = 1;
+    const started = performance.now();
+    const sdf = computeMaskSdf({ width: size, height: size, alpha });
+    expect(sdf.sdf[(200 + 1) * (size + 2) + 200 + 1]).toBeCloseTo(-159.5, 3);
+    expect(performance.now() - started).toBeLessThan(4000);
+  });
+});
+

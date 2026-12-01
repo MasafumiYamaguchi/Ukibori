@@ -4,23 +4,28 @@ import type { MaskSource } from "./scene";
 /**
  * #19 mask geometry: alpha mask -> signed distance field.
  *
- * The mask's binary silhouette (alpha >= 0.5, i.e. >= 128 for Uint8) is
- * converted to a signed distance field in MASK PIXEL units, measured to the
- * ACTUAL SILHOUETTE BOUNDARY GEOMETRY (the axis-aligned unit segments
- * separating ink cells from empty cells), not to opposite-class pixel
- * centers:
+ * The silhouette is the 0.5 iso-contour of the mask's coverage, recovered as
+ * a polyline by marching squares over the pixel centers, and the field is the
+ * distance in MASK PIXEL units from each center to that polyline:
  *
- * - the EDT domain is padded with virtual transparent pixels so ink touching
- *   the raster edge has a proper outer boundary; the padded grid is kept in
- *   the result and the continuous sampler interpolates within it, so the
- *   raster edge samples `d = 0` exactly
- * - the exact distance from a pixel center to the boundary segment set is
- *   the minimum of: the perpendicular distance to a vertical segment in the
- *   same row band, the perpendicular distance to a horizontal segment in the
- *   same column band, and the distance to the nearest segment endpoint
- *   (corner point). All three are computed exactly on a 2x grid: 1D
- *   Felzenszwalb-Huttenlocher per row/column band for the perpendiculars and
- *   a 2D FH EDT with the corner points as seeds.
+ * - the grid is padded with one ring of virtual transparent pixels so ink
+ *   touching the raster edge has a proper outer boundary; the padded grid is
+ *   kept in the result and the continuous sampler interpolates within it
+ * - between two neighboring centers on opposite sides of 0.5, the contour
+ *   crosses where linear interpolation of their coverage reaches 0.5. An
+ *   anti-aliased raster therefore places the outline at sub-pixel positions
+ *   instead of on pixel boundaries; a binary raster crosses at the midpoint
+ * - each 2x2 block of centers joins its crossings with straight segments.
+ *   The two-diagonal case is resolved by the mean coverage of the four
+ *   centers (>= 0.5 keeps the ink connected)
+ * - a block whose four centers are all fully covered or fully empty carries
+ *   no sub-pixel information, so a corner there stays square: its crossings
+ *   are joined through the block center instead of diagonally. A binary
+ *   raster therefore keeps its exact pixel-staircase outline
+ * - a center is inside when its own coverage is >= 0.5 (>= 128 for Uint8)
+ *
+ * Arithmetic that decides the geometry is rounded to f32 so the GPU scan
+ * (gpu/height-pass-wgsl.ts) builds the same segments.
  *
  * Sign convention matches the rounded-rect SDF: negative inside, positive
  * outside.
@@ -60,108 +65,153 @@ export function getMaskSdf(mask: MaskSource): MaskSdf {
   return sdf;
 }
 
+const f32 = Math.fround;
+/** Half the diagonal of a unit block: how far a segment can be from its block center. */
+const BLOCK_REACH = Math.SQRT1_2;
+
+/** Most segments one block can hold: two joins, each bent through the center. */
+export const BLOCK_SEGMENT_CAPACITY = 4;
+
+/** Where coverage crosses 0.5 between two centers with coverage `a` then `b`, in [0, 1]. */
+export function contourCrossing(a: number, b: number): number {
+  return f32(f32(0.5 - a) / f32(b - a));
+}
+
+/**
+ * Contour segments of the block whose top-left center is (c, r), written to
+ * `out` from `at` as x0, y0, x1, y1 in padded center coordinates (room for
+ * BLOCK_SEGMENT_CAPACITY segments). Returns the count.
+ */
+export function blockSegments(a00: number, a10: number, a01: number, a11: number, c: number, r: number, out: Float32Array, at: number): number {
+  const code = (a00 >= 0.5 ? 1 : 0) | (a10 >= 0.5 ? 2 : 0) | (a11 >= 0.5 ? 4 : 0) | (a01 >= 0.5 ? 8 : 0);
+  if (code === 0 || code === 15) return 0;
+  // Crossings on the block's four sides, evaluated only where one exists.
+  const top = (i: number) => { out[i] = f32(c + contourCrossing(a00, a10)); out[i + 1] = r; };
+  const bottom = (i: number) => { out[i] = f32(c + contourCrossing(a01, a11)); out[i + 1] = r + 1; };
+  const left = (i: number) => { out[i] = c; out[i + 1] = f32(r + contourCrossing(a00, a01)); };
+  const right = (i: number) => { out[i] = c + 1; out[i + 1] = f32(r + contourCrossing(a10, a11)); };
+  const connected = f32(f32(f32(a00 + a10) + f32(a01 + a11)) * 0.25) >= 0.5;
+  const hard = (a00 === 0 || a00 === 1) && (a10 === 0 || a10 === 1) && (a01 === 0 || a01 === 1) && (a11 === 0 || a11 === 1);
+  // Join two crossings: straight, or through the block center when the block is hard.
+  let n = 0;
+  const join = (from: (i: number) => void, to: (i: number) => void) => {
+    const i = at + n * 4;
+    from(i);
+    if (hard) {
+      out[i + 2] = c + 0.5; out[i + 3] = r + 0.5;
+      out[i + 4] = c + 0.5; out[i + 5] = r + 0.5;
+      to(i + 6);
+      n += 2;
+    } else {
+      to(i + 2);
+      n += 1;
+    }
+  };
+  switch (code) {
+    case 1: case 14: join(left, top); break;
+    case 2: case 13: join(top, right); break;
+    case 4: case 11: join(right, bottom); break;
+    case 8: case 7: join(bottom, left); break;
+    case 3: case 12: left(at); right(at + 2); n = 1; break;
+    case 6: case 9: top(at); bottom(at + 2); n = 1; break;
+    default:
+      // Two inked diagonal centers. Connected ink cuts off the two empty
+      // corners; otherwise each inked corner is cut off on its own.
+      if ((code === 5) !== connected) { join(left, top); join(right, bottom); }
+      else { join(top, right); join(bottom, left); }
+  }
+  return n;
+}
+
+/** Squared distance from (px, py) to segment a-b, in f32 steps (GPU twin: segmentDistance2). */
+export function segmentDistanceSquared(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const pax = f32(px - ax), pay = f32(py - ay), abx = f32(bx - ax), aby = f32(by - ay);
+  const dd = f32(f32(abx * abx) + f32(aby * aby));
+  const t = dd > 0 ? Math.min(1, Math.max(0, f32(f32(f32(pax * abx) + f32(pay * aby)) / dd))) : 0;
+  const ex = f32(pax - f32(abx * t)), ey = f32(pay - f32(aby * t));
+  return f32(f32(ex * ex) + f32(ey * ey));
+}
+
 export function computeMaskSdf(mask: MaskSource): MaskSdf {
   const { width, height } = mask;
   const pw = width + 2 * PAD;
   const ph = height + 2 * PAD;
-  // Everything runs on a 2x-scaled grid so pixel centers (odd) and boundary
-  // features (even) are separate cells.
+  const coverage = new Float32Array(pw * ph);
+  for (let r = 0; r < height; r++) {
+    for (let c = 0; c < width; c++) {
+      const a = mask.alpha[r * width + c];
+      coverage[(r + PAD) * pw + c + PAD] = mask.alpha instanceof Uint8Array ? a / 255 : a;
+    }
+  }
+
+  // Contour segments, bucketed by block. Blocks span adjacent centers, so
+  // there are (pw - 1) x (ph - 1) of them.
+  const bw = pw - 1;
+  const bh = ph - 1;
+  const stride = BLOCK_SEGMENT_CAPACITY * 4;
+  const segments = new Float32Array(bw * bh * stride);
+  const counts = new Uint8Array(bw * bh);
+  // Block centers sit between pixel centers, so the seed transform runs on a
+  // 2x grid: centers at odd cells, block centers at even cells.
   const w2 = 2 * pw;
   const h2 = 2 * ph;
-  const n2 = w2 * h2;
-  const inside2 = new Uint8Array(n2);
-  for (let c = 0; c < pw; c++) {
-    for (let r = 0; r < ph; r++) {
-      let ink = false;
-      if (r >= PAD && r < PAD + height && c >= PAD && c < PAD + width) {
-        const i = (r - PAD) * width + (c - PAD);
-        const a = mask.alpha instanceof Uint8Array ? mask.alpha[i] / 255 : mask.alpha[i];
-        ink = a >= 0.5;
-      }
-      const v = ink ? 1 : 0;
-      const base = 2 * r * w2 + 2 * c;
-      inside2[base] = v;
-      inside2[base + 1] = v;
-      inside2[base + w2] = v;
-      inside2[base + w2 + 1] = v;
-    }
-  }
-
   const maxDim2 = Math.max(w2, h2);
   const far = 4 * maxDim2 * maxDim2 + 1;
-  const lineCap = Math.max(w2, h2);
-  const v = new Int32Array(lineCap);
-  const z = new Float64Array(lineCap + 1);
-  const line = new Float64Array(lineCap);
-  const costs = new Float64Array(lineCap);
-
-  // Boundary segments (2x units) and their endpoints (corners).
-  const vertByRow: number[][] = Array.from({ length: h2 }, () => []);
-  const horByCol: number[][] = Array.from({ length: w2 }, () => []);
-  const corners: number[] = [];
-  for (let c = 0; c < pw; c++) {
-    for (let r = 0; r < ph; r++) {
-      const x0 = 2 * c;
-      const y0 = 2 * r;
-      if (c + 1 < pw) {
-        // vertical segment at x = 2c + 2 spanning rows [2r, 2r + 2]
-        if (inside2[y0 * w2 + (2 * c + 1)] !== inside2[y0 * w2 + (2 * c + 2)]) {
-          vertByRow[2 * r + 1].push(2 * c + 2);
-          corners.push(2 * c + 2, y0, 2 * c + 2, y0 + 2);
-        }
-      }
-      if (r + 1 < ph) {
-        // horizontal segment at y = 2r + 2 spanning cols [2c, 2c + 2]
-        if (inside2[(2 * r + 1) * w2 + x0] !== inside2[(2 * r + 2) * w2 + x0]) {
-          horByCol[2 * c + 1].push(2 * r + 2);
-          corners.push(x0, 2 * r + 2, x0 + 2, 2 * r + 2);
-        }
+  const seeds = new Float64Array(w2 * h2).fill(far);
+  let any = false;
+  for (let r = 0; r < bh; r++) {
+    for (let c = 0; c < bw; c++) {
+      const i = r * pw + c;
+      const n = blockSegments(coverage[i], coverage[i + 1], coverage[i + pw], coverage[i + pw + 1], c, r, segments, (r * bw + c) * stride);
+      counts[r * bw + c] = n;
+      if (n > 0) {
+        seeds[(2 * r + 2) * w2 + 2 * c + 2] = 0;
+        any = true;
       }
     }
   }
-
-  // Perpendicular distances: 1D FH per row band (vertical segments) and per
-  // column band (horizontal segments), queried at every 2x cell.
-  const vert2 = new Float64Array(n2);
-  for (let r = 0; r < ph; r++) {
-    const band = 2 * r + 1;
-    line.fill(far);
-    for (const sx of vertByRow[band]) {
-      line[sx] = 0;
-    }
-    edt1d(line, w2, v, z, costs);
-    for (let x = 0; x < w2; x++) {
-      vert2[band * w2 + x] = line[x];
-    }
-  }
-  const hor2 = new Float64Array(n2);
-  for (let c = 0; c < pw; c++) {
-    const band = 2 * c + 1;
-    line.fill(far);
-    for (const sy of horByCol[band]) {
-      line[sy] = 0;
-    }
-    edt1d(line, h2, v, z, costs);
-    for (let y = 0; y < h2; y++) {
-      hor2[y * w2 + band] = line[y];
-    }
-  }
-
-  // Corner points: exact 2D EDT with the segment endpoints as seeds.
-  const f = new Float64Array(n2);
-  f.fill(far);
-  for (let i = 0; i < corners.length; i += 2) {
-    f[corners[i + 1] * w2 + corners[i]] = 0;
-  }
-  const corner2 = edt2dSquared(f, w2, h2);
 
   const sdf = new Float32Array(pw * ph);
+  if (!any) {
+    // No contour: nothing is inside, every center is far from coverage.
+    sdf.fill(Math.sqrt(far) / 2);
+    return { width, height, pad: PAD, sdf };
+  }
+  const nearestBlock2 = edt2dSquared(seeds, w2, h2);
+
   for (let r = 0; r < ph; r++) {
     for (let c = 0; c < pw; c++) {
-      const idx = (2 * r + 1) * w2 + (2 * c + 1);
-      const d2 = Math.min(vert2[idx], hor2[idx], corner2[idx]);
-      const d = Math.sqrt(d2) / 2;
-      sdf[r * pw + c] = inside2[idx] ? -d : d;
+      // Distance to the nearest block that holds a segment bounds the search:
+      // the nearest segment is within BLOCK_REACH of that block's center, so
+      // only blocks whose centers lie in [nearest, nearest + 2 * BLOCK_REACH]
+      // can hold it.
+      const nearest = Math.sqrt(nearestBlock2[(2 * r + 1) * w2 + 2 * c + 1]) / 2;
+      const outer = nearest + 2 * BLOCK_REACH + 1e-6;
+      const inner = Math.max(0, nearest - 1e-6);
+      let best = Infinity;
+      const rowFrom = Math.max(0, Math.ceil(r - 0.5 - outer));
+      const rowTo = Math.min(bh - 1, Math.floor(r - 0.5 + outer));
+      for (let br = rowFrom; br <= rowTo; br++) {
+        const dy = br + 0.5 - r;
+        const reach2 = outer * outer - dy * dy;
+        if (reach2 < 0) continue;
+        const xMax = Math.sqrt(reach2);
+        const hole2 = inner * inner - dy * dy;
+        const xMin = hole2 > 0 ? Math.sqrt(hole2) : 0;
+        for (let side = 0; side < 2; side++) {
+          const from = side === 0 ? Math.ceil(c - 0.5 - xMax) : Math.ceil(c - 0.5 + xMin);
+          const to = side === 0 ? Math.floor(c - 0.5 - xMin) : Math.floor(c - 0.5 + xMax);
+          for (let bc = Math.max(0, from); bc <= Math.min(bw - 1, to); bc++) {
+            const block = br * bw + bc;
+            for (let k = 0, base = block * stride; k < counts[block]; k++, base += 4) {
+              const d2 = segmentDistanceSquared(c, r, segments[base], segments[base + 1], segments[base + 2], segments[base + 3]);
+              if (d2 < best) best = d2;
+            }
+          }
+        }
+      }
+      const d = f32(Math.sqrt(best));
+      sdf[r * pw + c] = coverage[r * pw + c] >= 0.5 ? -d : d;
     }
   }
   return { width, height, pad: PAD, sdf };

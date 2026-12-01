@@ -174,8 +174,6 @@ const SDF_GROUP1 = /* wgsl */ `
 const PAD: u32 = 1u;                          // virtual one-cell transparent padding
 const ALPHA_FORMAT_F32: u32 = 0u;
 const ALPHA_FORMAT_U8: u32 = 1u;
-const U8_INK_THRESHOLD: u32 = 128u;           // alpha >= 128 is ink
-const F32_INK_THRESHOLD: f32 = 0.5;           // alpha >= 0.5 is ink
 // Largest finite f32 (used as the "no segment" sentinel in the SDF scan).
 const F32_MAX: f32 = 3.4028234663852886e+38;
 
@@ -198,43 +196,75 @@ fn maskPixelsSectionBase() -> u32 {
     + sceneHeader.materialCount * 64u;
 }
 
-// Ink of the padded cell (r, c) of the mask at maskIndex. Dimensions,
-// format and blob offset come DIRECTLY from the ABI MaskRecord.
-fn inkAt(maskIndex: u32, r: u32, c: u32) -> bool {
+// Coverage in [0, 1] of the padded cell (r, c) of the mask at maskIndex.
+// Dimensions, format and blob offset come DIRECTLY from the ABI MaskRecord.
+// A cell is ink when its coverage is >= 0.5 (>= 128 for u8 alpha).
+fn coverageAt(maskIndex: u32, r: u32, c: u32) -> f32 {
   let mask = masks[maskIndex];
   if (r < PAD || r >= PAD + mask.height || c < PAD || c >= PAD + mask.width) {
-    return false; // virtual transparent padding
+    return 0.0; // virtual transparent padding
   }
   let i = (r - PAD) * mask.width + (c - PAD);
   let blob = mask.pixelOffset - maskPixelsSectionBase();
   if (mask.alphaFormat == ALPHA_FORMAT_U8) {
-    return readAlphaByte(blob, i) >= U8_INK_THRESHOLD;
+    return f32(readAlphaByte(blob, i)) / 255.0;
   }
-  return readAlphaF32(blob, i) >= F32_INK_THRESHOLD;
+  return readAlphaF32(blob, i);
+}
+
+// Where coverage crosses 0.5 between two centers (CPU twin: contourCrossing).
+fn contourCrossing(a: f32, b: f32) -> f32 {
+  return (0.5 - a) / (b - a);
+}
+
+// Squared distance from p to segment a-b (CPU twin: segmentDistanceSquared).
+fn segmentDistance2(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+  let pa = p - a;
+  let ab = b - a;
+  let dd = ab.x * ab.x + ab.y * ab.y;
+  var t = 0.0;
+  if (dd > 0.0) {
+    t = clamp((pa.x * ab.x + pa.y * ab.y) / dd, 0.0, 1.0);
+  }
+  let e = pa - ab * t;
+  return e.x * e.x + e.y * e.y;
+}
+
+// Distance to the join of two crossings: straight, or bent through the block
+// center when the block carries no partial coverage (CPU twin: blockSegments).
+fn joinDistance2(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, center: vec2<f32>, hard: bool) -> f32 {
+  if (hard) {
+    return min(segmentDistance2(p, a, center), segmentDistance2(p, center, b));
+  }
+  return segmentDistance2(p, a, b);
+}
+
+fn isHard(a: f32) -> bool {
+  return a == 0.0 || a == 1.0;
 }
 `;
 
 /**
- * Mask-SDF pass: generates the exact signed distance field of every mask
- * from the UPLOADED alpha (never from a CPU-built SDF). The computation is an
- * exact boundary scan mirroring the CPU oracle `computeMaskSdf`:
+ * Mask-SDF pass: generates the signed distance field of every mask from the
+ * UPLOADED alpha (never from a CPU-built SDF). It mirrors the CPU oracle
+ * `computeMaskSdf`:
  *
- * - the binary silhouette is `alpha >= 0.5` (f32) / `>= 128` (u8)
+ * - the silhouette is the 0.5 iso-contour of coverage, recovered as a
+ *   polyline by marching squares over the padded cell centers
  * - the raster is padded with one virtual transparent cell so ink touching
  *   the edge has a proper outer boundary (the padded grid is kept in the
- *   result; the raster edge samples `d = 0` exactly)
- * - boundary features live on an even 2x grid (segment x/y at even indices,
- *   padded-cell centers at odd indices), exactly like the CPU oracle
- * - the signed distance from a padded-cell center to the silhouette boundary
- *   segment set is the minimum of: the perpendicular distance to a vertical
- *   segment in the same row band, the perpendicular distance to a horizontal
- *   segment in the same column band, and the Euclidean distance to the
- *   nearest segment endpoint (corner) — each computed by a full, exact scan
- * - the final distance is converted from 2x units to mask-pixel units and
- *   signed negative inside (`distance < 0` is coverage, like every shape)
+ *   result)
+ * - between neighboring centers on opposite sides of 0.5 the contour crosses
+ *   where linear interpolation of coverage reaches 0.5, so an anti-aliased
+ *   raster yields sub-pixel outline positions
+ * - a block with no partial coverage keeps a square corner (crossings joined
+ *   through the block center), so a binary raster keeps its exact
+ *   pixel-staircase outline
+ * - each cell takes the minimum distance over every block's segments by a
+ *   full scan, signed negative inside (`distance < 0` is coverage)
  *
- * An exact distance transform (EDT) is deliberately deferred to a later
- * issue; this pass is exact, not approximate (no JFA, no altered silhouette).
+ * The scan is exhaustive rather than accelerated; the CPU oracle bounds its
+ * search but reaches the same minimum.
  *
  * Reads sceneHeader (maskCount), the ABI MaskRecords (width/height/format/
  * pixelOffset), maskPixels (alpha) and maskMeta (workspace byte offsets);
@@ -275,50 +305,66 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cell = g - cellBase;
   let c = cell % pw;
   let r = cell / pw;
-  let px = f32(2u * c + 1u); // padded-cell center in 2x units
-  let py = f32(2u * r + 1u);
+  let center = vec2<f32>(f32(c), f32(r)); // padded-cell center
 
-  // Perpendicular distance to the nearest vertical boundary segment in this
-  // row band (vertical segments sit at even 2x x positions).
-  var vert = F32_MAX;
-  for (var cc = 0u; cc < pw; cc++) {
-    if (cc + 1u < pw && inkAt(maskIndex, r, cc) != inkAt(maskIndex, r, cc + 1u)) {
-      vert = min(vert, abs(px - f32(2u * cc + 2u)));
-    }
-  }
-  // Perpendicular distance to the nearest horizontal boundary segment in this
-  // column band.
-  var hor = F32_MAX;
-  for (var rr = 0u; rr < ph; rr++) {
-    if (rr + 1u < ph && inkAt(maskIndex, rr, c) != inkAt(maskIndex, rr + 1u, c)) {
-      hor = min(hor, abs(py - f32(2u * rr + 2u)));
-    }
-  }
-  // Euclidean distance to the nearest boundary segment endpoint (corner).
-  var corner = F32_MAX;
-  for (var rr = 0u; rr < ph; rr++) {
-    for (var cc = 0u; cc < pw; cc++) {
-      if (cc + 1u < pw && inkAt(maskIndex, rr, cc) != inkAt(maskIndex, rr, cc + 1u)) {
-        let ex = f32(2u * cc + 2u);
-        let ey0 = f32(2u * rr);
-        let ey1 = f32(2u * rr + 2u);
-        let dx0 = px - ex;
-        corner = min(corner, dx0 * dx0 + (py - ey0) * (py - ey0));
-        corner = min(corner, dx0 * dx0 + (py - ey1) * (py - ey1));
+  var best = F32_MAX;
+  for (var rr = 0u; rr + 1u < ph; rr++) {
+    // Carry the left pair across the row: two coverage reads per block.
+    var a00 = coverageAt(maskIndex, rr, 0u);
+    var a01 = coverageAt(maskIndex, rr + 1u, 0u);
+    for (var cc = 0u; cc + 1u < pw; cc++) {
+      let a10 = coverageAt(maskIndex, rr, cc + 1u);
+      let a11 = coverageAt(maskIndex, rr + 1u, cc + 1u);
+      var code = 0u;
+      if (a00 >= 0.5) { code |= 1u; }
+      if (a10 >= 0.5) { code |= 2u; }
+      if (a11 >= 0.5) { code |= 4u; }
+      if (a01 >= 0.5) { code |= 8u; }
+      if (code != 0u && code != 15u) {
+        let x0 = f32(cc);
+        let y0 = f32(rr);
+        // Crossings on the four sides; only those the case uses are read.
+        let top = vec2<f32>(x0 + contourCrossing(a00, a10), y0);
+        let bottom = vec2<f32>(x0 + contourCrossing(a01, a11), y0 + 1.0);
+        let left = vec2<f32>(x0, y0 + contourCrossing(a00, a01));
+        let right = vec2<f32>(x0 + 1.0, y0 + contourCrossing(a10, a11));
+        let mid = vec2<f32>(x0 + 0.5, y0 + 0.5);
+        let hard = isHard(a00) && isHard(a10) && isHard(a01) && isHard(a11);
+        if (code == 1u || code == 14u) {
+          best = min(best, joinDistance2(center, left, top, mid, hard));
+        } else if (code == 2u || code == 13u) {
+          best = min(best, joinDistance2(center, top, right, mid, hard));
+        } else if (code == 4u || code == 11u) {
+          best = min(best, joinDistance2(center, right, bottom, mid, hard));
+        } else if (code == 8u || code == 7u) {
+          best = min(best, joinDistance2(center, bottom, left, mid, hard));
+        } else if (code == 3u || code == 12u) {
+          best = min(best, segmentDistance2(center, left, right));
+        } else if (code == 6u || code == 9u) {
+          best = min(best, segmentDistance2(center, top, bottom));
+        } else {
+          // Two inked diagonal centers: connected ink cuts off the two empty
+          // corners, otherwise each inked corner is cut off on its own.
+          let connected = ((a00 + a10) + (a01 + a11)) * 0.25 >= 0.5;
+          if ((code == 5u) != connected) {
+            best = min(best, joinDistance2(center, left, top, mid, hard));
+            best = min(best, joinDistance2(center, right, bottom, mid, hard));
+          } else {
+            best = min(best, joinDistance2(center, top, right, mid, hard));
+            best = min(best, joinDistance2(center, bottom, left, mid, hard));
+          }
+        }
       }
-      if (rr + 1u < ph && inkAt(maskIndex, rr, cc) != inkAt(maskIndex, rr + 1u, cc)) {
-        let ey = f32(2u * rr + 2u);
-        let ex0 = f32(2u * cc);
-        let ex1 = f32(2u * cc + 2u);
-        let dy0 = py - ey;
-        corner = min(corner, (px - ex0) * (px - ex0) + dy0 * dy0);
-        corner = min(corner, (px - ex1) * (px - ex1) + dy0 * dy0);
-      }
+      a00 = a10;
+      a01 = a11;
     }
   }
-  let dist2x = min(vert, min(hor, sqrt(corner)));
-  let distance = dist2x * 0.5; // 2x units -> mask-pixel units
-  let inside = inkAt(maskIndex, r, c);
+  // No contour at all: keep the historical far-positive sentinel.
+  var distance = sqrt(F32_MAX) * 0.5;
+  if (best < F32_MAX) {
+    distance = sqrt(best);
+  }
+  let inside = coverageAt(maskIndex, r, c) >= 0.5;
   maskWorkspace[(maskMetaOffset(maskIndex) >> 2u) + r * pw + c] =
     select(distance, -distance, inside);
 }

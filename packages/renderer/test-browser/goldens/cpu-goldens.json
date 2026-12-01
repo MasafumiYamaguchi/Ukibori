@@ -2681,7 +2681,7 @@
           "policy": "height",
           "tolerance": 0.0001,
           "kind": "f32",
-          "digest": "b0bc4a772077ed3158461575e8cf78562e2071ff7c91023881405a2b55a232cd",
+          "digest": "34ce69911c833bedccc24f9b18da9bc0289ea9f3b658ce564e9be0408f9c5fb0",
           "probes": [
             {
               "x": 0,
@@ -2699,7 +2699,7 @@
               "v": "0"
             },
             {
-              "x": 2,
+              "x": 7,
               "y": 2,
               "v": 3,
               "label": "maxAbs"
@@ -2711,7 +2711,7 @@
           "policy": "coverage",
           "tolerance": 0,
           "kind": "u32",
-          "digest": "b15d425c964e0b53f2b71700013a92ce971c85f550498c1f9cdeeafff0fe8bdc",
+          "digest": "36471a9cb186af103233f11d28f8bfc4c653445c9f7c389f10153fd3c7e5709e",
           "probes": [
             {
               "x": 0,
@@ -2729,7 +2729,7 @@
               "v": "0"
             },
             {
-              "x": 2,
+              "x": 7,
               "y": 2,
               "v": 1,
               "label": "maxAbs"
@@ -2741,7 +2741,7 @@
           "policy": "objectId",
           "tolerance": 0,
           "kind": "u32",
-          "digest": "0d064b77b435bb6d39698162acde07b2585bc1ff13e233ee0295ea8d329655bc",
+          "digest": "023ef21bdb4427e9bae548a638a007d52e372a84ec5afbe83cfdf86c29d964fd",
           "probes": [
             {
               "x": 0,
@@ -2771,7 +2771,7 @@
           "policy": "materialId",
           "tolerance": 0,
           "kind": "u32",
-          "digest": "a653a46141e95c8fb72b321bab0e6215b929a39277ee8551c5f500af4d600682",
+          "digest": "877a08acff99fd02e7b81a37367159af1fc35c7ca95cce3b562bb1162e6d8ddb",
           "probes": [
             {
               "x": 0,
@@ -2831,7 +2831,7 @@
           "policy": "normal",
           "tolerance": 0.0001,
           "kind": "f32",
-          "digest": "23225331adf75d4577fc08f2b9c2aa1041d1eff580947ef3e8ee7d72c37c84f9",
+          "digest": "72a41f1515a209fe798482742a13dbceacf3905f630ed4b6c2081fc0b4fabdba",
           "probes": [
             {
               "x": 0,
@@ -2885,7 +2885,7 @@
           "policy": "diffuse",
           "tolerance": 0.001,
           "kind": "f32",
-          "digest": "b720f96109a41b78dfe60a5b79d3ac3116f34fea90809ee045901747b6d425eb",
+          "digest": "435769dac05beadc5355fc7c16086785ce861445d1c3c108fc81446f76cd6aa4",
           "probes": [
             {
               "x": 0,
@@ -2915,7 +2915,7 @@
           "policy": "specular",
           "tolerance": 0.001,
           "kind": "f32",
-          "digest": "b65fefea5e0f20c5c5ea71957b03009418c2c0d7206f68472da133a885f1e494",
+          "digest": "4ed274599b09f2c6dd5bd22f021e75291ec5640f0bea9c3297107af7bc4e2112",
           "probes": [
             {
               "x": 0,
@@ -2933,9 +2933,9 @@
               "v": "0.0509295836"
             },
             {
-              "x": 3,
-              "y": 3,
-              "v": 0.104868025,
+              "x": 0,
+              "y": 0,
+              "v": 0.0509295836,
               "label": "maxAbs"
             }
           ]
@@ -2945,7 +2945,7 @@
           "policy": "lightingColor",
           "tolerance": 1,
           "kind": "u8",
-          "digest": "f8aab738a883de9b215f2ee11e2ca42ce60bae206b916fec15d6a23f57478fb5",
+          "digest": "adfe24025072e04ceba5a09b83b037b29696147a458ff2cf4b54a744cb7581e3",
           "probes": [
             {
               "x": 0,

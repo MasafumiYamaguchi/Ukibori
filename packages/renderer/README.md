@@ -191,8 +191,8 @@ gradients, ...) are NOT part of this model.
 ## Mask / glyph geometry (#19)
 
 ```
-alpha mask -> binary silhouette (alpha >= 0.5)
-           -> exact Euclidean signed distance field (Felzenszwalb-Huttenlocher)
+alpha mask -> 0.5 coverage contour as a sub-pixel polyline (marching squares)
+           -> signed distance from each pixel center to that polyline
            -> glyph height via the same profile semantics as the SDF path
            -> normals/lighting/caster field/cast shadows
 ```
@@ -201,11 +201,14 @@ alpha mask -> binary silhouette (alpha >= 0.5)
   `Shape = { kind: "mask", mask }`. Rasterization (canvas text, icons, ...)
   stays OUTSIDE the renderer. `alpha` is IMMUTABLE: the SDF is cached per
   mask object; do not mutate the array after use.
-- **SDF boundary semantics**: distances are measured to the actual
-  silhouette boundary, not to opposite-class pixel centers. The EDT grid is
-  padded with virtual transparent pixels so ink touching the raster edge has
-  a proper outer boundary, and a half-pixel correction places `d = 0`
-  exactly on the boundary between ink and empty (or on the raster edge).
+- **SDF boundary semantics**: the outline is where linearly interpolated
+  coverage between neighboring pixel centers reaches 0.5, so an anti-aliased
+  raster places it at sub-pixel positions and curves stay smooth. A pixel is
+  inside when its own coverage is >= 0.5. Where a 2x2 block of pixels has no
+  partial coverage the corner stays square, so a binary raster keeps its
+  exact pixel-staircase outline with `d = 0` on the boundary between ink and
+  empty. The grid is padded with virtual transparent pixels so ink touching
+  the raster edge has a proper outer boundary.
 - **mapping contract**: the mask mapping must be ISOTROPIC
   (`size.x / size.y == mask.width / mask.height`, validated by
   `createScene`) so the SDF scales uniformly into scene units.
