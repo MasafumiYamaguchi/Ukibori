@@ -74,3 +74,7 @@ npm run typecheck  # 型チェック
 npm run test       # 単体テスト
 npm run build      # ライブラリとデモのビルド
 ```
+
+## ライセンス
+
+[MIT](LICENSE)
