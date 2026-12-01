@@ -24,30 +24,33 @@ body { font-family: Inter, system-ui, sans-serif; }
 .rough-a .cta { position: absolute; right: 56px; bottom: 50px; padding: 14px 28px; font-size: 14px; font-weight: 600; color: #3a342c; text-decoration: none; }
 
 /* B */
-.rough-b { background: #07090c; color: #c9d3de; }
-.rough-b .kicker { color: #6f7e8e; }
-.rough-b .lede { position: absolute; left: 44px; top: 78px; margin: 0; font-size: 50px; line-height: 1.02; font-weight: 800; letter-spacing: -0.03em; color: #eef3f8; }
-.rough-b .panel { position: absolute; left: 50%; margin-left: -460px; bottom: 44px; width: 920px; height: 318px; }
-.rough-b .chassis { position: absolute; inset: 0; border-radius: 20px; }
-.rough-b .screw { position: absolute; width: 14px; height: 14px; border-radius: 7px; }
-.rough-b .screw.tl { left: 14px; top: 14px; } .rough-b .screw.tr { right: 14px; top: 14px; }
-.rough-b .screw.bl { left: 14px; bottom: 14px; } .rough-b .screw.br { right: 14px; bottom: 14px; }
-.rough-b .badge { position: absolute; left: 44px; top: 30px; font: 800 17px/1 Inter, system-ui, sans-serif; letter-spacing: 0.34em; color: #2a2e34; white-space: nowrap; }
-.rough-b .grille { position: absolute; right: 44px; top: 22px; width: 108px; height: 60px; }
-.rough-b .display { position: absolute; left: 44px; top: 70px; width: 236px; height: 64px; border-radius: 8px; }
-.rough-b .readout { position: absolute; left: 44px; top: 70px; width: 236px; height: 64px; text-align: center; font: 600 26px/64px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.12em; color: #7dffc8; white-space: nowrap; }
-.rough-b .knobs { position: absolute; left: 44px; top: 160px; width: 236px; display: flex; justify-content: space-around; }
-.rough-b .knob-cell { position: relative; width: 82px; display: flex; flex-direction: column; align-items: center; gap: 10px; font-size: 10px; font-weight: 600; letter-spacing: 0.2em; color: #20242a; }
-.rough-b .knob-skirt { position: absolute; left: 0; top: 0; width: 82px; height: 82px; border-radius: 41px; }
-.rough-b .knob { position: relative; margin: 9px 0; width: 64px; height: 64px; border-radius: 32px; cursor: grab; }
-.rough-b .knob:focus-visible { outline: 2px solid #7fe3ff; outline-offset: 12px; }
-.rough-b .knob-dot { position: absolute; width: 6px; height: 6px; border-radius: 3px; }
-.rough-b .well { position: absolute; left: 316px; right: 36px; bottom: 34px; height: 186px; border-radius: 14px; }
-.rough-b .keys { position: absolute; left: 334px; right: 54px; bottom: 50px; height: 154px; display: grid; grid-template-columns: repeat(8, 1fr); gap: 12px; }
-.rough-b .key-cell { display: flex; flex-direction: column; align-items: center; gap: 12px; }
-.rough-b .led { width: 30px; height: 7px; border-radius: 4px; flex: none; }
-.rough-b .key { width: 100%; flex: 1; border: 0; padding: 0; border-radius: 9px; background: #a9a59b; cursor: pointer; }
-.rough-b .key:focus-visible { outline: 2px solid #7fe3ff; outline-offset: 3px; }
+.rough-b { background: #bfc2c7; color: #2a2d31; }
+.rough-b .kicker { color: #6b7078; }
+.rough-b .lede { position: absolute; left: 44px; top: 62px; margin: 0; font-size: 34px; line-height: 1.1; font-weight: 800; letter-spacing: -0.03em; color: #1d1f22; }
+.rough-b .panel { position: absolute; left: 50%; margin-left: -450px; top: 214px; width: 900px; height: 216px; }
+.rough-b .body { position: absolute; inset: 0; border-radius: 5px; }
+.rough-b .seam { position: absolute; }
+.rough-b .seam.h { left: 0; right: 0; top: 80px; height: 1.5px; }
+.rough-b .seam.v1 { left: 94px; top: 0; height: 80px; width: 1.5px; }
+.rough-b .seam.v2 { left: 278px; top: 0; bottom: 0; width: 1.5px; }
+.rough-b .seam.v3 { left: 450px; top: 0; bottom: 0; width: 1.5px; }
+.rough-b .seam.v4 { left: 622px; top: 0; height: 80px; width: 1.5px; }
+.rough-b .badge { position: absolute; left: 14px; top: 16px; font-size: 8px; font-weight: 600; letter-spacing: 0.16em; color: #8b9098; }
+.rough-b .display { position: absolute; left: 110px; top: 27px; width: 152px; height: 28px; border-radius: 2px; }
+.rough-b .readout { position: absolute; left: 110px; top: 27px; width: 152px; text-align: center; font: 500 15px/28px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.18em; color: #f2f2f2; white-space: nowrap; }
+.rough-b .grille { position: absolute; left: 650px; top: 20px; width: 224px; height: 40px; }
+.rough-b .knobs { position: absolute; left: 20px; top: 108px; width: 240px; display: flex; justify-content: space-between; }
+.rough-b .knob-cell { position: relative; width: 44px; display: flex; flex-direction: column; align-items: center; gap: 14px; font-size: 7px; font-weight: 600; letter-spacing: 0.18em; color: #8b9098; }
+.rough-b .knob { width: 44px; height: 44px; border-radius: 22px; cursor: grab; }
+.rough-b .knob:focus-visible { outline: 2px solid #e2470f; outline-offset: 4px; }
+.rough-b .knob-cap { position: absolute; left: 5px; top: 5px; width: 34px; height: 34px; border-radius: 17px; pointer-events: none; }
+.rough-b .knob-mark { position: absolute; width: 4px; height: 4px; border-radius: 2px; pointer-events: none; }
+.rough-b .recess { position: absolute; left: 474px; top: 128px; width: 404px; height: 64px; border-radius: 4px; }
+.rough-b .keys { position: absolute; left: 482px; top: 100px; width: 388px; height: 84px; display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; }
+.rough-b .key-cell { display: flex; flex-direction: column; align-items: center; justify-content: space-between; }
+.rough-b .led { width: 5px; height: 5px; border-radius: 3px; flex: none; margin-top: 6px; }
+.rough-b .key { width: 100%; height: 48px; border: 0; padding: 0; border-radius: 4px; background: #1b1c1e; cursor: pointer; }
+.rough-b .key:focus-visible { outline: 2px solid #e2470f; outline-offset: 2px; }
 
 /* C */
 .rough-c { background: #cfd5dd; color: #2b3440; }
@@ -75,4 +78,3 @@ body { font-family: Inter, system-ui, sans-serif; }
 .rough-c .round { background: #e6eaf0; }
 .rough-c .round.big { background: #e2613f; }
 
-.rough-b .floor { position: absolute; inset: 0; }
