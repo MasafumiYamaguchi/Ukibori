@@ -447,6 +447,23 @@ describe("UkiboriDom — async WebGPU backend (auto/cpu/webgpu)", () => {
     expect(overlay.node).toBe(overlay.gpuCanvas());
     expect(overlay.canvas.style.display).toBe("none");
     expect(overlay.gpuCanvas().style.display).toBe("");
+
+    // Debug-only host breakdown of render(): the explicit render() above was
+    // an unchanged retained skip; a light change runs the full GPU frame.
+    expect(layer.debugState().lastRenderPhases.skipped).toBe(true);
+    expect(layer.debugState().lastRenderPhases.sceneBuildMs).toBe(0);
+    layer.setIntensity(2);
+    const next = layer.debugState();
+    const phases = next.lastRenderPhases;
+    expect(phases.skipped).toBe(false);
+    expect(phases.totalMs).toBe(next.lastRenderMs);
+    expect(phases.sceneBuildMs).toBe(next.lastSceneBuildMs);
+    expect(phases.backendMs).toBeGreaterThanOrEqual(0);
+    expect(phases.floorMs + phases.measureMs + phases.regionMs + phases.sceneBuildMs + phases.backendMs + phases.overlayMs)
+      .toBeLessThanOrEqual(phases.totalMs + 1e-6);
+    const host = next.gpuFrame!.frame.hostPhases;
+    expect(host.totalMs).toBeGreaterThanOrEqual(host.encodeMs + host.fingerprintMs + host.classifyMs + host.planningMs + host.stagesMs - 1e-6);
+    expect(host.planningMs).toBe(next.gpuFrame!.frame.planning.planningHostMs);
     layer.dispose();
   });
 

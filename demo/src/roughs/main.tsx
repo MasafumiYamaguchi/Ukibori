@@ -22,6 +22,20 @@ function finish(ambientOcclusion: { radius: number; intensity: number }) {
 }
 
 /**
+ * ?bench=1 is the frame benchmark hook (`npm run bench:frame`): GPU timestamp
+ * profiling on, no idle orbit (the benchmark moves the pointer itself), an
+ * optional forced render dpr (?dpr=1|2), and the layer exposed as
+ * `window.__ukiboriBench`. Without the query nothing here changes.
+ */
+const bench = query.get("bench") === "1";
+const benchDpr = bench && query.has("dpr") ? Number(query.get("dpr")) : undefined;
+declare global {
+  interface Window { __ukiboriBench?: { variant: string; layer: UkiboriDom | null } }
+}
+if (bench) window.__ukiboriBench = { variant: variant === "b" ? "b" : "a", layer: null };
+const benchProps = bench ? { ...(benchDpr !== undefined && Number.isFinite(benchDpr) ? { dpr: benchDpr } : {}) } : {};
+
+/**
  * ?profile=1 shows GPU pass timings (timestamp queries, where the browser
  * allows them). "presentation" covers finishing, effects and presentation.
  */
@@ -44,7 +58,10 @@ function useProfile() {
     return () => clearInterval(id);
   }, []);
   return {
-    props: { gpuProfiling: profiling, onReady: (next: UkiboriDom | null) => { layer.current = next; } },
+    props: { gpuProfiling: profiling || bench, ...benchProps, onReady: (next: UkiboriDom | null) => {
+      layer.current = next;
+      if (window.__ukiboriBench) window.__ukiboriBench.layer = next;
+    } },
     hud: profiling ? <pre className="profile" aria-live="off">{text || "measuring…"}</pre> : null,
   };
 }
@@ -58,7 +75,7 @@ function usePointerLight(z: number): { light: LightVector; ref: React.RefObject<
   const [light, setLight] = useState<LightVector>({ x: -0.6, y: -0.8, z });
   useEffect(() => {
     let frame = 0;
-    let orbiting = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let orbiting = !bench && !matchMedia("(prefers-reduced-motion: reduce)").matches;
     let pending: LightVector | null = null;
     const start = performance.now();
     const tick = (now: number) => {
@@ -99,7 +116,7 @@ function usePointerLamp(height: number, shadowHeight = height): { light: LightVe
   const [size, setSize] = useState({ w: 1120, h: 600 });
   useEffect(() => {
     let frame = 0;
-    let orbiting = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let orbiting = !bench && !matchMedia("(prefers-reduced-motion: reduce)").matches;
     let pending: { x: number; y: number } | null = null;
     const start = performance.now();
     const rect = () => ref.current?.getBoundingClientRect();

@@ -285,11 +285,35 @@ export interface GpuScenePipelineFrameStats {
   /** cumulative profiling across every successful render()/present() */
   readonly totals: CumulativeProfile;
   /**
+   * Host wall-clock breakdown of this `render()` call (debug/benchmark
+   * statistics only; labeled HOST time, never GPU time). The per-stage
+   * command-encoding/upload time stays in `frame.passDurations`.
+   */
+  readonly hostPhases: GpuScenePipelineHostPhases;
+  /**
    * Actual GPU pass durations resolved asynchronously from WebGPU timestamp
    * queries. Always fulfills: unsupported/no-work/failure are explicit
    * statuses and never masquerade as zero-duration GPU work.
    */
   readonly gpuTiming: Promise<GpuTimestampFrameResult>;
+}
+
+/** Host wall-clock ms of the pipeline's own bookkeeping around the stages. */
+export interface GpuScenePipelineHostPhases {
+  /** `encodeScene()`: scene -> canonical bytes */
+  readonly encodeMs: number;
+  /** `computeFrameKey()`: scene fingerprint + option keys */
+  readonly fingerprintMs: number;
+  /** invalidation report + exact-byte collision check (scene diff) */
+  readonly classifyMs: number;
+  /** partial/full planning (same value as `planning.planningHostMs`) */
+  readonly planningMs: number;
+  /** every executed stage incl. upload (sum of `frame.passDurations`, plus glue) */
+  readonly stagesMs: number;
+  /** profiler commit + timestamp resolve submission */
+  readonly finalizeMs: number;
+  /** the whole `render()` call */
+  readonly totalMs: number;
 }
 
 export interface GpuScenePipelineSnapshot {
@@ -468,8 +492,12 @@ export class GpuScenePipeline {
 
   private renderFrame(input: GpuScenePipelineInput): GpuScenePipelineFrameStats {
     this.assertUsable();
+    // Debug statistics only: host phase timestamps (no behavioral effect).
+    const frameStart = performance.now();
     const encoded = encodeScene(input.scene, input.dpr);
+    const encodedAt = performance.now();
     let key = computeFrameKey(encoded, input);
+    const keyedAt = performance.now();
     // The scheduler receives BOTH encoded byte buffers so the semantic
     // scene classification runs on EXACT bytes, never the fingerprint alone.
     let report = reportInvalidations(
@@ -500,7 +528,8 @@ export class GpuScenePipeline {
     // labeled HOST time) and never mixed into GPU completion times.
     const planningStart = performance.now();
     const realPlan = this.planFrame(encoded, report, input);
-    const planningHostMs = performance.now() - planningStart;
+    const planningEnd = performance.now();
+    const planningHostMs = planningEnd - planningStart;
     // #46 benchmark-only forced-full seam: the EXECUTION plan is elevated
     // to the full stage chain BEFORE the executed set and the timestamp
     // frame are derived, so
@@ -902,9 +931,20 @@ export class GpuScenePipeline {
     };
     this.lastKey = key;
     this.lastEncoded = scene;
+    const stagesEnd = performance.now();
     const { frame, totals } = this.profiler.commitFrame(records, report.retained, presented);
     const gpuTiming = timestampFrame.resolve();
     this.activeTimestampFrame = null;
+    const frameEnd = performance.now();
+    const hostPhases: GpuScenePipelineHostPhases = {
+      encodeMs: encodedAt - frameStart,
+      fingerprintMs: keyedAt - encodedAt,
+      classifyMs: planningStart - keyedAt,
+      planningMs: planningHostMs,
+      stagesMs: stagesEnd - planningEnd,
+      finalizeMs: frameEnd - stagesEnd,
+      totalMs: frameEnd - frameStart,
+    };
     return {
       renderWidth: heightSnapshot.width,
       renderHeight: heightSnapshot.height,
@@ -928,6 +968,7 @@ export class GpuScenePipeline {
       presentation,
       frame,
       totals,
+      hostPhases,
       gpuTiming,
     };
   }

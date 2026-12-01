@@ -3,3 +3,6 @@ dist/
 *.local
 .DS_Store
 /.codex-loop/
+
+# frame benchmark output (machine-specific; summaries live in docs/reports/FRAME_BENCH.md)
+packages/renderer/bench-results/

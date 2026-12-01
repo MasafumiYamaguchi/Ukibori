@@ -513,6 +513,7 @@ export { GpuScenePipeline } from "./gpu/pipeline";
 export type {
   GpuPipelineDeviceLike,
   GpuScenePipelineFrameStats,
+  GpuScenePipelineHostPhases,
   GpuScenePipelineInput,
   GpuScenePipelineSnapshot,
   PartialPlanReport,

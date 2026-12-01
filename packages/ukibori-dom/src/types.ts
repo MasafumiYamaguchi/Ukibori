@@ -375,4 +375,29 @@ export interface DomDebugState {
   svgRasterizationCount: number;
   /** #60: current number of retained SVG masks (bounded LRU). */
   svgCacheSize: number;
+  /**
+   * Host wall-clock breakdown of the LAST `render()` call (debug/benchmark
+   * statistics only). Phases that did not run in that call are 0.
+   */
+  lastRenderPhases: DomRenderPhases;
+}
+
+/** Host wall-clock ms of one dom-layer `render()` call, by phase. */
+export interface DomRenderPhases {
+  /** stage padding-box measurement for the physical floor (0 without one) */
+  floorMs: number;
+  /** registered-surface measurement loop (same as `lastMeasureMs`) */
+  measureMs: number;
+  /** scene-region / light-position resolution after the skip check */
+  regionMs: number;
+  /** `buildScene()` (same as `lastSceneBuildMs` when it ran) */
+  sceneBuildMs: number;
+  /** the active backend: `GpuScenePipeline.render()` or the CPU reference path */
+  backendMs: number;
+  /** overlay placement after a GPU frame */
+  overlayMs: number;
+  /** the whole `render()` call (same as `lastRenderMs`) */
+  totalMs: number;
+  /** true when the call returned through the unchanged-geometry skip */
+  skipped: boolean;
 }

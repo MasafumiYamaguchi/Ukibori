@@ -39,6 +39,7 @@ export type {
   DomGpuFrameState,
   DomLightState,
   DomRenderBackend,
+  DomRenderPhases,
   DomShadowOptions,
   DomShape,
   DomSurfaceOptions,

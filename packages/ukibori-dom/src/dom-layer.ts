@@ -41,6 +41,7 @@ import type {
   DomEnvironmentState,
   DomGpuFrameState,
   DomLightState,
+  DomRenderPhases,
   DomShadowOptions,
   DomSurfaceOptions,
 } from "./types";
@@ -316,6 +317,8 @@ export class UkiboriDom {
    * which replaces `lastGpuFrame` without advancing any render serial).
    */
   private gpuRenderSerial = 0;
+  /** Debug statistics only: host phase breakdown of the last render() call. */
+  private lastRenderPhases: DomRenderPhases = emptyRenderPhases();
   private lastBuffers: LightingBuffers | null = null;
   private lastObjectId: HostBuffer | null = null;
 
@@ -1010,6 +1013,8 @@ export class UkiboriDom {
       return;
     }
     const startedAt = performance.now();
+    const phases = emptyRenderPhases();
+    this.lastRenderPhases = phases;
 
     const floorRegion = this.basePlane && this.stage ? measureBasePlaneRegion(this.stage) : null;
     let geometryChanged = this.basePlane !== undefined && !sameRegion(floorRegion, this.lastRegion);
@@ -1018,6 +1023,7 @@ export class UkiboriDom {
     if (geometryChanged) this.registry.markAllDirty(true);
     this.renderSerial += 1;
     const measureStartedAt = performance.now();
+    phases.floorMs = measureStartedAt - startedAt;
     let measuredEntries = 0;
     // #59: how many of the measured entries belong to a bake boundary (a
     // rebake). A dynamic-only update must leave this at 0.
@@ -1048,7 +1054,9 @@ export class UkiboriDom {
         }
       }
     }
-    this.lastMeasureMs = performance.now() - measureStartedAt;
+    const measuredAt = performance.now();
+    this.lastMeasureMs = measuredAt - measureStartedAt;
+    phases.measureMs = this.lastMeasureMs;
     this.lastMeasuredEntries = measuredEntries;
     this.lastRebakeSurfaceCount = rebakedEntries;
     if (measuredEntries > 0) {
@@ -1062,6 +1070,8 @@ export class UkiboriDom {
       !this.forceRender
     ) {
       this.lastRenderMs = performance.now() - startedAt;
+      phases.totalMs = this.lastRenderMs;
+      phases.skipped = true;
       return;
     }
     this.forceRender = false;
@@ -1081,6 +1091,7 @@ export class UkiboriDom {
       this.lastGpuFrame = null;
       this.sceneDirty = false;
       this.lastRenderMs = performance.now() - startedAt;
+      phases.totalMs = this.lastRenderMs;
       return;
     }
 
@@ -1095,6 +1106,7 @@ export class UkiboriDom {
         } }
       : undefined;
     const sceneBuildStartedAt = performance.now();
+    phases.regionMs = sceneBuildStartedAt - measuredAt;
     let scene: ReturnType<typeof buildScene>;
     try {
       scene = buildScene({
@@ -1110,15 +1122,20 @@ export class UkiboriDom {
     } catch (error) {
       this.onError(error);
       this.lastRenderMs = performance.now() - startedAt;
+      phases.totalMs = this.lastRenderMs;
       return;
     }
-    this.lastSceneBuildMs = performance.now() - sceneBuildStartedAt;
+    const backendStartedAt = performance.now();
+    this.lastSceneBuildMs = backendStartedAt - sceneBuildStartedAt;
+    phases.sceneBuildMs = this.lastSceneBuildMs;
     this.sceneBuildSerial += 1;
 
     const painted =
       this.gpuPipeline !== null
         ? this.renderGpuScene(scene, region, dpr, startedAt)
         : this.renderCpuScene(scene, region, dpr, startedAt);
+    phases.backendMs = performance.now() - backendStartedAt - phases.overlayMs;
+    phases.totalMs = performance.now() - startedAt;
     if (!painted) {
       // the failure was already reported (or the GPU->CPU switch already
       // re-rendered the frame); nothing was painted, so keep the previous
@@ -1130,6 +1147,7 @@ export class UkiboriDom {
     this.lastDpr = dpr;
     this.sceneDirty = false;
     this.lastRenderMs = performance.now() - startedAt;
+    phases.totalMs = this.lastRenderMs;
   }
 
   /**
@@ -1185,6 +1203,7 @@ export class UkiboriDom {
         lightingOptions: this.framePointLight ? { pointLight: this.framePointLight } : undefined,
         compositeOptions: { ...this.compositeOptions, basePlane: this.basePlane, emissive: scaleEmissiveEffects(this.compositeOptions.emissive, dpr), finish: scaleFinish(this.compositeOptions.finish, dpr) },
       });
+      const overlayStartedAt = performance.now();
       this.overlay.setBackend("webgpu");
       // CSS placement only — the backing store was sized by the pipeline
       // BEFORE presentation and must not be touched now (see the lifecycle
@@ -1192,6 +1211,7 @@ export class UkiboriDom {
       // and discards the presented frame; retained scheduling would never
       // re-present it.
       this.overlay.positionCanvases(region);
+      this.lastRenderPhases.overlayMs = performance.now() - overlayStartedAt;
       const frameState: DomGpuFrameState = {
         frame: stats,
         hostRenderMs: performance.now() - startedAt,
@@ -1372,6 +1392,7 @@ export class UkiboriDom {
       lastRebakeSurfaceCount: this.lastRebakeSurfaceCount,
       svgRasterizationCount: this.svgPathCache.rasterizations,
       svgCacheSize: this.svgPathCache.size,
+      lastRenderPhases: { ...this.lastRenderPhases },
     };
   }
 
@@ -1447,6 +1468,19 @@ export class UkiboriDom {
       throw new Error("UkiboriDom has been disposed");
     }
   }
+}
+
+function emptyRenderPhases(): DomRenderPhases {
+  return {
+    floorMs: 0,
+    measureMs: 0,
+    regionMs: 0,
+    sceneBuildMs: 0,
+    backendMs: 0,
+    overlayMs: 0,
+    totalMs: 0,
+    skipped: false,
+  };
 }
 
 function defaultScheduler(cb: () => void): void {
