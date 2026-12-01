@@ -117,6 +117,7 @@ function Sundial() {
       <Ukibori backend={backend} materials={materials} light={light} intensity={2.6}
         environment={{ intensity: 0.5 }} angularRadius={0.03}
         shadow={{ samples: 8, maxDistance: 420, reconstruction: { enabled: true } }}
+        compositing={{ finish: { ambientOcclusion: { radius: 8, intensity: 0.7 }, antialias: true } }}
         basePlaneColor="#e6e0d6" margin={0} className="stage" style={{ background: "#e6e0d6" }}>
         <p className="kicker">UKIBORI — 2.5D PHYSICAL UI FOR REACT</p>
         <UkiboriText text="浮彫" className="wordmark" material="porcelain" elevation={0} thickness={16} />
@@ -292,6 +293,7 @@ function Player({ mode, light }: { mode: UkiboriBackend; light: LightVector }) {
   };
   return <Ukibori backend={mode} materials={materials} light={light} intensity={1.6} color="#dfe4ea"
     environment={{ intensity: 0.45 }} angularRadius={0.035} shadow={{ samples: 8, reconstruction: { enabled: true } }}
+    compositing={{ finish: { ambientOcclusion: { radius: 8, intensity: 0.8 }, antialias: true } }}
     basePlaneColor={mode === "css" ? undefined : "#dfe4ea"} margin={0} className="half" style={{ background: "#dfe4ea" }}>
     <Surface sceneId="card" className="card" material="shell" elevation={0} thickness={6} bevelWidth={6} radius={28}>
       <UkiboriText text="Kyoto, 6am" className="track" material="shell" elevation={6} thickness={2} />
