@@ -8,7 +8,7 @@
 //      output (dist/index.js)
 //   2. creates a unique isolated temporary directory and copies ONLY the
 //      bundle (+ source map) and the WASM harness (wasm-parity.html/.mjs,
-//      catalog.mjs) into it
+//      catalog.mjs and its parity-policy.mjs import) into it
 //   3. serves only that directory on 127.0.0.1 (ephemeral port) and runs
 //      Chrome headless under an isolated profile
 //   4. the page runs the #33 parity/lifecycle suite: WasmCpuPipeline output
@@ -182,7 +182,7 @@ async function main() {
   try {
     const profileDir = join(tmp, "chrome-profile");
     await mkdir(profileDir, { recursive: true });
-    for (const file of ["wasm-parity.html", "wasm-parity.mjs", "catalog.mjs"]) {
+    for (const file of ["wasm-parity.html", "wasm-parity.mjs", "catalog.mjs", "parity-policy.mjs"]) {
       await copyFile(join(pkgRoot, "test-browser", file), join(tmp, file));
     }
     await copyFile(bundle, join(tmp, "index.js"));

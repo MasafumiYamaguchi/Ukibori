@@ -1,4 +1,7 @@
 // #75 deterministic CPU/WebGPU receiver parity. All readbacks are TEST ONLY.
+// CPU reference vs GPU: final image policy (docs/reports/PARITY_POLICY.md);
+// retained vs forced-full GPU renders: exact.
+import { FINAL_IMAGE_POLICY, boundaryMaskFromFields, compareExactValues, compareRgba8Image } from './parity-policy.mjs';
 export function basePlaneFixture(api, { background = 0.32, emission = 6, soft = false, short = false, receiver = true } = {}) {
   const surface = (id, x, y, w, h, z, material) => ({ id, position: { x, y }, size: { x: w, y: h }, elevation: z, thickness: 0,
     shape: { kind: 'roundedRect', radius: 0 }, profile: { kind: 'flat' }, material, castsShadow: true, receivesShadow: true });
@@ -48,13 +51,29 @@ export async function runBasePlaneParity(api, device) {
       visibility: await host(s.reconstructionPass ? api.lightingVisibilityBindingFromReconstructionPass(s.reconstructionPass) : api.lightingVisibilityBindingFromShadowPass(s.shadowPass), 'f32', 1, Float32Array),
     };
   }
-  let fixtures = 0, comparedBytes = 0, maxByteError = 0, shadowedLitPixels = 0;
-  const compare = (actual, expected, label, tolerance = 1) => {
+  let fixtures = 0, comparedBytes = 0, maxByteError = 0, shadowedLitPixels = 0, boundaryPixels = 0, maxBoundaryFraction = 0;
+  // CPU reference vs GPU: the final image policy, with the 2-step allowance
+  // only next to an ownership / visibility edge of the fields the reference
+  // was composed from
+  const compare = (actual, expected, label, f) => {
     assert(actual.length === expected.length, `${label}: length mismatch`);
-    for (let i = 0; i < actual.length; i++) {
-      const delta = Math.abs(actual[i] - expected[i]); maxByteError = Math.max(maxByteError, delta);
-      assert(delta <= (i % 4 === 3 ? 0 : tolerance), `${label}: byte ${i}, CPU ${expected[i]}, GPU ${actual[i]}, delta ${delta}`);
-    }
+    const report = compareRgba8Image(expected, actual, canvas.width, {
+      ...FINAL_IMAGE_POLICY,
+      premultiplied: true,
+      boundaryMask: boundaryMaskFromFields([f.objectId.data, f.visibility.data], canvas.width, canvas.height),
+    });
+    maxByteError = Math.max(maxByteError, report.maxChannelDelta);
+    boundaryPixels += report.boundaryCount;
+    maxBoundaryFraction = Math.max(maxBoundaryFraction, report.boundaryCount / report.total);
+    const first = report.samples[0];
+    assert(report.ok, `${label}: ${report.failures} pixels outside the final image policy` +
+      (first ? `, first (${first.x},${first.y}) CPU ${first.reference} GPU ${first.actual}: ${first.reason}` : ''));
+    comparedBytes += actual.length;
+  };
+  // GPU vs GPU (retained vs forced full): exact
+  const compareExact = (actual, expected, label) => {
+    const result = compareExactValues(expected, actual);
+    assert(result.ok, `${label}: ${result.failures} bytes differ, first byte ${result.firstIndex} (exact GPU-vs-GPU equality required)`);
     comparedBytes += actual.length;
   };
   device.pushErrorScope('validation');
@@ -68,7 +87,7 @@ export async function runBasePlaneParity(api, device) {
         pipeline.render(input);
         const f = await fields(), color = api.shadePreparedFields(scene, f, { basePlane }).color;
         const actual = await image(), expected = api.renderEmissiveEffects(scene, { ...f, color }, api.sanitizeEmissiveEffects(emissive), undefined, undefined, dpr, basePlane);
-        compare(actual, expected, `${mode}/${dpr}/${background}/${emission}/${bloom}`);
+        compare(actual, expected, `${mode}/${dpr}/${background}/${emission}/${bloom}`, f);
         if (emission === 0 && !bloom) { visibilityOff = f.visibility.data.slice(); imageOff = actual; }
         assert(f.visibility.data.every((v, i) => v === visibilityOff[i]), 'emission/bloom changed visibility');
         if (emission > 0 && !bloom) {
@@ -83,7 +102,7 @@ export async function runBasePlaneParity(api, device) {
       const { scene, basePlane } = basePlaneFixture(api, { short, emission: 0 });
       pipeline.render({ scene, dpr: 1, compositeOptions: { basePlane, shadowColor: [255, 0, 255], shadowAlpha: 1 } });
       const f = await fields(), expected = api.shadePreparedFields(scene, f, { basePlane }).color.data;
-      compare(await image(), expected, `no-effects/short=${short}`); fixtures++;
+      compare(await image(), expected, `no-effects/short=${short}`, f); fixtures++;
     }
     // Retention must equal a full recompute after each semantic edit.
     const { scene, basePlane } = basePlaneFixture(api);
@@ -92,7 +111,7 @@ export async function runBasePlaneParity(api, device) {
     pipeline.render(input); const initial = await image();
     const staticFrame = pipeline.render(input);
     assert(staticFrame.invalidation.executed.length === 0, 'static frame executed work');
-    pipeline.present(); compare(await image(), initial, 'retained present', 0);
+    pipeline.present(); compareExact(await image(), initial, 'retained present');
     const updates = [];
     for (const kind of ['base-color', 'emission', 'light', 'geometry', 'geometry+base-color', 'disable-effects', 'disable-floor']) {
       if (kind.includes('base-color')) input.compositeOptions.basePlane = { baseColor: { r: 0.4, g: kind === 'base-color' ? 0.3 : 0.2, b: 0.1 } };
@@ -102,14 +121,16 @@ export async function runBasePlaneParity(api, device) {
       if (kind === 'disable-effects') delete input.compositeOptions.emissive;
       if (kind === 'disable-floor') delete input.compositeOptions.basePlane;
       const stats = pipeline.render(input), retained = await image();
-      pipeline.render({ ...input, debugForceFull: true }); compare(await image(), retained, `${kind}/full`, 0);
+      pipeline.render({ ...input, debugForceFull: true }); compareExact(await image(), retained, `${kind}/full`);
       if (kind === 'base-color') assert(stats.invalidation.executed.join(',') === 'lighting,presentation', 'floor edit invalidated geometry/shadows');
       if (kind === 'emission' || kind === 'light') assert(stats.invalidation.executed.join(',') === 'upload,lighting,presentation', `${kind} invalidated geometry/shadows`);
       if (kind === 'geometry') assert(stats.planning.mode === 'partial', 'geometry edit did not exercise partial update');
       if (kind === 'geometry+base-color') assert(stats.planning.mode === 'full', 'global floor change incorrectly used partial lighting');
       updates.push({ kind, executed: stats.invalidation.executed, mode: stats.planning.mode, dispatches: stats.frame.dispatchCount });
     }
-    return { fixtures, comparedBytes, maxByteError, tolerance: 1, exactAlpha: true, shadowedLitPixels, staticDispatches: staticFrame.frame.dispatchCount, updates };
+    return { fixtures, comparedBytes, maxByteError, boundaryPixels, maxBoundaryFraction,
+      policy: `final image: ${FINAL_IMAGE_POLICY.channelTolerance} step (${FINAL_IMAGE_POLICY.boundaryChannelTolerance} on budgeted boundary pixels), exact 0/255 alpha, valid premultiplied; retained/full exact`,
+      shadowedLitPixels, staticDispatches: staticFrame.frame.dispatchCount, updates };
   } finally {
     pipeline.dispose(); texture?.destroy();
     const error = await device.popErrorScope(); if (error) throw new Error(error.message);

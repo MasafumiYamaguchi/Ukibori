@@ -25,6 +25,7 @@ import { computeNormals, shadePreparedFields } from "./lighting";
 import { compositePixelBytes } from "./gpu/composite";
 import { encodeScene } from "./gpu/encode";
 import { planPartialScene } from "./gpu/tiles";
+import { VISIBILITY_POLICY } from "../test-browser/parity-policy.mjs";
 
 /**
  * #43 edge-aware reconstruction reference tests.
@@ -729,7 +730,9 @@ describe("#43/#53 reconstructed-visibility parity policy (tolerance evidence)", 
   // f32-accumulation simulation of the WGSL path (each weight, add and the
   // division rounded to f32) against the CPU reference (f64 sums, f32-
   // rounded quotient once). The measured delta must stay INSIDE the
-  // documented tolerance (2e-6); the max-ULP count is reported as evidence
+  // parity-policy visibility tolerance (1/64, docs/reports/PARITY_POLICY.md)
+  // and, as a rounding measurement, within the historical 2e-6 bound; the
+  // max-ULP count is reported as evidence
   // that the tolerance covers accumulation/rounding variance, not an
   // algorithmic difference (both paths run the SAME taps and weights).
 
@@ -825,9 +828,11 @@ describe("#43/#53 reconstructed-visibility parity policy (tolerance evidence)", 
       }
     }
     // Evidence: the f32 path (weights + accumulation + division rounded per
-    // step) stays INSIDE the documented tolerance against the f64 reference
-    // — the 2e-6 parity tolerance covers backend exp()/f32 variance,
-    // not an algorithmic difference (identical taps and weights).
+    // step) stays INSIDE the parity-policy visibility tolerance against the
+    // f64 reference (docs/reports/PARITY_POLICY.md) — and, as a measurement
+    // of the pure rounding delta (identical taps and weights), within a few
+    // dozen f32 ulp (historically <= 2e-6), orders of magnitude below it.
+    expect(maxAbs).toBeLessThanOrEqual(VISIBILITY_POLICY.soft.abs);
     expect(maxAbs).toBeLessThanOrEqual(2e-6);
     expect(maxUlp).toBeLessThanOrEqual(64);
     // and the quotient really is non-dyadic: verify the reconstructed field

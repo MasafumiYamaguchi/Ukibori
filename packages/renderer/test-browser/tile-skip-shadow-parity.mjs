@@ -1,10 +1,15 @@
 import { createOracle } from './oracle.mjs';
+import { compareExactValues, compareVisibilityField } from './parity-policy.mjs';
 
 // Shadow tile-skip parity: the GPU ShadowPass (caster tile bounds + the
-// rising-ray empty-space skip) against the CPU `computeVisibility` oracle,
-// EXACT on every texel. The oracle is fed the GPU's own height, caster and
-// object-id fields, so the comparison isolates the march itself (no height
-// tolerance and no razor-edge perturbation is involved).
+// rising-ray empty-space skip) against the CPU `computeVisibility` oracle
+// under the visibility parity policy (docs/reports/PARITY_POLICY.md: hard
+// exact except budgeted boundary flips, soft within 1/64). The oracle is fed
+// the GPU's own height, caster and object-id fields, so the comparison
+// isolates the march itself (no height tolerance and no razor-edge
+// perturbation is involved). The measured max error and boundary count are
+// reported per case. GPU-vs-GPU checks (restored pipeline vs clean frame,
+// rows retained outside a band dispatch) stay EXACT.
 //
 // It also proves the skip is live: with every tile bound poisoned to zero
 // (a test-only swap of the private build pipeline), every rising ray must
@@ -143,19 +148,32 @@ async function readVisibility(device, shadowPass) {
   return new Float32Array(await readback(device, out.buffer, out.byteLength));
 }
 
-function compareExact(label, gpu, cpu, rw, rows = null) {
-  let mismatches = 0;
-  let first = null;
-  const y0 = rows === null ? 0 : rows[0];
-  const y1 = rows === null ? cpu.length / rw - 1 : rows[1];
-  for (let g = y0 * rw; g < (y1 + 1) * rw; g++) {
-    if (!Object.is(gpu[g], cpu[g])) {
-      mismatches += 1;
-      if (first === null) first = `texel (${g % rw}, ${Math.floor(g / rw)}): GPU ${gpu[g]} vs CPU ${cpu[g]}`;
-    }
+/** CPU reference vs GPU visibility under the parity policy; returns the report. */
+function compareToReference(label, gpu, cpu, rw, mode, rows = null) {
+  const report = compareVisibilityField(cpu, gpu, rw, { mode, ...(rows === null ? {} : { rows }) });
+  if (!report.ok) {
+    const first = report.samples[0];
+    throw new Error(
+      `tile-skip parity ${label}: ${report.failures} visibility texels outside the parity policy ` +
+        `(boundary ${report.boundaryCount}/${report.boundaryAllowed} allowed)` +
+        (first ? `, first texel (${first.index % rw}, ${Math.floor(first.index / rw)}): ` +
+          `GPU ${first.actual} vs CPU ${first.reference}: ${first.reason}` : ''),
+    );
   }
-  if (mismatches > 0) {
-    throw new Error(`tile-skip parity ${label}: ${mismatches} visibility mismatches, first ${first}`);
+  return report;
+}
+
+/** GPU vs GPU visibility (same implementation): exact, optionally on a row range. */
+function compareGpuExact(label, a, b, rw, rows = null) {
+  const y0 = rows === null ? 0 : rows[0];
+  const y1 = rows === null ? b.length / rw - 1 : rows[1];
+  const result = compareExactValues(a.subarray(y0 * rw, (y1 + 1) * rw), b.subarray(y0 * rw, (y1 + 1) * rw));
+  if (!result.ok) {
+    const g = y0 * rw + result.firstIndex;
+    throw new Error(
+      `tile-skip parity ${label}: ${result.failures} texels differ (exact GPU-vs-GPU equality required), ` +
+        `first texel (${g % rw}, ${Math.floor(g / rw)}): ${a[g]} vs ${b[g]}`,
+    );
   }
   return (y1 - y0 + 1) * rw;
 }
@@ -317,7 +335,9 @@ export async function runTileSkipShadowParity(api, device) {
         const snap = shadowPass.getSnapshot();
         check(snap.decimation === oracle.shadowDecimationFor(scene, effective), `${c.id}: decimation mismatch`);
         const ow = snap.outputWidth;
-        texels += compareExact(c.id, gpu, cpu, ow);
+        const mode = c.radius > 0 ? 'soft' : 'hard';
+        const parity = compareToReference(c.id, gpu, cpu, ow, mode);
+        texels += parity.total;
         const shadowed = countShadowed(cpu);
         check(shadowed > cpu.length * 0.02, `${c.id}: only ${shadowed} shadowed texels`);
         const tileBuffer = shadowPass.allocations.get('casterTileMax');
@@ -325,7 +345,10 @@ export async function runTileSkipShadowParity(api, device) {
         const tileCount = (Math.floor((chain.rw - 1) / tileSize) + 1) * (Math.floor((chain.rh - 1) / tileSize) + 1);
         const tiles = new Float32Array(await readback(device, tileBuffer, tileCount * 4));
         tileBounds += checkTileBounds(c.id, tiles, chain.caster, chain.rw, chain.rh, tileSize);
-        const row = { id: c.id, render: `${chain.rw}x${chain.rh}`, shadowed, steps: shadowPass.getSnapshot().lastDispatch.stepCount };
+        const row = {
+          id: c.id, render: `${chain.rw}x${chain.rh}`, shadowed, steps: shadowPass.getSnapshot().lastDispatch.stepCount,
+          maxAbsError: parity.maxAbsError, boundary: parity.boundaryCount, boundaryAllowed: parity.boundaryAllowed,
+        };
 
         if (c.id === 'hard-dpr1-15deg' || c.id === 'soft8-dpr2-15deg') {
           // Skip-is-live proof: poison every tile bound to 0 through a
@@ -351,10 +374,10 @@ export async function runTileSkipShadowParity(api, device) {
           } finally {
             cached.tilePipeline = original;
           }
-          // and the restored pipeline reproduces the exact clean frame
+          // and the restored pipeline reproduces the clean GPU frame exactly
           shadowPass.discardRetained();
           shadowPass.dispatch({ ...chain.input, options: c.options });
-          compareExact(`${c.id} (restored)`, await readVisibility(device, shadowPass), cpu, chain.rw);
+          compareGpuExact(`${c.id} (restored)`, await readVisibility(device, shadowPass), gpu, ow);
         }
 
         if (c.id === 'soft8-dpr1.5-15deg-step0.3') {
@@ -371,9 +394,10 @@ export async function runTileSkipShadowParity(api, device) {
             scene, chain.rw, chain.rh, chain.height, chain.caster, chain.objectId, c.dpr,
             shadowPass.getSnapshot().options,
           );
-          texels += compareExact(`${c.id} band`, banded, bandCpu, chain.rw, [y0, y1]);
-          compareExact(`${c.id} retained above band`, banded, cpu, chain.rw, [0, y0 - 1]);
-          compareExact(`${c.id} retained below band`, banded, cpu, chain.rw, [y1 + 1, chain.rh - 1]);
+          texels += compareToReference(`${c.id} band`, banded, bandCpu, chain.rw, 'soft', [y0, y1]).total;
+          // rows outside the band keep the first (full-frame) GPU dispatch
+          compareGpuExact(`${c.id} retained above band`, banded, gpu, chain.rw, [0, y0 - 1]);
+          compareGpuExact(`${c.id} retained below band`, banded, gpu, chain.rw, [y1 + 1, chain.rh - 1]);
           row.band = [y0, y1];
         }
         results.push(row);
@@ -386,7 +410,13 @@ export async function runTileSkipShadowParity(api, device) {
     scopeOpen = false;
     const error = await device.popErrorScope();
     check(!error, error?.message);
-    return { tileSize, cases: results.length, texels, tileBounds, mismatches: 0, results, benchmark };
+    return {
+      tileSize, cases: results.length, texels, tileBounds, mismatches: 0,
+      maxAbsError: Math.max(0, ...results.map((r) => r.maxAbsError)),
+      boundaryTexels: results.reduce((n, r) => n + r.boundary, 0),
+      policy: 'visibility: hard exact except budgeted boundary flips, soft within 1/64; restored / retained rows exact',
+      results, benchmark,
+    };
   } finally {
     if (scopeOpen) await device.popErrorScope().catch(() => undefined);
   }

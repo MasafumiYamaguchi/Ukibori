@@ -19,7 +19,8 @@
 //     parameter change cannot preserve a stale digest accidentally
 //   - integer/RGBA buffers hash canonical little-endian bytes; f32 buffers
 //     canonicalize non-finite/-0 and quantize with the buffer's declared
-//     absolute tolerance before hashing (see oracle.canonicalBufferBytes)
+//     golden quantum (`goldenQuantum`, independent of the CPU/GPU parity
+//     tolerance) before hashing (see oracle.canonicalBufferBytes)
 //   - goldens store compact SHA-256 digests plus small human-readable probes
 //     (coordinates and values), never large binary dumps
 
@@ -53,6 +54,13 @@ export function kindFor(name) {
   return kind;
 }
 
+/**
+ * The golden quantization step of a buffer (`goldenQuantum` in the policy
+ * table). It is decoupled from the CPU/GPU parity tolerance on purpose: the
+ * static goldens guard the CPU reference itself, so a parity-policy change
+ * (docs/reports/PARITY_POLICY.md) never alters a digest. The records keep
+ * calling this value `tolerance` for file-format compatibility.
+ */
 function toleranceFor(name) {
   const policy =
     name.startsWith("canvas-frame-")
@@ -61,7 +69,7 @@ function toleranceFor(name) {
   if (policy === null) {
     throw new Error(`golden: no policy for buffer "${name}"`);
   }
-  return policy.tolerance;
+  return policy.goldenQuantum;
 }
 
 export function createGoldenRunner({ oracle, catalog }) {

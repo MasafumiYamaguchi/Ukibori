@@ -1,5 +1,7 @@
 # Issue #29 implementation brief — direct GPU presentation/compositing
 
+> **注記 (一致方針 v1)**: CPU 参照実装と GPU の一致基準は [PARITY_POLICY.md](PARITY_POLICY.md) で許容誤差つきに改定された。本文の一致基準 (完全一致・演算順序の一致など) は当時の記録としてそのまま残している。
+
 ## Context
 
 Issue #24 froze the encoded scene ABI and direct upload. Issues #25–#28 now

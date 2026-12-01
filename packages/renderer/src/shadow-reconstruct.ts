@@ -73,8 +73,9 @@ import { decimatedExtent } from "./shadow-sampling";
  *   corners stay crisp.
  *
  * The binomial of binary values is a dyadic k/16 rational, so CPU and GPU
- * refine BIT-IDENTICALLY (zero-tolerance parity, like the raw field) —
- * see the policy table entry added with #53. The raw {0, 1} contract is
+ * currently refine to identical values; the parity policy
+ * (docs/reports/PARITY_POLICY.md) requires only 1/64 plus budgeted boundary
+ * texels (policy entry `visibility-reconstructed-hard`). The raw {0, 1} contract is
  * NOT weakened: the refined field is the DISPLAY representation consumed by
  * lighting/presentation, while the raw field stays available verbatim as
  * the oracle/debug source (pass snapshot + `enabled: false` bypass).
@@ -114,17 +115,19 @@ import { decimatedExtent } from "./shadow-sampling";
  *   and the final ungated stage guarantees every texel a defined value;
  * - the output is clamped into [0, 1].
  *
- * ## Cross-backend parity policy (NOT bit-exact in soft mode)
+ * ## Cross-backend parity policy (docs/reports/PARITY_POLICY.md)
  *
- * The soft-mode weighted quotient `sum(w * v) / sum(w)` is NOT dyadic: the
- * CPU reference accumulates in f64 and rounds the quotient to f32 once,
- * while the GPU accumulates and divides in f32. Bit-identity must therefore
- * NOT be promised across legal WebGPU backends — the browser parity harness
- * compares the reconstructed field with the SEPARATE documented tight
- * tolerance (`compareReconstructedVisibility`, |diff| <= 2e-6, plus
- * max-abs/max-ULP evidence reporting). RAW #41 visibility keeps its exact
- * dyadic zero-tolerance contract; this stage never weakens it. The #53 hard
- * mode is dyadic and keeps a zero-tolerance contract of its own.
+ * This module is the SEMANTIC reference for the GPU ReconstructionPass: the
+ * GPU runs the same taps, gates and weights, but is not required to repeat
+ * this module's operation order or number types. The soft-mode weighted
+ * quotient `sum(w * v) / sum(w)` is NOT dyadic: the CPU reference
+ * accumulates in f64 and rounds the quotient to f32 once, while the GPU
+ * accumulates and divides in f32 (measured difference ~1e-6). The browser
+ * parity harness (`compareReconstructedVisibility`) requires every
+ * reconstructed value — soft, #53 hard and the half-resolution upsample — to
+ * be finite, inside [0, 1] and within 1/64 of this reference except on
+ * budgeted boundary texels, and always reports the max-abs/max-ULP error.
+ * The raw visibility field follows the same policy in its own entry.
  *
  * ## Units / DPR contract (single conversion point)
  *
@@ -374,7 +377,7 @@ export function sanitizeReconstructionOptions(
  * the WGSL loop tap-for-tap (same taps, same gate comparisons, same f32
  * sum order). The CPU accumulates in f64 and rounds the final quotient to
  * f32 once; the GPU accumulates/divides in f32 — see the module doc for the
- * documented tolerance policy (not bit-exact).
+ * parity policy (tolerance-based, not bit-exact).
  *
  * The input field is consumed verbatim (no in-place mutation); the output is
  * a fresh `VISIBILITY_SPEC` buffer clamped into [0, 1].
@@ -581,7 +584,8 @@ export function upsampleVisibility(
  * border) keeps the raw value verbatim.
  *
  * The result is a dyadic k/16 rational computed with exact f32 arithmetic
- * (integer sums of 0/1 values) — CPU and GPU agree BIT-IDENTICALLY. The
+ * (integer sums of 0/1 values) — CPU and GPU currently agree exactly
+ * (required: the parity-policy tolerance, see the module doc). The
  * input is consumed verbatim (no in-place mutation); the output is a fresh
  * `VISIBILITY_SPEC` buffer clamped into [0, 1].
  */

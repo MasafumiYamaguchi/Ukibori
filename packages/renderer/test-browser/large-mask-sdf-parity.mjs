@@ -1,14 +1,17 @@
 import { createOracle } from './oracle.mjs';
+import { FIELD_POLICY } from './parity-policy.mjs';
 
 // Large-mask SDF parity: the GPU mask-SDF stage (seed rows, seed columns,
 // bounded refine) against the CPU `computeMaskSdf`, read straight from the
 // HeightPass mask workspace. Masks this size never finished under the old
 // exhaustive per-cell scan, so this also guards the bounded search.
+// Tolerances come from the parity policy (docs/reports/PARITY_POLICY.md:
+// FIELD_POLICY.maskSdf / .height); measured maxima are reported.
 // All readbacks are TEST ONLY.
 
 const WIDTH = 512;
 const HEIGHT = 256;
-const SDF_TOLERANCE = 1e-4;
+const SDF_TOLERANCE = FIELD_POLICY.maskSdf.abs;
 // The GPU keeps its historical far-positive value for a mask with no
 // contour; the CPU writes a smaller far-positive value (both mean "no
 // coverage anywhere"), so that mask is checked for sign and the GPU value.
@@ -76,6 +79,7 @@ export async function runLargeMaskSdfParity(api, device) {
   const pass = new api.HeightPass(device);
   device.pushErrorScope('validation');
   let scopeOpen = true;
+  let maxHeightError = 0;
   try {
     uploader.upload(encoded);
     const started = performance.now();
@@ -143,13 +147,19 @@ export async function runLargeMaskSdfParity(api, device) {
       const expected = oracle.cpuOracle(scene, dpr).height;
       check(height.length === expected.length, 'height extent');
       for (let i = 0; i < height.length; i++) {
-        check(Math.abs(height[i] - expected[i]) <= 1e-4, `height[${i}]: GPU ${height[i]} vs CPU ${expected[i]}`);
+        const error = Math.abs(height[i] - expected[i]);
+        check(error <= FIELD_POLICY.height.abs, `height[${i}]: GPU ${height[i]} vs CPU ${expected[i]}`);
+        maxHeightError = Math.max(maxHeightError, error);
       }
     } finally { heightStaging.destroy(); }
     scopeOpen = false;
     const error = await device.popErrorScope();
     check(!error, error?.message);
-    return { masks: perMask, totalCells, firstDispatchMs: Number(gpuMs.toFixed(2)), tolerance: SDF_TOLERANCE };
+    return {
+      masks: perMask, totalCells, firstDispatchMs: Number(gpuMs.toFixed(2)), tolerance: SDF_TOLERANCE,
+      maxSdfError: Math.max(...Object.values(perMask).map((m) => m.maxError)),
+      maxHeightError, heightTolerance: FIELD_POLICY.height.abs,
+    };
   } finally {
     if (scopeOpen) await device.popErrorScope().catch(() => undefined);
     pass.dispose();

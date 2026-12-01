@@ -1,5 +1,7 @@
 # Issue #52 implementation report
 
+> **注記 (一致方針 v1)**: CPU 参照実装と GPU の一致基準は [PARITY_POLICY.md](PARITY_POLICY.md) で許容誤差つきに改定された。本文の一致基準 (完全一致・演算順序の一致など) は当時の記録としてそのまま残している。
+
 Issue: [#52 — Make physical glyph relief respond visibly to directional light](https://github.com/MasafumiYamaguchi/Ukibori/issues/52)
 Branch: `feat/issue-52-glyph-lighting` (base: master `52fa1bd`)
 

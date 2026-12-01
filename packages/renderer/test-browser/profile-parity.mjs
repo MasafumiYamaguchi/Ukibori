@@ -1,4 +1,9 @@
 import { createOracle } from "./oracle.mjs";
+import { FIELD_POLICY, compareUnitVectorField, compareVisibilityField } from "./parity-policy.mjs";
+
+// CPU reference vs GPU under the parity policy (docs/reports/PARITY_POLICY.md):
+// FIELD_POLICY height / caster height / normal, exact IDs and coverage,
+// visibility with budgeted boundary flips. Measured maxima are returned.
 
 /** Shared by real WebGPU browser/native runners; no mock or null backend. */
 export async function runProfileParity(api, device, shapeOverrides) {
@@ -49,14 +54,16 @@ export async function runProfileParity(api, device, shapeOverrides) {
       heightPass.dispatch(encoded, bindings);
       const outputs = heightPass.getOutputs(), snapshot = heightPass.getSnapshot();
       const cpu = oracle.cpuOracle(scene, dpr), caster = oracle.cpuCasterOracle(scene, dpr);
-      compare("height", cpu.height, await read(outputs.height, Float32Array), 1e-4, label);
-      compare("casterHeight", caster.height, await read(outputs.casterHeight, Float32Array), 1e-4, label);
+      compare("height", cpu.height, await read(outputs.height, Float32Array), FIELD_POLICY.height.abs, label);
+      compare("casterHeight", caster.height, await read(outputs.casterHeight, Float32Array), FIELD_POLICY.casterHeight.abs, label);
       compare("objectId", cpu.objectId, await read(outputs.objectId, Uint32Array), 0, label);
       compare("materialId", cpu.materialId, await read(outputs.materialId, Uint32Array), 0, label);
       compare("coverage", cpu.coverage, await read(outputs.coverage, Uint32Array), 0, label);
       normalPass.dispatch({ scene: encoded, bindings, height: api.normalHeightBindingFromHeightPass(snapshot) });
       const normal = oracle.normalOracle(cpu.height, cpu.rw, cpu.rh, api.sanitizeNormalOptions());
-      compare("normal", normal, await read(normalPass.getSnapshot().output, Float32Array), 1e-4, label);
+      const normalReport = compareUnitVectorField(normal, await read(normalPass.getSnapshot().output, Float32Array), FIELD_POLICY.normal);
+      if (!normalReport.ok) throw new Error(`${label} normal: ${normalReport.failures} texels outside the normal policy, first ${JSON.stringify(normalReport.samples[0])}`);
+      maxima.normal = Math.max(maxima.normal, normalReport.maxComponentError, normalReport.maxLengthError);
       // Exact binary visibility is only asserted on dedicated stable fixtures;
       // the curve/DPR matrix contains legitimate razor-edge shadow thresholds.
       if (profile.kind === "step" && shape.kind === "roundedRect" && dpr === 1) {
@@ -65,7 +72,9 @@ export async function runProfileParity(api, device, shapeOverrides) {
       let expectedVisibility;
       try { expectedVisibility = oracle.stableShadowOracle(scene, cpu.rw, cpu.rh, cpu.height, caster.height, cpu.objectId, dpr, shadow.options); }
       catch (error) { throw new Error(`${label}: ${error.message}`); }
-      compare("visibility", expectedVisibility, await read(shadow.output, Float32Array), 0, label);
+      const visibilityReport = compareVisibilityField(expectedVisibility, await read(shadow.output, Float32Array), shadow.outputWidth ?? cpu.rw, { mode: (scene.light.angularRadius ?? 0) > 0 && (shadow.options.samples ?? 1) > 1 ? "soft" : "hard" });
+      if (!visibilityReport.ok) throw new Error(`${label} visibility: ${visibilityReport.failures} texels outside the visibility policy, first ${JSON.stringify(visibilityReport.samples[0])}`);
+      maxima.visibility = Math.max(maxima.visibility, visibilityReport.maxAbsError);
       shadowFixtures++;
       }
       fixtures++;

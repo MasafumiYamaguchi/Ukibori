@@ -101,8 +101,10 @@ export function decimatedExtent(extent: number, decimation: number): number {
  * shadows. The host precomputes EXACTLY this many f32 rotations of the disk
  * pattern; every texel selects one variant through `softKernelVariant` — a
  * stateless integer hash of its RENDER TEXEL coordinates — and both backends
- * consume byte-identical variant arrays, so raw visibility keeps its exact
- * CPU/GPU parity while sampling error becomes spatially decorrelated.
+ * consume byte-identical variant arrays, so raw visibility can match the CPU
+ * reference (today exactly; required within the parity policy,
+ * docs/reports/PARITY_POLICY.md) while sampling error becomes spatially
+ * decorrelated.
  */
 export const SHADOW_KERNEL_VARIANTS = 8;
 
@@ -281,9 +283,9 @@ export function computeSoftSampleDirections(
  * #43 precompute ALL kernel variants' direction arrays for one soft-light
  * configuration. Entry `v` is `computeSoftSampleDirections(light, radius,
  * samples, v)` — computed on the HOST in f64 and f32-rounded once, so the
- * CPU oracle and the GPU uniform consume byte-identical directions and raw
- * visibility keeps its exact cross-backend parity while each texel hashes to
- * its own deterministic variant.
+ * CPU oracle and the GPU uniform consume byte-identical directions (so raw
+ * visibility can match the reference within the parity policy — today
+ * exactly) while each texel hashes to its own deterministic variant.
  */
 export function computeSoftSampleDirectionVariants(
   lightDirection: XYZ,

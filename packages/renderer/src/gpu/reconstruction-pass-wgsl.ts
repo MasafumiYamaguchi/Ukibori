@@ -45,10 +45,11 @@
  *
  * The output is `sum(w * v) / sum(w)` clamped into [0, 1] (the center tap
  * always survives its own gates with weight exactly 1, so the divisor is
- * never zero). The tap/weight order mirrors the CPU reference
- * line-by-line; the quotient is NOT dyadic, so cross-backend parity uses
- * the documented tight tolerance (never a bit-identical promise — the GPU
- * accumulates/divides in f32, the CPU rounds the exact f64 quotient once).
+ * never zero). The tap/weight order currently mirrors the CPU reference
+ * line-by-line; the quotient is NOT dyadic (the GPU accumulates/divides in
+ * f32, the CPU rounds the exact f64 quotient once). Parity with the CPU
+ * reference follows docs/reports/PARITY_POLICY.md: within 1/64 except
+ * budgeted boundary texels — the line-by-line order is not a requirement.
  *
  * ### Mode 1 — hard (single-ray path, #53)
  *
@@ -67,8 +68,9 @@
  *   `(1,2,1)/2 (x) (1,2,1)/2` over the 3x3 RAW window — a ~1-2 texel
  *   coverage ramp whose 50% crossing stays on the binary boundary (edge
  *   position preserved); the binary taps make the result an exact dyadic
- *   k/16 rational in f32, so CPU and GPU agree BIT-IDENTICALLY (zero
- *   tolerance, like the raw field);
+ *   k/16 rational in f32, so CPU and GPU currently agree exactly (the
+ *   parity policy, docs/reports/PARITY_POLICY.md, requires only 1/64 off
+ *   the boundary plus budgeted boundary texels);
  * - everything else is copied VERBATIM: narrow features (arcs < 3), isolated
  *   texels, corners (4+ transitions) and the 1-texel frame border keep the
  *   raw value — thin blockers cannot be diluted and silhouette corners stay

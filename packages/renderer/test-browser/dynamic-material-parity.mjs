@@ -1,4 +1,10 @@
 import { createOracle } from './oracle.mjs';
+import { LIGHTING_COLOR_POLICY, boundaryMaskFromFields, compareRgba8Image } from './parity-policy.mjs';
+
+// CPU reference vs GPU lighting color: LIGHTING_COLOR_POLICY
+// (docs/reports/PARITY_POLICY.md). Retained vs forced-full and same-seed
+// GPU renders: exact. The resize / translation grain checks compare two
+// different GPU renders of moved geometry and keep their 1-step allowance.
 
 /** Test-only readbacks. Production retains all fields and never maps them. */
 export async function runDynamicMaterialParity(api, device) {
@@ -30,6 +36,7 @@ export async function runDynamicMaterialParity(api, device) {
       { ...base, id: 'mask', position: { x: 24, y: 4 }, size: { x: 8, y: 8 }, elevation: 3, shape: { kind: 'mask', mask } }],
     materials: { resin: { baseColor: { r: 0.3, g: 0.35, b: 0.4 }, roughness: 0.4, metallic: 0, grain } },
     light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1 }, environment: { intensity: 0.15 } });
+  let maxColorDelta = 0;
   device.pushErrorScope('validation');
   try {
     for (const dpr of [0.75, 1, 1.5, 2]) {
@@ -44,7 +51,11 @@ export async function runDynamicMaterialParity(api, device) {
         const result = await fields(), s = pipeline.getSnapshot();
         for (const key of ['height', 'caster', 'owners', 'normal', 'visibility']) compare(result[key], unchanged[key], 0, `R3 preserved ${key}`);
         const expected = oracle.lightingOracleCPU(scene, s.width, s.height, result.normal, result.owners, result.visibility, { dpr });
-        compare(result.color, expected.color, 1, `R3 CPU/GPU RGBA8 (<=1 byte), DPR=${dpr}, grain=${JSON.stringify(grain)}`);
+        const colorReport = compareRgba8Image(expected.color, result.color, s.width, { ...LIGHTING_COLOR_POLICY,
+          boundaryMask: boundaryMaskFromFields([result.owners, result.visibility], s.width, s.height) });
+        maxColorDelta = Math.max(maxColorDelta, colorReport.maxChannelDelta);
+        check(colorReport.ok, `R3 CPU/GPU RGBA8 (lighting color policy), DPR=${dpr}, grain=${JSON.stringify(grain)}: ` +
+          `${colorReport.failures} texels, first ${JSON.stringify(colorReport.samples[0] ?? null)}`);
         if (!grain || grain.strength === 0 || grain.scale * dpr <= 1) compare(result.color, unchanged.color, 0, 'R3 disabled/unresolved grain matches default output');
         else if (grain.scale * dpr >= 4) check(result.color.some((value, i) => value !== unchanged.color[i]), 'R3 resolved grain has no visible samples');
         pipeline.render({ scene, dpr, debugForceFull: true });
@@ -71,5 +82,6 @@ export async function runDynamicMaterialParity(api, device) {
     }
   } finally { pipeline.dispose(); }
   const error = await device.popErrorScope(); check(!error, error?.message);
-  return { rows, failures, repeatedSeedExact: true, surfaceResize: true, translatedAndTargetResized: true, parity: 'grain color <=1 RGBA8 byte; geometry and shadow retained exactly' };
+  return { rows, failures, repeatedSeedExact: true, surfaceResize: true, translatedAndTargetResized: true, maxColorDelta,
+    parity: `grain color: lighting RGBA8 policy (${LIGHTING_COLOR_POLICY.channelTolerance} step); geometry and shadow retained exactly` };
 }

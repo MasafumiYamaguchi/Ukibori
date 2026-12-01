@@ -394,9 +394,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // satMul(satMul(satMul(intensity, cosine), vis), brdfSum) formula.
   //
   // #45 review: the per-channel factor order and f32 saturation policy are
-  // THE SAME as the CPU 'directLightContributionChannel' — the SMALL
-  // factors first (BRDF sum, NdotL, visibility), then intensity, then the
-  // light color LAST:
+  // currently THE SAME as the CPU 'directLightContributionChannel' (parity
+  // policy, docs/reports/PARITY_POLICY.md: the order itself is not
+  // required, the result must stay within the lighting tolerances) — the
+  // SMALL factors first (BRDF sum, NdotL, visibility), then intensity, then
+  // the light color LAST:
   //   satMul(satMul(satMul(satMul(brdfSum, cosine), vis), intensity), lightColor)
   // A huge lightColor * intensity therefore never prematurely saturates an
   // intermediate that the BRDF would bring back into the representable f32

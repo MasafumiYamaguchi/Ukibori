@@ -27,7 +27,14 @@
 // supported by the scene contract —there is NO rotation/skew support, and
 // the catalog never claims any.
 
-export const CATALOG_VERSION = 12;
+import {
+  FIELD_POLICY,
+  FINAL_IMAGE_POLICY,
+  LIGHTING_COLOR_POLICY,
+  VISIBILITY_POLICY,
+} from "./parity-policy.mjs";
+
+export const CATALOG_VERSION = 13;
 
 // #48 adversarial ShadowPass fixtures.  The real-WebGPU parity harness uses
 // this explicit set as a runtime gate (rather than relying on fixture names
@@ -53,119 +60,137 @@ export const ISSUE_48_ADVERSARIAL_FIXTURE_IDS = Object.freeze([
 ]);
 
 // ---------------------------------------------------------------------------
-// Central comparison policy table (#30). One declaration, used by the
-// browser harness, the static-CPU-golden canonicalization and every report.
+// Central comparison policy table (#30; parity policy v1 —
+// docs/reports/PARITY_POLICY.md). One declaration, used by the browser
+// harness, the static-CPU-golden canonicalization and every report.
+//
+//   - `tolerance`: the CPU-reference-vs-GPU bound (values come from
+//     test-browser/parity-policy.mjs, the single source of the numbers)
+//   - `goldenQuantum`: the quantization step the static CPU goldens hash f32
+//     buffers with. It is deliberately DECOUPLED from `tolerance`: the
+//     goldens are a CPU-reference regression check, so loosening the
+//     CPU/GPU tolerance must never change (or weaken) a golden digest.
 // ---------------------------------------------------------------------------
+
+const POLICY_REFERENCE = "docs/reports/PARITY_POLICY.md";
 
 export const POLICY_TABLE = Object.freeze([
   {
     buffer: "encodedHeader",
     policy: "exact",
     tolerance: 0,
+    goldenQuantum: 0,
     description: "encoded scene/header bytes: exact (the #24 frozen ABI)",
   },
   {
     buffer: "coverage",
     policy: "exact",
     tolerance: 0,
-    description: "coverage: exact unless an already-fixed contract says otherwise",
+    goldenQuantum: 0,
+    description: "coverage: exact (discrete decision)",
   },
   {
     buffer: "objectId",
     policy: "exact",
     tolerance: 0,
-    description: "object ID: exact",
+    goldenQuantum: 0,
+    description: "object ID: exact (discrete decision)",
   },
   {
     buffer: "materialId",
     policy: "exact",
     tolerance: 0,
-    description: "material ID: exact",
+    goldenQuantum: 0,
+    description: "material ID: exact (discrete decision)",
   },
   {
     buffer: "visibility",
-    policy: "exact-0-1",
-    tolerance: 0,
+    policy: "visibility-boundary",
+    tolerance: VISIBILITY_POLICY.soft.abs,
+    goldenQuantum: 0,
     description:
-      "#17/#41 shadow visibility: exact equality, no tolerance. HARD shadow " +
-      "(angularRadius 0 or samples 1): exact binary 0/1. SOFT shadow (#41 " +
-      "area-light sampling): exact deterministic [0,1] fractional visibility " +
-      "(dyadic k/n fractions of identical f32 cone rays on both backends)",
+      "raw shadow visibility (" + POLICY_REFERENCE + "): finite and inside [0,1]. " +
+      "HARD (angularRadius 0 or samples 1): binary 0/1, equal to the CPU reference " +
+      "except 0<->1 flips on boundary texels (3x3 reference neighborhood not uniform). " +
+      "SOFT: |gpu - cpu| <= 1/64 except on boundary texels. Boundary deviations are " +
+      "budgeted per field: max(4, floor(0.5% of the texels)) unless the fixture " +
+      "overrides parityBudget.visibility",
   },
   {
     buffer: "visibility-reconstructed",
-    policy: "reconstructed-abs-tolerance",
-    tolerance: 2e-6,
+    policy: "visibility-boundary",
+    tolerance: VISIBILITY_POLICY.soft.abs,
+    goldenQuantum: 0,
     description:
-      "#43/#53 SOFT-mode reconstructed visibility: SEPARATE tight policy from " +
-      "raw #41. The value-bilateral weighted quotient sum(w*v)/sum(w) is NOT " +
-      "dyadic (3/25, 7/49, ... and non-dyadic Gaussian weights), so the " +
-      "CPU's exact f64 quotient rounded to f32 once and the GPU's f32 " +
-      "accumulation must NOT be promised bit-identical across legal WebGPU " +
-      "backends. Every value must be finite and inside [0,1] with " +
-      "|gpu - cpu| <= 2e-6 (portable exp() variance margin; measured max " +
-      "9.537e-7 / 16 ULP on the local real adapter; the ULP " +
-      "simulation measures the true f32-vs-f64 rounding delta and the " +
-      "headroom covers backend division rounding); max abs/ULP errors are " +
-      "reported so regressions surface even under the tolerance.",
+      "SOFT reconstructed / half-resolution upsampled visibility: finite, inside [0,1], " +
+      "|gpu - cpu| <= 1/64 except on boundary texels within the boundary budget; " +
+      "max abs / max ulp errors are always reported",
   },
   {
     buffer: "visibility-reconstructed-hard",
-    policy: "exact",
-    tolerance: 0,
+    policy: "visibility-boundary",
+    tolerance: VISIBILITY_POLICY.soft.abs,
+    goldenQuantum: 0,
     description:
-      "#53 HARD-mode edge refinement (the ring-rule binomial display field): " +
-      "the refinement of BINARY {0,1} taps is an exact dyadic k/16 rational " +
-      "computed with f32-exact integer sums, so CPU and GPU agree " +
-      "BIT-IDENTICALLY (zero tolerance, like the raw field). The RAW {0,1} " +
-      "contract itself is unchanged — the refined field is the DISPLAY " +
-      "representation; the raw field stays the oracle/debug source.",
+      "HARD ring-rule refinement (k/16 display field): finite, inside [0,1], " +
+      "|gpu - cpu| <= 1/64 except on boundary texels within the boundary budget",
   },
   {
     buffer: "height",
     policy: "abs-tolerance",
-    tolerance: 1e-4,
-    description: "height: existing absolute tolerance (1e-4, #25)",
+    tolerance: FIELD_POLICY.height.abs,
+    goldenQuantum: 1e-4,
+    description:
+      "height: |gpu - cpu| <= 5e-4 logical px (the razor-edge perturbation every " +
+      "shadow fixture is proven stable under)",
   },
   {
     buffer: "casterHeight",
     policy: "abs-tolerance",
-    tolerance: 1e-4,
-    description: "caster height: existing absolute tolerance (1e-4, #27)",
+    tolerance: FIELD_POLICY.casterHeight.abs,
+    goldenQuantum: 1e-4,
+    description: "caster height: |gpu - cpu| <= 5e-4 logical px (same bound as height)",
   },
   {
     buffer: "normal",
     policy: "component-length-tolerance",
-    tolerance: 1e-4,
-    description: "normals: existing component and length tolerances (1e-4, #26)",
+    tolerance: FIELD_POLICY.normal.component,
+    goldenQuantum: 1e-4,
+    description: "normals: finite, per-component error <= 1e-3 and |length - 1| <= 1e-3",
   },
   {
     buffer: "diffuse",
-    policy: "abs-tolerance",
-    tolerance: 1e-3,
-    description: "diffuse: existing absolute tolerance (1e-3, #28)",
+    policy: "abs-rel-tolerance",
+    tolerance: FIELD_POLICY.diffuse.abs,
+    goldenQuantum: 1e-3,
+    description: "diffuse: finite, |gpu - cpu| <= 1e-3 + 1e-3 * |cpu|",
   },
   {
     buffer: "specular",
-    policy: "abs-tolerance",
-    tolerance: 1e-3,
-    description: "specular: existing absolute tolerance (1e-3, #28)",
+    policy: "abs-rel-tolerance",
+    tolerance: FIELD_POLICY.specular.abs,
+    goldenQuantum: 1e-3,
+    description: "specular: finite, |gpu - cpu| <= 1e-3 + 1e-3 * |cpu|",
   },
   {
     buffer: "lightingColor",
-    policy: "rgba8",
-    tolerance: 1,
+    policy: "rgba8-boundary",
+    tolerance: LIGHTING_COLOR_POLICY.channelTolerance,
+    goldenQuantum: 1,
     description:
-      "packed lighting RGBA8: exact for stable fixtures, otherwise only the " +
-      "documented at-most-one-channel-by-one allowance, with exact alpha",
+      "packed lighting RGBA8: alpha exactly 255 on both sides; every color channel " +
+      "within 1 step, 2 steps on boundary texels within the boundary budget",
   },
   {
     buffer: "canvas",
-    policy: "canvas-rgba8",
-    tolerance: 1,
+    policy: "canvas-rgba8-boundary",
+    tolerance: FINAL_IMAGE_POLICY.channelTolerance,
+    goldenQuantum: 1,
     description:
-      "final normalized premultiplied canvas RGBA8: exact alpha and the " +
-      "documented at-most-one-channel-by-one color-byte policy (#29)",
+      "final premultiplied canvas RGBA8: every channel within 1 step, 2 steps on " +
+      "shadow/ownership boundary pixels within the boundary budget; reference alpha " +
+      "0 and 255 must match exactly and r,g,b <= a is required (no invalid " +
+      "premultiplied value)",
   },
 ]);
 

@@ -1,0 +1,186 @@
+# 一致方針 (CPU 参照実装と GPU) — v1
+
+CPU 参照実装 (TypeScript) と WebGPU 実装の結果をどこまで一致させるかの方針。パイプライン見直しのフェーズ 2-1 で定めた。
+フェーズ 2-2 (照明〜表示の 1 パス化、場のテクスチャ化とハードウェア補間) とフェーズ 3-1 (影のスイープ化) は、
+この方針の許容誤差の中で CPU 参照実装と一致させる。
+
+数値の置き場は 1 か所: `packages/renderer/test-browser/parity-policy.mjs` (型は `parity-policy.d.mts`)。
+実機一致テスト・単体テスト・`catalog.mjs` の `POLICY_TABLE` はすべてここを参照する。
+
+## 旧方針からの差分
+
+| | 旧方針 (〜フェーズ 1) | 新方針 v1 |
+|---|---|---|
+| CPU 参照実装の役割 | GPU と演算順序・補間の手書き・f32 まで揃えた「ビット単位の双子」 | **意味の基準**。同じアルゴリズム・同じ式の意味で計算する。演算順序・補間の実装・数値型 (f16、テクスチャ補間など) は揃えなくてよい |
+| 影の可視性 (生) | 完全一致 (hard は 0/1、soft は k/n の完全一致) | hard: 境界画素の 0↔1 の入れ替わりだけ予算内で許す。soft: 1/64 以内、超えるのは境界画素で予算内 |
+| 再構成した可視性 | soft 2e-6、hard (k/16) 完全一致 | soft・hard・半解像度の拡大とも 1/64 以内、超えるのは境界画素で予算内 |
+| 照明の RGBA8 | 1 画素で 1 チャンネルだけ 1 段まで、alpha は完全一致 | 全チャンネル 1 段以内、境界画素は 2 段まで (予算内)。alpha は両方 255 |
+| 最終画像 (キャンバス) | alpha 完全一致、1 画素で 1 チャンネルだけ 1 段まで。再構成の値が丸めの境目に近い fixture は失敗扱い | 全チャンネル 1 段以内、境界画素は 2 段まで (予算内)。参照の alpha が 0 / 255 の画素は完全一致、premultiplied の不正値は禁止。丸めの余裕の報告は参考情報に格下げ |
+| 高さ・遮蔽物の高さ | 1e-4 | 5e-4 |
+| 法線 | 成分・長さとも 1e-4 | 成分・長さとも 1e-3 |
+| diffuse / specular | 1e-3 | 1e-3 + 1e-3 × \|CPU 値\| |
+| マスクの SDF | 1e-4 | 5e-4 |
+| ID・被覆・エンコード済みバイト | 完全一致 | 完全一致 (変更なし) |
+| GPU どうしの比較 | (一部は許容誤差つき) | **すべて完全一致** (下記) |
+| 静的 golden | CPU 参照実装の digest | 変更なし。量子化の幅を許容誤差から切り離した (下記) |
+
+## 許容誤差と根拠
+
+### 最終画像 (キャンバスに出る premultiplied RGBA8)
+
+- 各チャンネル **1 段以内** (全画素)。GPU のストレージ → f32 → unorm 変換、テクスチャ補間、f16 の中間値などで 1 段ずれるのは
+  見た目に区別できず、実装の自由度のために許す。
+- **境界画素は 2 段まで**。境界画素 = CPU 参照で、可視性または所有者 (objectId) の 3×3 近傍が一様でない画素。
+  影の縁・段差の縁のように離散的な判定が境目で入れ替わりうる場所に限る。数は「境界の予算」(下記) の中。
+  境界の情報 (可視性・所有者の場) を渡せない比較では全画素を候補にするが、予算の上限はそのままかかる。
+  ソフトシャドウでは半影全体が「可視性が一様でない」ので候補になる。候補を広く取るぶん、守りは予算の上限 (割合) が担う。
+- 3 段以上はどこでも失敗。
+- **透明度は厳密**: 参照の alpha が 0 (完全に透明な床) と 255 (不透明な面) の画素は alpha が完全一致すること。
+  これは被覆の判定であり連続値ではないため。影の色合いのような中間の alpha は可視性から連続に決まる値なので、色と同じ 1 段の許容に従う。
+  さらに全画素で r, g, b ≤ a (premultiplied として正しい値) を要求し、違反は 1 画素でも失敗。
+- 照明パスの RGBA8 (`lightingColor`) も同じ 1 段 / 境界 2 段。alpha は両方とも 255 であること (固定の約束)。
+
+### 可視性 (影)
+
+- 値は有限で [0, 1] の中、生の hard は 0 か 1 (ここは許容なし。違反は「contract」に分類)。
+- **soft (生の k/n、再構成、半解像度の拡大、hard の k/16 化)**: |GPU − CPU| ≤ **1/64**。
+  1/64 は 1 本の光線の寄与の最小値 1/16 (`SHADOW_MAX_SAMPLES` = 16) の 4 分の 1。
+  光線 1 本の判定の入れ替わりは許容誤差に埋もれず、必ず「境界の逸脱」として数えられる。
+  一方で f16 の保存 (2^-11) やテクスチャ補間・累積順序の違い (現状の実測は 1e-6 程度) には十分な余裕がある。
+- **hard (生)**: 完全一致。ただし境界画素 (CPU 参照の 3×3 近傍に 0 と 1 が混じる画素) での 0↔1 の入れ替わりは予算内で許す。
+  影の縁がずれるのは 1 画素まで。縁から離れた画素の入れ替わりは失敗。
+- soft でも 1/64 を超えてよいのは境界画素 (参照の 3×3 近傍の最大と最小の差が 1/64 を超える画素) だけで、予算内。
+
+### 中間の連続値の場
+
+| 場 | 許容誤差 | 根拠 | 実測 (v1 導入時) |
+|---|---|---|---|
+| 高さ (`height`) | 5e-4 論理 px | 影の fixture は高さを ±5e-4 (`SHADOW_PERTURBATION`) 動かしても判定が変わらないことを事前に検査している。高さの誤差がこの幅なら影の判定は変わらない | 9.5e-7 |
+| 遮蔽物の高さ (`casterHeight`) | 5e-4 論理 px | 同上 | 0 |
+| マスクの SDF | 5e-4 px | 高さと同じ幅。最終的な高さは別に高さの許容誤差で検査する | 2.3e-5 |
+| 法線 | 成分 1e-3、\|長さ − 1\| 1e-3 | 成分 1e-3 の誤差は N·L を最大で約 1.7e-3 動かし、全強度でも 8 bit の 0.5 段未満。f16 (2^-11) の保存も入る | 4.3e-7 / 8.4e-8 |
+| diffuse / specular (線形 HDR) | 1e-3 + 1e-3 × \|CPU 値\| | 絶対項は旧基準のまま。相対項は大きな HDR 値で f32 の積の順序が変わる分を受け止める。最終的な見た目は最終画像の基準で別に検査する | 2.4e-7 / 1.5e-7 |
+| ID・被覆・素材 ID・エンコード済みヘッダー | 完全一致 | 離散的な判定で、アルゴリズムの変更予定がない | — |
+
+中間の場の許容誤差は「その段だけを見たときの上限」。最終画像の基準はそれとは独立にかかる。
+たとえば可視性が広い範囲で 1/64 近くずれると、照らされた面の色は数段動いて最終画像の基準で落ちる。
+これは意図どおりで、見た目に出る誤差は最終画像の基準が決める。
+
+### 境界の予算
+
+1 つの場 (1 フレーム・1 バッファ) で境界の許容 (可視性の入れ替わり・1/64 超え、画像の 2 段) を使ってよい画素数:
+
+```
+許容数 = max(count, floor(fraction × 全画素数))      既定: count = 4、fraction = 0.005 (0.5 %)
+```
+
+- `fraction` は fixture の大きさに比例する上限。`count` は小さい fixture (800 画素未満だと 0.5 % が 4 未満) を 0 に縛らないための下限。
+- fixture ごとに上書きできる: catalog の fixture に `parityBudget: { <バッファ名>: { count, fraction } }` を書く
+  (`budgetFor(fixture, buffer)` が既定値に重ねる)。バッファ名は `visibility` / `visibility-reconstructed` /
+  `visibility-reconstructed-hard` / `lightingColor` / `canvas`。
+- v1 の既定値は、現状の実装 (境界の逸脱 0) では余裕で満たされる初期値。フェーズ 3-1 (影のスイープ化) で実測を見て見直す。
+
+## 一致を要求しないもの
+
+- 実装の内部: 中間バッファの配置と形式、パスの数、dispatch・submit の数、演算順序、補間の実装、数値型。
+- ベンチの数値は合否に使わない (報告専用。従来どおり)。
+
+## 同じ GPU 実装どうしの比較は完全一致
+
+許容誤差を使うのは **CPU 参照実装と GPU の比較だけ**。同じ GPU 実装を 2 回走らせた結果の比較は、
+決定性とキャッシュ・保持の正しさの検査なので、新方針でも完全一致 (`compareExactValues` / `bytesEqual`) を要求する。
+
+| 比較 | 場所 |
+|---|---|
+| 光だけの近道の画面 = 通常経路の画面 = 作り直したパイプラインの画面 | `frame-values-parity.mjs` |
+| 保持した結果 = 強制的な全体の作り直し (部分描画、マスク、素材、床、再構成) | `parity.mjs` の retained / partial / recon-partial、`base-plane-parity.mjs`、`retained-mask-parity.mjs`、`dynamic-material-parity.mjs` |
+| 保持したフレーム B = 新しいパイプラインのフレーム B (global-change / material-change / light-color) | `parity.mjs` (`exactGpuProblems`)。旧方針では許容誤差つきだったが、v1 で完全一致に揃えた |
+| 復元したパイプライン = 元のフレーム、帯 dispatch の帯の外の行 = 先行する全体の dispatch | `tile-skip-shadow-parity.mjs` (旧方針では CPU 参照と比べていた) |
+| 上流のバッファが照明 dispatch で変わらないこと | `parity.mjs` の mutation 検査 |
+| 同じ seed の grain が同じ画素を再現すること | `dynamic-material-parity.mjs` |
+
+例外: `dynamic-material-parity.mjs` の「面の大きさを変えても grain の局所スケールが保たれる」「平行移動した grain」は
+異なるジオメトリの 2 回の描画を比べる意味の検査で、従来どおり 1 段の許容を持つ。
+
+## 実装
+
+- `test-browser/parity-policy.mjs`: 定数 (`FINAL_IMAGE_POLICY`、`LIGHTING_COLOR_POLICY`、`VISIBILITY_POLICY`、`FIELD_POLICY`、
+  `DEFAULT_BOUNDARY_BUDGET`) と共通の比較関数。
+  - `compareRgba8Image` (最終画像・照明色)、`compareVisibilityField` (可視性)、`compareScalarField` / `compareUnitVectorField` (連続値の場)、
+    `compareExactValues` (GPU どうし)、`boundaryMaskFromFields` (境界画素)、`allowedBoundaryCount` / `budgetFor` (予算)、
+    `createParityLedger` (実測最大値の集計)。
+  - どの比較関数も合否と一緒に実測の最大誤差・境界画素数・予算を返す。
+- `test-browser/oracle.mjs` の `compare*` は上の関数への薄い包み (返す形は従来と互換。報告の項目を足した)。
+- `test-browser/catalog.mjs` の `POLICY_TABLE`: `tolerance` は上の定数、`goldenQuantum` は静的 golden の量子化の幅 (下記)。
+  `CATALOG_VERSION` は 13。
+- 実機一致テスト (`npm run test:webgpu -w ukibori-renderer`) は、結果に `parity policy report (v1 ...)` の行と
+  `SUMMARY` の `parityPolicy.measured` (バッファごとの実測最大誤差・境界画素数・最大の境界割合) を出す。
+  各サブテスト (base-plane / emissive effects / tile-skip / large-mask SDF / dynamic material / profile) も自分の実測最大値を返す。
+- 単体テスト `src/gpu/parity-policy.test.ts` が比較関数の意味 (予算、境界、alpha、premultiplied、定義域) を固定する。
+
+## 静的 golden (`npm run test:golden -w ukibori-renderer`)
+
+- 役割は変えない: **CPU 参照実装の退行検知**。GPU の許容誤差とは無関係に、CPU の出力を digest で固定する。
+- f32 のバッファは `goldenQuantum` (高さ・遮蔽物の高さ・法線 1e-4、diffuse / specular 1e-3、可視性 0) で量子化してから hash する。
+  v1 で `tolerance` (CPU と GPU の許容誤差) から切り離したので、許容誤差を変えても digest は変わらない。
+  v1 の導入で変わったのはファイルのヘッダー (`catalogVersion` と `policyTable`) だけで、digest は 1 つも変わっていない。
+
+### golden の更新手順
+
+アルゴリズムを意図して変えた (フェーズ 2-2 の補間の変更、フェーズ 3-1 の影のスイープ化など) ときは、次の順で更新してよい。
+
+1. 変更の前に `npm run build -w ukibori-renderer && npm run test:golden -w ukibori-renderer` が通ることを確かめる。
+2. 変更後に同じコマンドを流し、変わった fixture / バッファを出力から控える。
+3. 変わった理由を分類する (contract / coordinate / precision / sampling / scheduling / color-space のどれか)。
+   想定外の fixture が変わっていたら更新せずに原因を調べる。**golden を通すために CPU 参照実装を曲げない**。
+4. `npm run goldens:update -w ukibori-renderer` で `test-browser/goldens/cpu-goldens.json` を作り直し、差分を確認する。
+5. 記録: コミットメッセージに「変わった fixture / バッファ、分類、理由」を書く。あわせて、そのフェーズの報告
+   (`docs/reports/` の該当ファイル、なければこの文書の末尾の「golden の更新記録」) に 1 行で残す。
+6. fixture の中身を変えたときは `CATALOG_VERSION` も上げる (ヘッダーの `catalogVersion` が追随する)。
+
+## 例外の追加手順
+
+ある fixture が方針の許容誤差に収まらないが、それが正しい挙動だと説明できる場合:
+
+1. まず実装の誤りでないことを確かめる (実測値、どの画素か、分類)。境界画素の数が予算を超えるだけなら、
+   その fixture の `parityBudget` を上書きする (catalog の fixture 定義に書く)。値と理由を fixture の横にコメントで残す。
+2. 予算ではなく許容誤差そのもの (1 段、1/64、場ごとの値) を変える必要がある場合は、`parity-policy.mjs` の定数を変え、
+   `PARITY_POLICY_VERSION` を上げ、この文書の表と根拠を更新する。`src/gpu/parity-policy.test.ts` の定数の固定も直す。
+3. どちらの場合も、`CATALOG_VERSION` を上げ、`npm run goldens:update -w ukibori-renderer` でヘッダーを追随させる
+   (digest が変わらないことを差分で確認する)。
+4. 例外は CPU と GPU の比較にだけ使う。GPU どうしの比較を緩める例外は作らない (決定性が崩れたら原因を直す)。
+
+## v1 導入時の実測 (Apple M4 Pro、Metal、Chrome)
+
+現状の実装は旧方針 (より厳しい) を満たしており、新方針の許容誤差に対して大きな余裕がある。
+
+`npm run test:webgpu -w ukibori-renderer` (`parity policy report` の行と各サブテストの戻り値) から。
+
+| テスト | 比較 | 許容誤差 | 実測の最大誤差 | 境界の逸脱 |
+|---|---|---|---|---|
+| parity.mjs (129 fixture) | 高さ | 5e-4 | 9.5e-7 | — |
+| 〃 | 遮蔽物の高さ | 5e-4 | 0 | — |
+| 〃 | 法線 (成分 / 長さ) | 1e-3 / 1e-3 | 4.3e-7 / 8.4e-8 | — |
+| 〃 | 生の可視性 (85,832 画素) | hard 0・soft 1/64 + 予算 | 0 | 0 |
+| 〃 | 再構成した可視性 (8,403 画素) | 1/64 + 予算 | 9.5e-7 (16 ulp) | 0 |
+| 〃 | diffuse / specular | 1e-3 + 1e-3×\|CPU\| | 2.4e-7 / 1.5e-7 | — |
+| 〃 | 照明の RGBA8 | 1 段 (境界 2 段) | 0 段 | 0 |
+| 〃 (22 presentation fixture) | キャンバス | 1 段 (境界 2 段) | 0 段 | 0 |
+| 〃 640×360 ベンチの場面 | 可視性・遮蔽物の高さ・照明・キャンバス | 同上 | 0 / 0 / 2.4e-7 以下 / 0 段 | 0 |
+| base-plane-parity.mjs (74 fixture) | キャンバス (CPU の床・発光) | 1 段 (境界 2 段) | 0 段 | 0 |
+| emissive-effects-parity.mjs (72 fixture) | 発光の合成 | 1 段 (境界 2 段) | 0 段 | 0 |
+| tile-skip-shadow-parity.mjs (13 ケース) | 可視性 | hard 0・soft 1/64 + 予算 | 0 | 0 |
+| large-mask-sdf-parity.mjs | マスクの SDF / 高さ | 5e-4 / 5e-4 | 2.3e-5 / 0 | — |
+| retained-mask-parity.mjs | 高さ | 5e-4 | (合否のみ) | — |
+| dynamic-material-parity.mjs | grain 入りの照明 RGBA8 | 1 段 (境界 2 段) | 0 段 | 0 |
+
+GPU どうしの完全一致の比較 (frame-values、retained / partial / recon-partial、global-change / material-change / light-color、
+base-plane の保持と作り直し、tile-skip の復元と帯の外) もすべて通っている。
+`profile-parity.mjs` と `emissive-parity.mjs` は任意のネイティブ Dawn ランナー (`webgpu` パッケージが必要) からだけ走り、
+このマシンでは未実行 (比較関数は同じヘルパーに切り替え済み)。
+
+## golden の更新記録
+
+| 日付 | 変更 | 変わった fixture / バッファ | 理由 |
+|---|---|---|---|
+| v1 導入 | ヘッダーのみ (`catalogVersion` 12 → 13、`policyTable` に `goldenQuantum` と新しい許容誤差) | なし (digest は不変) | 一致方針 v1 |

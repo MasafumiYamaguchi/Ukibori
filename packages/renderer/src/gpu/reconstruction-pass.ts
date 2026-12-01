@@ -55,8 +55,9 @@ import {
  *   replacing the plain gated box average did not change the soft path's
  *   radius, sample or scheduling semantics);
  * - mode 1 (HARD): the #53 ring-rule binomial edge refinement of the BINARY
- *   {0,1} raw hard field (a 1-texel display antialiasing ramp, bit-exact
- *   dyadic k/16 values; raw bytes keep the historical contract).
+ *   {0,1} raw hard field (a 1-texel display antialiasing ramp of dyadic
+ *   k/16 values, compared with the CPU reference under the parity policy,
+ *   docs/reports/PARITY_POLICY.md; raw bytes keep the historical contract).
  * - mode 2 (UPSAMPLE): the edge-aware upsample of the HALF-RESOLUTION soft
  *   raw raster (`ceil(W / 2) x ceil(H / 2)`) to the render extent of the
  *   height/objectId fields. It is mandatory for that raster, so it runs even

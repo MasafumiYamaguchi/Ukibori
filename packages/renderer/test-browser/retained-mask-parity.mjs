@@ -1,4 +1,8 @@
 import { createOracle } from './oracle.mjs';
+import { FIELD_POLICY } from './parity-policy.mjs';
+
+// CPU reference vs GPU: FIELD_POLICY.height (docs/reports/PARITY_POLICY.md),
+// ownership exact; retained vs forced-full GPU renders: exact.
 
 /** Test-only readbacks. Production retains all fields and never maps them. */
 export async function runRetainedMaskParity(api, device) {
@@ -39,7 +43,7 @@ export async function runRetainedMaskParity(api, device) {
         check(frame.height.maskSdfPasses === 0, 'R1 elevation re-ran SDF');
         const retained = await fields();
         const expected = oracle.cpuOracle(scene, dpr);
-        compare(retained.height, expected.height, 1e-4, 'CPU height');
+        compare(retained.height, expected.height, FIELD_POLICY.height.abs, 'CPU height');
         compare(retained.owners, expected.objectId, 0, 'CPU owners');
         const full = pipeline.render({ scene, dpr, debugForceFull: true });
         check(full.height.maskSdfPasses === 1, 'forced full did not regenerate SDF');
@@ -58,7 +62,7 @@ export async function runRetainedMaskParity(api, device) {
         const expectedPasses = surfaces.some(s => s.shape.kind === "mask") ? 1 : 0;
         check(frame.height.maskSdfPasses === expectedPasses, 'R1 mask mutation did not invalidate');
         const retained = await fields(), cpu = oracle.cpuOracle(scene, dpr);
-        compare(retained.height, cpu.height, 1e-4, 'R1 changed-mask CPU height');
+        compare(retained.height, cpu.height, FIELD_POLICY.height.abs, 'R1 changed-mask CPU height');
         pipeline.render({ scene, dpr, debugForceFull: true });
         const rebuilt = await fields();
         for (const key of Object.keys(retained)) compare(retained[key], rebuilt[key], 0, `R1 changed-mask full ${key}`);
@@ -76,7 +80,7 @@ export async function runRetainedMaskParity(api, device) {
         check(frame.height.maskSdfPasses === 0, 'R1 scene-space mask edit re-ran local SDF');
         check(frame.height.composePasses > 0, 'R1 mask geometry edit did not invalidate composition');
         const retained = await fields(), cpu = oracle.cpuOracle(scene, dpr);
-        compare(retained.height, cpu.height, 1e-4, 'R1 moved/resized-mask CPU height');
+        compare(retained.height, cpu.height, FIELD_POLICY.height.abs, 'R1 moved/resized-mask CPU height');
         compare(retained.owners, cpu.objectId, 0, 'R1 moved/resized-mask CPU ownership');
         pipeline.render({ scene, dpr, debugForceFull: true });
         const rebuilt = await fields();
@@ -106,5 +110,5 @@ export async function runRetainedMaskParity(api, device) {
     await freshDevice.queue.onSubmittedWorkDone();
     const error = await freshDevice.popErrorScope(); check(!error, error?.message);
   } finally { freshPipeline.dispose(); freshDevice.destroy(); }
-  return { deviceLossRecovery: true, intermediateFixtures: 24, maskMutationFixtures: 24, maskPlacementFixtures: 16, parity: 'forced full exact; CPU height 1e-4' };
+  return { deviceLossRecovery: true, intermediateFixtures: 24, maskMutationFixtures: 24, maskPlacementFixtures: 16, parity: `forced full exact; CPU height ${FIELD_POLICY.height.abs}` };
 }

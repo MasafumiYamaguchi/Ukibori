@@ -1,3 +1,5 @@
+import { compareExactValues } from './parity-policy.mjs';
+
 /**
  * Real-adapter checks for the GpuScenePipeline frame-value fast path and the
  * retained geometry-only GPU results (shadow caster tile bounds, emissive
@@ -10,6 +12,10 @@
  * 3. after geometry / in-place mask / material edits (with a new generation)
  *    the retained results are invalidated: the frame again equals a fresh
  *    pipeline.
+ *
+ * Every comparison here is GPU vs GPU (the same implementation), so it stays
+ * EXACT under the parity policy (docs/reports/PARITY_POLICY.md): these are
+ * determinism / cache-correctness checks, not CPU-reference tolerances.
  */
 export async function runFrameValuesParity(api, device) {
   const width = 72, height = 40;
@@ -95,8 +101,10 @@ export async function runFrameValuesParity(api, device) {
   };
   const compare = (label, a, b) => {
     if (a.length !== b.length) throw new Error(`frame-values parity: ${label}: length ${a.length} != ${b.length}`);
-    for (let i = 0; i < a.length; i++) {
-      if (a[i] !== b[i]) throw new Error(`frame-values parity: ${label}: byte ${i} differs (${a[i]} vs ${b[i]})`);
+    const result = compareExactValues(a, b);
+    if (!result.ok) {
+      const i = result.firstIndex;
+      throw new Error(`frame-values parity: ${label}: ${result.failures} bytes differ, first byte ${i} (${a[i]} vs ${b[i]})`);
     }
     return a.length;
   };
@@ -168,5 +176,5 @@ export async function runFrameValuesParity(api, device) {
   }
   const error = await device.popErrorScope();
   if (error) throw new Error(`frame-values parity: ${error.message}`);
-  return { frames: frameCount, fastFrames, invalidations, comparedBytes };
+  return { frames: frameCount, fastFrames, invalidations, comparedBytes, policy: 'GPU vs GPU: exact' };
 }

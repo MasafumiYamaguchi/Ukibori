@@ -1,5 +1,7 @@
 # Issue #53 implementation report
 
+> **注記 (一致方針 v1)**: CPU 参照実装と GPU の一致基準は [PARITY_POLICY.md](PARITY_POLICY.md) で許容誤差つきに改定された。本文の一致基準 (完全一致・演算順序の一致など) は当時の記録としてそのまま残している。
+
 Issue: [#53 — [Rendering] Improve hard and soft shadow edge quality without changing shadow semantics](https://github.com/MasafumiYamaguchi/Ukibori/issues/53)
 Branch: `feat/issue-53-shadow-edge-quality` (base: master `03115b8`)
 

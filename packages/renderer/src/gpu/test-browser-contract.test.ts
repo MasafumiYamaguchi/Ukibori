@@ -6,6 +6,11 @@ import { describe, expect, it } from "vitest";
 // parseResultMarker for unit tests is intentional.
 // @ts-expect-error - scripts/test-webgpu.mjs has no type declarations
 import { parseResultMarker, resolveResultPath } from "../../scripts/test-webgpu.mjs";
+import {
+  FINAL_IMAGE_POLICY,
+  compareRgba8Image,
+  compareVisibilityField,
+} from "../../test-browser/parity-policy.mjs";
 
 /**
  * Deterministic source-level contract assertions for the #25-#30 real-GPU
@@ -114,13 +119,27 @@ describe("parity.mjs + oracle.mjs — #27 shadow fixtures and harness hardening"
     expect(paritySource).toContain(
       "shadowSnapshot.output.buffer",
     );
-    // the exact 0/1 comparison is tolerance-free on the hard path; the #41
-    // soft path compares the continuous [0,1] field against the oracle with
-    // the same zero-tolerance equality
-    expect(oracleSource).toContain("v !== 0 && v !== 1");
-    expect(oracleSource).toContain("? `non-finite ${v}`");
-    expect(oracleSource).toContain("`out of [0,1]: ${v}`");
-    expect(oracleSource).toContain("v === oracle[g]");
+    // parity policy v1: the oracle routes visibility through the shared
+    // policy helper, which keeps the domain audit (finite, [0,1], binary on
+    // the hard path) strict and only tolerates budgeted boundary deviations
+    expect(oracleSource).toContain("compareVisibilityField(oracle, gpu, width, {");
+    const hard = compareVisibilityField(
+      new Float32Array([1, 1, 1, 1]),
+      new Float32Array([1, Number.NaN, 0.5, 2]),
+      4,
+      { mode: "hard" },
+    );
+    expect(hard.domainFailures).toBe(3);
+    expect(hard.samples.map((s) => s.reason)).toEqual([
+      "non-finite NaN",
+      "non-binary 0.5",
+      "out of [0,1]: 2",
+    ]);
+    // a hard flip on a uniform (non-boundary) reference region fails
+    const flip = compareVisibilityField(new Float32Array(9).fill(1), new Float32Array([1, 1, 1, 1, 0, 1, 1, 1, 1]), 3, {
+      mode: "hard",
+    });
+    expect(flip.ok).toBe(false);
   });
 
   it("pins the required shadow fixture set (brief fixture list)", () => {
@@ -306,14 +325,24 @@ describe("parity.mjs + catalog.mjs — #29 GPU canvas presentation", () => {
     expect(paritySource).toContain("out[p + 2]");
   });
 
-  it("requires exact alpha and the documented at-most-one-channel-by-one canvas policy", () => {
+  it("routes the canvas through the final image policy (strict alpha, 1 step, budgeted 2-step boundary)", () => {
     const compareStart = oracleSource.indexOf("function compareCanvas(");
-    const compareEnd = oracleSource.indexOf("return { hard, alphaBad, maxDelta, samples };", compareStart);
-    const compareFn = oracleSource.slice(compareStart, compareEnd);
+    const compareFn = oracleSource.slice(compareStart, oracleSource.indexOf("\n  }\n", compareStart));
     expect(compareStart).toBeGreaterThan(-1);
-    expect(compareEnd).toBeGreaterThan(compareStart);
-    expect(compareFn).toContain("Math.abs(gpu[i + 3] - reference[i + 3]) > 0");
-    expect(compareFn).toContain("if (maxd > 1 || diffs > 1 || alpha) {");
+    expect(compareFn).toContain("...FINAL_IMAGE_POLICY,");
+    expect(compareFn).toContain("premultiplied: true,");
+    const opts = { ...FINAL_IMAGE_POLICY, premultiplied: true };
+    const ref = new Uint8Array([10, 20, 30, 255, 0, 0, 0, 0, 40, 40, 40, 128]);
+    // every channel of every pixel may move by one step
+    expect(compareRgba8Image(ref, new Uint8Array([11, 19, 31, 255, 0, 0, 0, 0, 41, 39, 41, 129]), 3, opts).ok).toBe(true);
+    // reference alpha 0 / 255 is exact
+    const alpha = compareRgba8Image(ref, new Uint8Array([10, 20, 30, 254, 0, 0, 0, 0, 40, 40, 40, 128]), 3, opts);
+    expect(alpha.alphaBad).toBe(1);
+    // invalid premultiplied output (color > alpha) is never tolerated
+    const premul = compareRgba8Image(ref, new Uint8Array([10, 20, 30, 255, 1, 0, 0, 0, 40, 40, 40, 128]), 3, opts);
+    expect(premul.ok).toBe(false);
+    // a 3-step delta always fails
+    expect(compareRgba8Image(ref, new Uint8Array([13, 20, 30, 255, 0, 0, 0, 0, 40, 40, 40, 128]), 3, opts).ok).toBe(false);
   });
 
   it("reports the presentation benchmark separately from the compute-chain benchmark", () => {

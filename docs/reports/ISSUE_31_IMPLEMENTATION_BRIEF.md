@@ -1,5 +1,7 @@
 # Issue #31 implementation brief — retained GPU resources and dirty-pass scheduling
 
+> **注記 (一致方針 v1)**: CPU 参照実装と GPU の一致基準は [PARITY_POLICY.md](PARITY_POLICY.md) で許容誤差つきに改定された。本文の一致基準 (完全一致・演算順序の一致など) は当時の記録としてそのまま残している。
+
 ## Objective
 
 Implement Issue #31 on top of the merged #22–#30 GPU pipeline. `GpuScenePipeline`

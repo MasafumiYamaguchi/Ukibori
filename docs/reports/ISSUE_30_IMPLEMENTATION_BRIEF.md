@@ -1,5 +1,7 @@
 # Issue #30 implementation brief — CPU↔GPU golden parity gate
 
+> **注記 (一致方針 v1)**: CPU 参照実装と GPU の一致基準は [PARITY_POLICY.md](PARITY_POLICY.md) で許容誤差つきに改定された。本文の一致基準 (完全一致・演算順序の一致など) は当時の記録としてそのまま残している。
+
 ## Context and objective
 
 Issues #24–#29 already provide a real GPU-resident production chain and a

@@ -9,6 +9,7 @@ import { createCatalog, CATALOG_VERSION } from "../test-browser/catalog.mjs";
 import { createGoldenRunner, kindFor } from "../test-browser/golden-core.mjs";
 // @ts-expect-error - test-browser modules are plain ESM without declarations
 import { createOracle } from "../test-browser/oracle.mjs";
+import { FIELD_POLICY } from "../test-browser/parity-policy.mjs";
 
 /**
  * #30 static CPU golden verification (runs on every `npm test`).
@@ -35,6 +36,7 @@ interface PolicyEntry {
   buffer: string;
   policy: string;
   tolerance: number;
+  goldenQuantum: number;
   description: string;
 }
 interface GoldenBuffer {
@@ -98,15 +100,27 @@ describe("#30 static CPU goldens — checked-in file integrity", () => {
       expect(names.has(name)).toBe(true);
     }
     const byName = new Map<string, PolicyEntry>(policies.map((entry) => [entry.buffer, entry]));
-    expect(byName.get("height")!.tolerance).toBe(1e-4);
-    expect(byName.get("casterHeight")!.tolerance).toBe(1e-4);
-    expect(byName.get("normal")!.tolerance).toBe(1e-4);
-    expect(byName.get("diffuse")!.tolerance).toBe(1e-3);
-    expect(byName.get("specular")!.tolerance).toBe(1e-3);
+    // the golden digests quantize with `goldenQuantum`, which is pinned to
+    // the historical steps independently of the parity tolerance
+    expect(byName.get("height")!.goldenQuantum).toBe(1e-4);
+    expect(byName.get("casterHeight")!.goldenQuantum).toBe(1e-4);
+    expect(byName.get("normal")!.goldenQuantum).toBe(1e-4);
+    expect(byName.get("diffuse")!.goldenQuantum).toBe(1e-3);
+    expect(byName.get("specular")!.goldenQuantum).toBe(1e-3);
+    expect(byName.get("visibility")!.goldenQuantum).toBe(0);
+    // the header also records the CPU/GPU parity tolerance of the policy
+    expect(byName.get("height")!.tolerance).toBe(FIELD_POLICY.height.abs);
     expect(byName.get("coverage")!.policy).toBe("exact");
     expect(byName.get("objectId")!.policy).toBe("exact");
     expect(byName.get("materialId")!.policy).toBe("exact");
-    expect(byName.get("visibility")!.policy).toBe("exact-0-1");
+    expect(byName.get("visibility")!.policy).toBe("visibility-boundary");
+    // every golden buffer record keeps the quantum it was hashed with
+    for (const record of goldenFileData.goldens) {
+      for (const buffer of record.buffers) {
+        const policyName = buffer.name.startsWith("canvas-frame-") ? "canvas" : buffer.name;
+        expect(buffer.tolerance).toBe(byName.get(policyName)!.goldenQuantum);
+      }
+    }
   });
 
   it("stores compact sha-256 digests with human-readable probes only", () => {

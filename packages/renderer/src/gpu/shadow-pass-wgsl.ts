@@ -13,6 +13,16 @@ import { WGSL_SCENE_BASE } from "./wgsl";
  * No height/ownership/visibility readback exists anywhere in production
  * code; the march itself never samples an out-of-range storage element.
  *
+ * ## Parity with the CPU reference (docs/reports/PARITY_POLICY.md)
+ *
+ * The CPU oracle is the SEMANTIC reference: this pass must implement the
+ * same algorithm and formulas. The notes below on operation order and f32
+ * forming describe how the current shader is written — today its output
+ * matches the oracle exactly — but that is an observed property, not a
+ * requirement: a future change only has to keep the visibility inside the
+ * parity policy (hard: exact except budgeted 0<->1 flips on boundary
+ * texels; soft: within 1/64 except budgeted boundary texels).
+ *
  * ## Fixed #17/#18 CPU semantics mirrored here (the oracle is
  * `packages/renderer/src/shadow.ts`)
  *
@@ -758,7 +768,8 @@ fn tileSkipLastStep(
     }
     let sample = sampleCasterHeight(sx, sy);
     // Strict f32 comparison: blocks only when sample > f32(rayZ + bias);
-    // equality is lit. Mirrors the CPU operation order.
+    // equality is lit. Currently mirrors the CPU operation order (parity
+    // policy: required only within tolerance).
     if (sample > threshold) {
       return true;
     }
@@ -855,7 +866,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
   // Dyadic sample counts make this quotient exactly representable, so the
-  // value is bit-identical to the CPU oracle's visible/samples.
+  // value currently equals the CPU oracle's visible/samples exactly (parity
+  // policy: within 1/64 off the boundary is what is required).
   outVisibility[g] = f32(visible) / f32(params.sampleCount);
 }
 `;

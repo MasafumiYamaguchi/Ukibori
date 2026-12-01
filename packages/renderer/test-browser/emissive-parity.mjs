@@ -1,12 +1,16 @@
 import { createOracle } from './oracle.mjs';
+import { LIGHTING_COLOR_POLICY, boundaryMaskFromFields, compareRgba8Image } from './parity-policy.mjs';
 
-/** Real GPU lighting comparison, with controlled shadow visibility inputs. */
+/**
+ * Real GPU lighting comparison, with controlled shadow visibility inputs.
+ * CPU reference vs GPU: the lighting RGBA8 policy (docs/reports/PARITY_POLICY.md).
+ */
 export async function runEmissiveParity(api, device) {
   const oracle = createOracle(api);
   const uploader = new api.SceneUploader(device);
   const height = new api.HeightPass(device), normal = new api.NormalPass(device);
   const shadow = new api.ShadowPass(device), lighting = new api.LightingPass(device);
-  let fixtures = 0, comparedBytes = 0;
+  let fixtures = 0, comparedBytes = 0, maxByteError = 0;
   async function read(output, Type) {
     const staging = device.createBuffer({ size: output.byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     try {
@@ -43,12 +47,17 @@ export async function runEmissiveParity(api, device) {
           const output=lighting.getSnapshot();
           const expected=oracle.lightingOracleCPU(scene,output.width,output.height,normals,owners,vis,{ambient:0});
           const actual=await read(output.color,Uint8Array);
-          for(let i=0;i<actual.length;i++) if(actual[i]!==expected.color[i]) throw new Error(`lit=${lit}, emission=${emission}, exposure=${exposure}, DPR=${dpr}, visibility=${visibility}: byte ${i}, CPU=${expected.color[i]}, GPU=${actual[i]}`);
+          const report=compareRgba8Image(expected.color,actual,output.width,{...LIGHTING_COLOR_POLICY,
+            boundaryMask:boundaryMaskFromFields([owners,vis],output.width,output.height)});
+          maxByteError=Math.max(maxByteError,report.maxChannelDelta);
+          if(!report.ok){const first=report.samples[0];
+            throw new Error(`lit=${lit}, emission=${emission}, exposure=${exposure}, DPR=${dpr}, visibility=${visibility}: ${report.failures} texels outside the lighting color policy`+
+              (first?`, first (${first.x},${first.y}) CPU=${first.reference} GPU=${first.actual}: ${first.reason}`:''));}
           comparedBytes+=actual.length; fixtures++;
         }
       }
     }
   } finally { lighting.dispose(); shadow.dispose(); normal.dispose(); height.dispose(); uploader.dispose(); }
   const error=await device.popErrorScope(); if(error) throw new Error(error.message);
-  return { fixtures, comparedBytes, colorParity:'exact' };
+  return { fixtures, comparedBytes, maxByteError, colorParity:`lighting RGBA8 policy: ${LIGHTING_COLOR_POLICY.channelTolerance} step, alpha ${LIGHTING_COLOR_POLICY.exactAlpha}` };
 }

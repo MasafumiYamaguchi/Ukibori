@@ -1,10 +1,16 @@
-/** Real adapter comparison against CPU effects using GPU geometry inputs. */
+import { FINAL_IMAGE_POLICY, boundaryMaskFromFields, compareRgba8Image } from './parity-policy.mjs';
+
+/**
+ * Real adapter comparison against CPU effects using GPU geometry inputs.
+ * CPU reference vs GPU: the final image policy (docs/reports/PARITY_POLICY.md);
+ * the retained-presentation checks below compare GPU renders exactly.
+ */
 export async function runEmissiveEffectsParity(api, device) {
   const uploader = new api.SceneUploader(device);
   const height = new api.HeightPass(device), normal = new api.NormalPass(device);
   const shadow = new api.ShadowPass(device), lighting = new api.LightingPass(device);
   const effects = new api.EmissiveEffectsPass(device);
-  let fixtures = 0, comparedBytes = 0, maxByteError = 0;
+  let fixtures = 0, comparedBytes = 0, maxByteError = 0, boundaryPixels = 0, maxBoundaryFraction = 0;
   async function read(output, Type) {
     const staging = device.createBuffer({ size: output.byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     try {
@@ -37,11 +43,13 @@ export async function runEmissiveEffectsParity(api, device) {
         const e=api.sanitizeEmissiveEffects(options);
         const output=effects.dispatch([lp.color.buffer,ho.objectId.buffer,ho.materialId.buffer,ho.height.buffer,np.output.buffer,bindings.materials.buffer,sp.output.buffer],hp.width,hp.height,api.parseHeader(encoded.bytes).materialCount,dpr,exposure,e,[12,16,28],0.3);
         const actual=await read(output,Uint8Array),expected=api.renderEmissiveEffects(scene,fields,e,[12,16,28],0.3,dpr);
-        for(let i=0;i<actual.length;i++){
-          const error=Math.abs(actual[i]-expected[i]);maxByteError=Math.max(maxByteError,error);
-          if(error>1)throw new Error(`blocked=${blocked}, dpr=${dpr}, exposure=${exposure}, ${JSON.stringify(options)} byte ${i}: CPU=${expected[i]}, GPU=${actual[i]}`);
-          if(i%4!==3&&actual[i]>actual[i-i%4+3])throw new Error('invalid premultiplied output');
-        }
+        const report=compareRgba8Image(expected,actual,hp.width,{...FINAL_IMAGE_POLICY,premultiplied:true,
+          boundaryMask:boundaryMaskFromFields([fields.objectId.data,fields.visibility.data],hp.width,hp.height)});
+        maxByteError=Math.max(maxByteError,report.maxChannelDelta);boundaryPixels+=report.boundaryCount;
+        maxBoundaryFraction=Math.max(maxBoundaryFraction,report.boundaryCount/report.total);
+        if(!report.ok){const first=report.samples[0];
+          throw new Error(`blocked=${blocked}, dpr=${dpr}, exposure=${exposure}, ${JSON.stringify(options)}: ${report.failures} pixels outside the final image policy`+
+            (first?`, first (${first.x},${first.y}) CPU=${first.reference} GPU=${first.actual}: ${first.reason}`:''));}
         comparedBytes+=actual.length;fixtures++;
       }
     }
@@ -86,5 +94,7 @@ export async function runEmissiveEffectsParity(api, device) {
     } finally { pipeline.dispose(); texture?.destroy(); }
   } finally {effects.dispose();lighting.dispose();shadow.dispose();normal.dispose();height.dispose();uploader.dispose();}
   const error=await device.popErrorScope();if(error)throw new Error(error.message);
-  return {fixtures,comparedBytes,maxByteError,tolerance:1,presentationTransitions:5};
+  return {fixtures,comparedBytes,maxByteError,boundaryPixels,maxBoundaryFraction,
+    policy:`final image: ${FINAL_IMAGE_POLICY.channelTolerance} step (${FINAL_IMAGE_POLICY.boundaryChannelTolerance} on budgeted boundary pixels), exact 0/255 alpha, valid premultiplied`,
+    presentationTransitions:5};
 }

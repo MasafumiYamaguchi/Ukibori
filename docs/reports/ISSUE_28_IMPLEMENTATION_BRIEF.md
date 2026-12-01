@@ -1,5 +1,7 @@
 # Issue #28 implementation brief — GPU BRDF/material lighting
 
+> **注記 (一致方針 v1)**: CPU 参照実装と GPU の一致基準は [PARITY_POLICY.md](PARITY_POLICY.md) で許容誤差つきに改定された。本文の一致基準 (完全一致・演算順序の一致など) は当時の記録としてそのまま残している。
+
 ## Context
 
 Issue #24 froze the byte-exact WebGPU scene ABI and direct GPU upload.

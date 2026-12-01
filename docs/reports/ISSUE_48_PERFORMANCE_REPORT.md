@@ -1,5 +1,7 @@
 # Issue #48 ShadowPass ray-march optimization
 
+> **注記 (一致方針 v1)**: CPU 参照実装と GPU の一致基準は [PARITY_POLICY.md](PARITY_POLICY.md) で許容誤差つきに改定された。本文の一致基準 (完全一致・演算順序の一致など) は当時の記録としてそのまま残している。
+
 このレポートは、同一条件の clean な #46 実機WebGPUベンチマーク2本から機械生成したものです。数値は手入力していません。profiling 数値と correctness evidence も、committed artifact から機械的に取り込んでいます。
 
 ## Provenance

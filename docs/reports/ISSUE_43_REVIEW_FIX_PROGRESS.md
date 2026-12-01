@@ -1,5 +1,7 @@
 # Issue #43 最終レビュー指摘修正 — 完了レポート
 
+> **注記 (一致方針 v1)**: CPU 参照実装と GPU の一致基準は [PARITY_POLICY.md](PARITY_POLICY.md) で許容誤差つきに改定された。本文の一致基準 (完全一致・演算順序の一致など) は当時の記録としてそのまま残している。
+
 - Branch: `feat/issue-43-shadow-reconstruction`
 - レビュー対象 HEAD: `311d8f2` → 修正完了 HEAD: `d2a6b60`（WIP）→ 本レポート時点で最終コミット済み（下記参照）
 - origin/master: `29e4224`（開始時・完了時とも同一。merge 不要）

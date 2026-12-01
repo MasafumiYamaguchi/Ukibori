@@ -11,11 +11,19 @@
 //      `LightingPass.dispatch`, then TEST-ONLY staging copies + readback of
 //      every intermediate buffer AND the presented canvas
 //   4. compares every buffer against the actual TypeScript CPU oracles
-//      (test-browser/oracle.mjs) using the central policy table
-//      (test-browser/catalog.mjs POLICY_TABLE): IDs/coverage/visibility
-//      EXACT, height/caster-height 1e-4, normals 1e-4, diffuse/specular
-//      1e-3, RGBA8 with exact alpha and the at-most-one-channel-by-one
-//      policy, canvas with exact alpha and the documented color-byte policy
+//      (test-browser/oracle.mjs) using the parity policy
+//      (docs/reports/PARITY_POLICY.md; numbers in
+//      test-browser/parity-policy.mjs, summarized in catalog.mjs
+//      POLICY_TABLE): IDs/coverage EXACT, height/caster-height 5e-4,
+//      normals 1e-3, diffuse/specular 1e-3 + 1e-3*|cpu|, visibility with
+//      boundary flips (hard) / 1/64 (soft) inside a boundary budget,
+//      lighting RGBA8 and the final canvas within 1 step (2 steps on
+//      budgeted boundary pixels) with strict alpha/premultiplied rules.
+//      Every comparison REPORTS its measured maximum error and boundary
+//      count (the "parity policy report" detail line and SUMMARY
+//      `parityPolicy`). Comparisons between two runs of the GPU
+//      implementation itself (retained vs fresh, partial vs full) stay
+//      EXACT.
 //   5. every mismatch is reported with fixture ID, semantic categories,
 //      pass/buffer, dimensions/DPR, parameters, coordinate/index, CPU value,
 //      GPU value, delta and policy/tolerance, and is classified exactly once
@@ -53,6 +61,14 @@ import { runTileSkipShadowParity } from "./tile-skip-shadow-parity.mjs";
 import { runFrameValuesParity } from "./frame-values-parity.mjs";
 import { runEmissiveEffectsParity } from "./emissive-effects-parity.mjs";
 import { createOracle } from "./oracle.mjs";
+import {
+  FIELD_POLICY,
+  FINAL_IMAGE_POLICY,
+  PARITY_POLICY_VERSION,
+  VISIBILITY_POLICY,
+  compareExactValues,
+  createParityLedger,
+} from "./parity-policy.mjs";
 
 const RESULT_EL = document.getElementById("result");
 const MARKER_PASS = "UKIBORI_WEBGPU_PASS";
@@ -696,17 +712,15 @@ async function runFixture(device, fixture) {
       // #43/#53 reconstruction stage: fixtures declaring `reconstructionOptions`
       // also dispatch the real ReconstructionPass through the public helper
       // and compare its output against the ACTUAL TypeScript
-      // reconstructVisibility oracle with the SEPARATE documented tight
-      // tolerance (the value-bilateral quotient is NOT dyadic, so the
-      // reconstructed field must not be promised bit-identical across legal
-      // WebGPU backends; raw #41 visibility keeps its exact contract above).
+      // reconstructVisibility oracle with the parity-policy visibility
+      // tolerance (1/64 + budgeted boundary texels).
       // Fixtures passing `reconstructionMode` 1 run the #53 HARD kernel (the
       // ring-rule binomial refinement of the BINARY field) and are compared
-      // against the refineHardEdgeVisibility oracle with the ZERO-tolerance
-      // `visibility-reconstructed-hard` policy (exact dyadic k/16 rationals).
+      // against the refineHardEdgeVisibility oracle under the
+      // `visibility-reconstructed-hard` policy entry (same bounds).
       // Half-resolution fixtures ALWAYS run the mode 2 upsample (the raster
       // must be brought back to the render extent), compared against the
-      // actual upsampleVisibility with the reconstruction tolerance.
+      // actual upsampleVisibility with the same tolerance.
       let upsampledVisibility = null;
       let reconstructionSnapshotForLighting = null;
       if (fixture.reconstructionOptions !== undefined || halfResolution) {
@@ -763,7 +777,6 @@ async function runFixture(device, fixture) {
               reconstructionOracle,
               reconstructed,
               cpu.rw,
-              0,
               "visibility-reconstructed-hard",
             )
           : oracle.compareReconstructedVisibility(
@@ -870,7 +883,15 @@ async function runFixture(device, fixture) {
           specularGpu,
           cpu.rw,
         ),
-        color: oracle.compareColor(fixture, lightingOracle.color, colorBytes, cpu.rw),
+        // 2-step allowance only next to an ownership / visibility edge of
+        // the reference fields the oracle color was shaded from
+        color: oracle.compareColor(fixture, lightingOracle.color, colorBytes, cpu.rw, {
+          boundaryMask: oracle.boundaryMaskFromFields(
+            [cpu.objectId, halfResolution ? upsampledVisibility : visibilityOracle],
+            cpu.rw,
+            cpu.rh,
+          ),
+        }),
         mutation: { mismatches: mutationMismatches, samples: mutationSamples },
         ambient: lightingSnapshot.ambient,
       };
@@ -1208,7 +1229,9 @@ async function runBenchmark(device) {
   const lightingParity = {
     diffuse: oracle.compareLightingF32(benchmarkFixture, "diffuse", lightingOracle.diffuse, diffuseGpu, cpu.rw),
     specular: oracle.compareLightingF32(benchmarkFixture, "specular", lightingOracle.specular, specularGpu, cpu.rw),
-    color: oracle.compareColor(benchmarkFixture, lightingOracle.color, colorBytes, cpu.rw),
+    color: oracle.compareColor(benchmarkFixture, lightingOracle.color, colorBytes, cpu.rw, {
+      boundaryMask: oracle.boundaryMaskFromFields([cpu.objectId, visibilityOracle], cpu.rw, cpu.rh),
+    }),
     ambient: lightingSnapshot.ambient,
   };
 
@@ -1387,27 +1410,31 @@ async function runPresentationFixture(device, fixture) {
         frame.compositeOptions,
         frame.shadowOptions?.reconstruction,
       );
-      const compare = oracle.compareCanvas(fixture, reference.ref, gpu, width);
-      // #43 quantization-margin pin: when the reference consumed a
-      // RECONSTRUCTED (non-dyadic) visibility field, every premultiplied
-      // canvas product must sit far enough from an 8-bit rounding boundary
-      // that the documented reconstruction tolerance and small backend
-      // unorm8-encode variance can never flip a byte (the exact-alpha canvas
-      // policy has no tolerance, so a boundary-adjacent texel would
-      // false-fail on a legal backend). This asserts the fact numerically
-      // instead of merely hoping the fixture passes.
+      // final image policy: the 2-step allowance applies only to pixels
+      // next to an ownership or visibility edge of the reference
+      const compare = oracle.compareCanvas(fixture, reference.ref, gpu, width, {
+        boundaryMask: oracle.boundaryMaskFromFields(
+          [reference.objectId, reference.visibility],
+          width,
+          height,
+        ),
+      });
+      // #43 quantization-margin report (DIAGNOSTIC since parity policy v1:
+      // the canvas tolerates one 8-bit step, so a byte flipped by backend
+      // rounding no longer fails). It still shows how close a reconstructed
+      // fixture's premultiplied products sit to an 8-bit rounding boundary.
       let quantization = null;
       if (reference.reconstructed === true) {
         quantization = oracle.reconstructedCanvasQuantizationReport(
           reference.visibility,
           reference.objectId,
           frame.compositeOptions,
-          // #53: the HARD refinement consumes exact dyadic values with ZERO
-          // cross-backend tolerance — no legal drift, portable by
-          // construction; the SOFT bilateral keeps the documented 1e-6.
+          // #53: the HARD refinement consumes exact dyadic values (no
+          // rounding drift); the SOFT bilateral uses the historical #43
+          // backend-variance estimate.
           reference.reconstructionMode === 1
             ? 0
-            : oracle.RECONSTRUCTION_VISIBILITY_TOLERANCE,
+            : oracle.RECONSTRUCTION_BACKEND_VARIANCE,
         );
         detail.push(
           `  quantization margin (${fixture.name}): min=${quantization.minMargin.toExponential(3)} ` +
@@ -1415,7 +1442,7 @@ async function runPresentationFixture(device, fixture) {
             `legal-drift alpha<=${quantization.maxAlphaDrift.toExponential(2)} ` +
             `rgb<=${quantization.maxRgbDrift.toExponential(2)} ` +
             `safety=${quantization.safetyFactor === Infinity ? "inf" : quantization.safetyFactor.toFixed(0)}x ` +
-            `-> ${quantization.portable ? "PORTABLE" : "AT RISK"}`,
+            `-> ${quantization.portable ? "PORTABLE" : "AT RISK"} (report-only)`,
         );
       }
       compared.push({
@@ -1542,6 +1569,13 @@ async function runPresentationBenchmark(device) {
       reference.ref,
       gpu,
       snapshot.width,
+      {
+        boundaryMask: oracle.boundaryMaskFromFields(
+          [reference.objectId, reference.visibility],
+          snapshot.width,
+          snapshot.height,
+        ),
+      },
     );
     return {
       presentMedian,
@@ -2941,6 +2975,26 @@ function partialReconstructionScene(edit, resolution = "full") {
 }
 
 /**
+ * GPU-vs-GPU comparison (retained vs fresh, fast path vs normal path):
+ * EXACT element equality under parity policy v1 — these are determinism /
+ * cache-correctness checks, never CPU-reference tolerances. Returns one
+ * problem string per differing buffer.
+ */
+function exactGpuProblems(label, pairs) {
+  const problems = [];
+  for (const [name, fresh, retained] of pairs) {
+    const result = compareExactValues(fresh, retained);
+    if (!result.ok) {
+      problems.push(
+        `${label}: ${name} differs between retained and fresh render ` +
+          `(${result.failures} of ${result.total} elements, first index ${result.firstIndex}; exact GPU-vs-GPU equality required)`,
+      );
+    }
+  }
+  return problems;
+}
+
+/**
  * #43 real-WebGPU retained-vs-fresh regression for the GLOBAL-change bug
  * (geometry + shadow/reconstruction option change in ONE frame).
  *
@@ -2952,10 +3006,10 @@ function partialReconstructionScene(edit, resolution = "full") {
  * visibility frame-wide), and every output of the retained Frame B must
  * equal a FRESH pipeline's first-frame full render of Frame B:
  *
- * - raw visibility: EXACT bytes
- * - reconstructed visibility: the documented tolerance policy
- * - lighting color: the documented RGBA8 policy
- * - final canvas: the documented canvas policy
+ * - raw visibility, reconstructed visibility, lighting color and the
+ *   final canvas: EXACT (both renders run the same GPU implementation on
+ *   the same adapter, so this is a determinism / retained-state check —
+ *   parity policy v1 keeps every GPU-vs-GPU comparison exact)
  */
 async function runRetainedGlobalChangeParity(device) {
   const problems = [];
@@ -3054,43 +3108,19 @@ async function runRetainedGlobalChangeParity(device) {
     if (!oracle.bytesEqual(rawB, rawF)) {
       problems.push("global-change: raw visibility differs between retained and fresh full render");
     }
-    // reconstructed visibility: the documented tolerance policy (never a
-    // bit-exact promise — the gated tap average is not dyadic)
-    const reconCompare = oracle.compareReconstructedVisibility(
-      { id: "global-change-recon", shadowOptions: optionsB, scene: frameB.scene },
-      new Float32Array(reconF.buffer, reconF.byteOffset, texels),
-      new Float32Array(reconB.buffer, reconB.byteOffset, texels),
-      width,
+    // reconstructed visibility, lighting color and final canvas: EXACT
+    // (retained vs fresh render of the same GPU implementation)
+    problems.push(
+      ...exactGpuProblems("global-change", [
+        [
+          "reconstructed visibility",
+          new Float32Array(reconF.buffer, reconF.byteOffset, texels),
+          new Float32Array(reconB.buffer, reconB.byteOffset, texels),
+        ],
+        ["lighting color", colorF, colorB],
+        ["final canvas", canvasF, canvasB],
+      ]),
     );
-    if (reconCompare.mismatches > 0) {
-      problems.push(`global-change: reconstructed visibility mismatch (${reconCompare.mismatches} texels)`);
-    }
-    // lighting color via the documented RGBA8 policy (one GPU output as the
-    // other's reference — deterministic same-backend render must match)
-    const colorCompare = oracle.compareColor(
-      { id: "global-change-color", shadowOptions: optionsB, scene: frameB.scene },
-      colorF,
-      colorB,
-      width,
-    );
-    if (colorCompare.hard > 0 || colorCompare.alphaBad > 0) {
-      problems.push(
-        `global-change: lighting color mismatch (hard ${colorCompare.hard}, alpha ${colorCompare.alphaBad})`,
-      );
-    }
-    // final canvas via the documented canvas policy (exact alpha, at-most-
-    // one-channel-by-one)
-    const canvasCompare = oracle.compareCanvas(
-      { id: "global-change-canvas", shadowOptions: optionsB, scene: frameB.scene },
-      canvasF,
-      canvasB,
-      width,
-    );
-    if (canvasCompare.hard > 0 || canvasCompare.alphaBad > 0) {
-      problems.push(
-        `global-change: final canvas mismatch (hard ${canvasCompare.hard}, alpha ${canvasCompare.alphaBad})`,
-      );
-    }
     if (statsB.reconstructionActive !== true || freshStats.reconstructionActive !== true) {
       problems.push("global-change: reconstruction not active on the combined frame");
     }
@@ -3255,28 +3285,13 @@ async function runRetainedMaterialChangeParity(device) {
     second.canvas.remove();
 
     const width = freshSnapshot.width;
-    const colorCompare = oracle.compareColor(
-      { id: "material-change-color", shadowOptions, scene: frameB() },
-      colorF,
-      colorB,
-      width,
+    // retained vs fresh render of the same GPU implementation: EXACT
+    problems.push(
+      ...exactGpuProblems("material-change", [
+        ["lighting color", colorF, colorB],
+        ["final canvas", canvasF, canvasB],
+      ]),
     );
-    if (colorCompare.hard > 0 || colorCompare.alphaBad > 0) {
-      problems.push(
-        `material-change: lighting color mismatch (hard ${colorCompare.hard}, alpha ${colorCompare.alphaBad})`,
-      );
-    }
-    const canvasCompare = oracle.compareCanvas(
-      { id: "material-change-canvas", shadowOptions, scene: frameB() },
-      canvasF,
-      canvasB,
-      width,
-    );
-    if (canvasCompare.hard > 0 || canvasCompare.alphaBad > 0) {
-      problems.push(
-        `material-change: final canvas mismatch (hard ${canvasCompare.hard}, alpha ${canvasCompare.alphaBad})`,
-      );
-    }
   } catch (error) {
     problems.push(`material-change parity threw: ${String(error?.stack ?? error)}`);
   }
@@ -3418,28 +3433,14 @@ async function runLightColorParity(device) {
     freshColorPipeline.dispose();
     freshColor.canvas.remove();
     const width = freshColorSnapshot.width;
-    const colorCompare = oracle.compareColor(
-      { id: "light-color-color", shadowOptions, scene: colored },
-      colorFreshBytes,
-      colorOnlyBytes,
-      width,
+    // retained light-color-only update vs fresh render of the same GPU
+    // implementation: EXACT
+    problems.push(
+      ...exactGpuProblems("light-color-only", [
+        ["lighting color", colorFreshBytes, colorOnlyBytes],
+        ["final canvas", colorFreshCanvas, colorOnlyCanvas],
+      ]),
     );
-    if (colorCompare.hard > 0 || colorCompare.alphaBad > 0) {
-      problems.push(
-        `light-color-only: lighting color mismatch (hard ${colorCompare.hard}, alpha ${colorCompare.alphaBad})`,
-      );
-    }
-    const canvasCompare = oracle.compareCanvas(
-      { id: "light-color-canvas", shadowOptions, scene: colored },
-      colorFreshCanvas,
-      colorOnlyCanvas,
-      width,
-    );
-    if (canvasCompare.hard > 0 || canvasCompare.alphaBad > 0) {
-      problems.push(
-        `light-color-only: final canvas mismatch (hard ${canvasCompare.hard}, alpha ${canvasCompare.alphaBad})`,
-      );
-    }
 
     // ---- 2. geometry + light-color full fallback ----
     const moved = api.createScene({
@@ -4002,9 +4003,19 @@ async function main() {
     const presentMaxDelta = [0, 0, 0, 0];
     let presentationExecutionFailures = 0;
     const classificationTotals = {};
+    // parity policy report: measured maxima / boundary counts per compared
+    // buffer across every CPU-vs-GPU comparison (report AND gate)
+    const parityLedger = createParityLedger();
     for (const result of fixtureResults) {
       totalTexels += result.texels ?? 0;
       totalMismatches += result.mismatches ?? 0;
+      if (result.error === undefined && result.maxHeightError !== undefined) {
+        parityLedger.add("height", {
+          total: result.texels,
+          failures: result.mismatches,
+          maxAbsError: result.maxHeightError,
+        });
+      }
       if (result.classified !== undefined) {
         for (const [category, count] of Object.entries(result.classified)) {
           classificationTotals[category] = (classificationTotals[category] ?? 0) + count;
@@ -4014,6 +4025,11 @@ async function main() {
       if (normal !== undefined) {
         totalNormalTexels += result.normalTexels ?? 0;
         totalNormalMismatches += normal.mismatches ?? 0;
+        parityLedger.add("normal", {
+          total: result.normalTexels ?? 0,
+          failures: normal.mismatches,
+          maxAbsError: Math.max(normal.maxComponentError ?? 0, normal.maxLengthError ?? 0),
+        });
         maxComponentError = Math.max(maxComponentError, normal.maxComponentError ?? 0);
         maxLengthError = Math.max(maxLengthError, normal.maxLengthError ?? 0);
       }
@@ -4021,12 +4037,25 @@ async function main() {
       if (shadow !== undefined) {
         totalShadowMismatches += shadow.mismatches ?? 0;
         totalShadowTexels += result.shadowTexels ?? 0;
+        parityLedger.add("visibility", {
+          total: result.shadowTexels ?? 0,
+          failures: shadow.mismatches,
+          maxAbsError: shadow.maxAbsError ?? 0,
+          boundaryCount: shadow.boundaryCount ?? 0,
+        });
       }
       const caster = result.caster;
       if (caster !== undefined) {
         totalCasterMismatches += caster.mismatches ?? 0;
         totalCasterTexels += result.casterTexels ?? 0;
         casterMaxError = Math.max(casterMaxError, caster.maxError ?? 0);
+        if ((result.casterTexels ?? 0) > 0) {
+          parityLedger.add("casterHeight", {
+            total: result.casterTexels,
+            failures: caster.mismatches,
+            maxAbsError: caster.maxError ?? 0,
+          });
+        }
       }
       const reconstruction = result.reconstruction;
       if (reconstruction !== undefined) {
@@ -4040,6 +4069,12 @@ async function main() {
           reconstructionMaxUlpError,
           reconstruction.maxUlpError ?? 0,
         );
+        parityLedger.add("visibility-reconstructed", {
+          total: result.reconstructionTexels ?? 0,
+          failures: reconstruction.mismatches,
+          maxAbsError: reconstruction.maxAbsError ?? 0,
+          boundaryCount: reconstruction.boundaryCount ?? 0,
+        });
       }
       const lighting = result.lighting;
       if (lighting !== undefined) {
@@ -4048,6 +4083,22 @@ async function main() {
         totalSpecularMismatches += lighting.specular.mismatches ?? 0;
         maxDiffuseError = Math.max(maxDiffuseError, lighting.diffuse.maxError ?? 0);
         maxSpecularError = Math.max(maxSpecularError, lighting.specular.maxError ?? 0);
+        parityLedger.add("diffuse", {
+          total: result.lightingTexels ?? 0,
+          failures: lighting.diffuse.mismatches,
+          maxAbsError: lighting.diffuse.maxError ?? 0,
+        });
+        parityLedger.add("specular", {
+          total: result.lightingTexels ?? 0,
+          failures: lighting.specular.mismatches,
+          maxAbsError: lighting.specular.maxError ?? 0,
+        });
+        parityLedger.add("lightingColor", {
+          total: result.lightingTexels ?? 0,
+          failures: lighting.color.hard,
+          maxChannelDelta: Math.max(...lighting.color.maxDelta),
+          boundaryCount: lighting.color.boundaryCount ?? 0,
+        });
         totalColorHard += lighting.color.hard ?? 0;
         totalColorSoft += lighting.color.soft ?? 0;
         totalColorAlphaBad += lighting.color.alphaBad ?? 0;
@@ -4121,16 +4172,24 @@ async function main() {
       }
       let frameHard = 0;
       let frameAlphaBad = 0;
+      let frameBoundary = 0;
+      let frameBoundaryAllowed = 0;
       let frameQuantizationAtRisk = 0;
       const frameMaxDelta = [0, 0, 0, 0];
       for (const frame of result.compared ?? []) {
         totalPresentTexels += frame.texels;
         frameHard += frame.compare.hard;
         frameAlphaBad += frame.compare.alphaBad;
-        // #43 quantization-margin pin: a reconstructed-canvas fixture whose
-        // products sit too close to an 8-bit boundary is NOT portable (a
-        // legal backend could flip a byte under the exact-alpha policy), so
-        // it must FAIL even when this backend happened to round the same way.
+        frameBoundary += frame.compare.boundaryCount;
+        frameBoundaryAllowed += frame.compare.boundaryAllowed;
+        parityLedger.add("canvas", {
+          total: frame.texels,
+          failures: frame.compare.hard,
+          maxChannelDelta: Math.max(...frame.compare.maxDelta),
+          boundaryCount: frame.compare.boundaryCount,
+        });
+        // #43 quantization-margin report: counted for the detail line only
+        // (parity policy v1 tolerates the one-step flip it guarded against)
         if (frame.quantization !== null && frame.quantization !== undefined) {
           if (frame.quantization.portable !== true) {
             frameQuantizationAtRisk += 1;
@@ -4141,7 +4200,6 @@ async function main() {
           presentMaxDelta[ch] = Math.max(presentMaxDelta[ch], frame.compare.maxDelta[ch]);
         }
       }
-      frameHard += frameQuantizationAtRisk;
       totalPresentHard += frameHard;
       totalPresentAlphaBad += frameAlphaBad;
       const sizes = (result.compared ?? [])
@@ -4151,7 +4209,9 @@ async function main() {
         `presentation fixture ${result.name}: ${frameHard === 0 ? "PASS" : "FAIL"} ` +
           `(${frameHard} hard / ${frameAlphaBad} bad-alpha of ${result.texels ?? 0} canvas texels, ` +
           `sizes ${sizes}, format ${result.canvasFormat}, ` +
-          `per-channel max deltas R${frameMaxDelta[0]} G${frameMaxDelta[1]} B${frameMaxDelta[2]} A${frameMaxDelta[3]})`,
+          `per-channel max deltas R${frameMaxDelta[0]} G${frameMaxDelta[1]} B${frameMaxDelta[2]} A${frameMaxDelta[3]}, ` +
+          `2-step boundary pixels ${frameBoundary} (allowed ${frameBoundaryAllowed}), ` +
+          `quantization AT RISK frames ${frameQuantizationAtRisk} (report-only))`,
       );
       for (const frame of result.compared ?? []) {
         for (const sample of frame.compare.samples ?? []) {
@@ -4237,6 +4297,19 @@ async function main() {
 
     // #30: fill the CI SUMMARY payload (fixture totals + per-pass mismatch
     // totals), emitted by finish() right after the first-line marker.
+    summaryData.parityPolicy = { version: PARITY_POLICY_VERSION, measured: parityLedger.rows() };
+    detail.push(
+      `parity policy report (v${PARITY_POLICY_VERSION}, docs/reports/PARITY_POLICY.md; ` +
+        `CPU reference vs GPU, measured maxima): ` +
+        Object.entries(parityLedger.rows())
+          .map(
+            ([key, row]) =>
+              `${key} max ${key === "canvas" || key === "lightingColor" ? `${row.maxChannelDelta} step(s)` : row.maxAbsError.toExponential(3)}` +
+              ` boundary ${row.boundaryCount} (max ${(row.maxBoundaryFraction * 100).toFixed(3)}%)` +
+              ` failures ${row.failures}/${row.total}`,
+          )
+          .join("; "),
+    );
     summaryData.fixtures = fixtureResults.length;
     summaryData.texels = totalTexels;
     summaryData.normalTexels = totalNormalTexels;
@@ -4308,7 +4381,8 @@ async function main() {
       finish(
         MARKER_FAIL,
         `shadow visibility mismatches: ${totalShadowMismatches} of ${totalShadowTexels} visibility texels ` +
-          `across ${fixtureResults.length} fixtures (exact 0/1 equality required)`,
+          `across ${fixtureResults.length} fixtures (parity policy: hard exact 0/1 equality required ` +
+          `off the boundary, soft within ${VISIBILITY_POLICY.soft.abs}, boundary flips within the budget)`,
       );
       return;
     }
@@ -4316,7 +4390,7 @@ async function main() {
       finish(
         MARKER_FAIL,
         `caster-height mismatches: ${totalCasterMismatches} of ${totalCasterTexels} texels ` +
-          `(tolerance 1e-4, measured max error ${casterMaxError.toExponential(3)})`,
+          `(tolerance ${FIELD_POLICY.casterHeight.abs}, measured max error ${casterMaxError.toExponential(3)})`,
       );
       return;
     }
@@ -4325,7 +4399,7 @@ async function main() {
         MARKER_FAIL,
         `reconstructed-visibility mismatches: ${totalReconstructionMismatches} of ` +
           `${totalReconstructionTexels} texels across ${fixtureResults.length} fixtures ` +
-          `(finite [0,1] + |diff| <= ${oracle.RECONSTRUCTION_VISIBILITY_TOLERANCE}; ` +
+          `(finite [0,1] + |diff| <= ${oracle.RECONSTRUCTION_VISIBILITY_TOLERANCE} off the boundary; ` +
           `measured max abs ${reconstructionMaxAbsError.toExponential(3)}, ` +
           `max ulp ${reconstructionMaxUlpError.toFixed(2)})`,
       );
@@ -4336,7 +4410,7 @@ async function main() {
         MARKER_FAIL,
         `lighting diffuse/specular mismatches: diffuse ${totalDiffuseMismatches}, ` +
           `specular ${totalSpecularMismatches} of ${totalLightingTexels} lighting texels ` +
-          `(tolerance 1e-3, measured max diffuse error ${maxDiffuseError.toExponential(3)}, ` +
+          `(tolerance ${FIELD_POLICY.diffuse.abs} + ${FIELD_POLICY.diffuse.rel}*|cpu|, measured max diffuse error ${maxDiffuseError.toExponential(3)}, ` +
           `max specular error ${maxSpecularError.toExponential(3)})`,
       );
       return;
@@ -4347,7 +4421,7 @@ async function main() {
         `lighting RGBA8 mismatches: ${totalColorHard} hard texels (${totalColorAlphaBad} bad alpha) ` +
           `of ${totalLightingTexels} lighting texels ` +
           `(per-channel max deltas R${colorMaxDelta[0]} G${colorMaxDelta[1]} B${colorMaxDelta[2]} A${colorMaxDelta[3]}; ` +
-          `soft 1-unit single-channel deltas ${totalColorSoft} permitted)`,
+          `1-step texels ${totalColorSoft} permitted)`,
       );
       return;
     }
@@ -4440,7 +4514,9 @@ async function main() {
         MARKER_FAIL,
         `presentation canvas mismatches: ${totalPresentHard} hard texels ` +
           `(${totalPresentAlphaBad} bad alpha) of ${totalPresentTexels} canvas texels ` +
-          `(exact alpha; at-most-one-channel-by-one policy; per-channel max deltas ` +
+          `(final image policy: ${FINAL_IMAGE_POLICY.channelTolerance} step, ` +
+          `${FINAL_IMAGE_POLICY.boundaryChannelTolerance} on budgeted boundary pixels, ` +
+          `exact 0/255 alpha, valid premultiplied; per-channel max deltas ` +
           `R${presentMaxDelta[0]} G${presentMaxDelta[1]} B${presentMaxDelta[2]} A${presentMaxDelta[3]})`,
       );
       return;
@@ -4593,20 +4669,21 @@ async function main() {
     finish(
       MARKER_PASS,
       `real adapter parity: ${fixtureResults.length} fixtures, ${totalTexels} scene texels, ` +
-        `0 mismatches (height tolerance 1e-4; normal tolerance 1e-4, ` +
-        `length tolerance 1e-4; measured max component error ${maxComponentError.toExponential(3)}, ` +
+        `0 mismatches (parity policy v${PARITY_POLICY_VERSION}; height tolerance ${FIELD_POLICY.height.abs}; ` +
+        `normal tolerance ${FIELD_POLICY.normal.component}, ` +
+        `length tolerance ${FIELD_POLICY.normal.length}; measured max component error ${maxComponentError.toExponential(3)}, ` +
         `max length error ${maxLengthError.toExponential(3)}; ` +
-        `shadow ${totalShadowMismatches}/${totalShadowTexels} visibility texels exact, ` +
-        `caster tolerance 1e-4 max err ${casterMaxError.toExponential(3)}; ` +
+        `shadow ${totalShadowMismatches}/${totalShadowTexels} visibility texels within policy, ` +
+        `caster tolerance ${FIELD_POLICY.casterHeight.abs} max err ${casterMaxError.toExponential(3)}; ` +
         `reconstructed visibility ${totalReconstructionMismatches}/${totalReconstructionTexels} texels ` +
         `within ${oracle.RECONSTRUCTION_VISIBILITY_TOLERANCE} ` +
         `(max abs ${reconstructionMaxAbsError.toExponential(3)}, ` +
         `max ulp ${reconstructionMaxUlpError.toFixed(2)}); ` +
         `lighting ${totalDiffuseMismatches + totalSpecularMismatches + totalColorHard}/${totalLightingTexels} texels ` +
-        `(tolerance 1e-3, max diffuse err ${maxDiffuseError.toExponential(3)}, ` +
+        `(tolerance ${FIELD_POLICY.diffuse.abs} + ${FIELD_POLICY.diffuse.rel}*|cpu|, max diffuse err ${maxDiffuseError.toExponential(3)}, ` +
         `max specular err ${maxSpecularError.toExponential(3)}, ` +
         `RGBA8 per-channel max deltas R${colorMaxDelta[0]} G${colorMaxDelta[1]} B${colorMaxDelta[2]} A${colorMaxDelta[3]}, ` +
-        `soft single-byte deltas ${totalColorSoft}); ` +
+        `1-step texels ${totalColorSoft}); ` +
         `presentation ${presentationResults.length} fixtures, ${totalPresentTexels} canvas texels, ` +
         `0 hard / 0 bad-alpha (per-channel max deltas R${presentMaxDelta[0]} G${presentMaxDelta[1]} ` +
         `B${presentMaxDelta[2]} A${presentMaxDelta[3]}); ` +

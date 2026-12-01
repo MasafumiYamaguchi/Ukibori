@@ -22,6 +22,13 @@
 //   - digests are compact SHA-256 hex plus a small set of human-readable
 //     probes (coordinates and values) instead of large binary dumps
 //
+// Comparison policy (docs/reports/PARITY_POLICY.md): the CPU functions here
+// are the SEMANTIC reference. CPU-vs-GPU comparisons gate on the tolerances
+// of test-browser/parity-policy.mjs (final image within 1 step / 2 steps on
+// budgeted boundary pixels, per-field absolute bounds, visibility boundary
+// flips within a budget) and always report the measured maxima. GPU-vs-GPU
+// determinism checks use `bytesEqual` and stay exact.
+//
 // Mismatch reporting (#30): every mismatch carries fixture ID, semantic
 // categories, pass/buffer, dimensions/DPR, relevant parameters,
 // coordinate/index, CPU value, GPU value, delta and policy/tolerance, and is
@@ -31,6 +38,18 @@
 // is `unclassified` and requires a human to choose one of the six.
 
 import { POLICY_TABLE, policyFor } from "./catalog.mjs";
+import {
+  FIELD_POLICY,
+  FINAL_IMAGE_POLICY,
+  LIGHTING_COLOR_POLICY,
+  VISIBILITY_POLICY,
+  boundaryMaskFromFields,
+  budgetFor,
+  compareRgba8Image,
+  compareScalarField,
+  compareUnitVectorField,
+  compareVisibilityField,
+} from "./parity-policy.mjs";
 
 // #30: the fixed +/-5e-4 shadow stability pre-check perturbation (an exact
 // 0/1 GPU decision is undefined for razor edges that flip within the
@@ -486,7 +505,8 @@ export function createOracle(api) {
       `params=${JSON.stringify(fixture.params ?? {})} coordinate=(${x},${y}) index=${index} ` +
       `cpu=${JSON.stringify(cpu)} gpu=${JSON.stringify(gpu)} delta=${JSON.stringify(delta)} ` +
       `policy=${policy?.policy ?? "unclassified"} tolerance=${policy?.tolerance ?? "n/a"} ` +
-      `classification=${classification}`
+      `classification=${classification}` +
+      (context.reason !== undefined ? ` reason=${JSON.stringify(context.reason)}` : "")
     );
   }
 
@@ -512,12 +532,16 @@ export function createOracle(api) {
       const category = classifyMismatch(buffer, context);
       classified[category] = (classified[category] ?? 0) + 1;
     };
+    let maxHeightError = 0;
     for (let g = 0; g < texels; g++) {
       const covBad = gpu.coverage[g] !== oracle.coverage[g];
       const objBad = gpu.objectId[g] !== oracle.objectId[g];
       const matBad = gpu.materialId[g] !== oracle.materialId[g];
       const dh = Math.abs(gpu.height[g] - oracle.height[g]);
-      const heightBad = !(dh <= policyFor("height").tolerance);
+      if (Number.isFinite(dh)) {
+        maxHeightError = Math.max(maxHeightError, dh);
+      }
+      const heightBad = !(dh <= FIELD_POLICY.height.abs);
       let coordinateShift = false;
       if (covBad || objBad || matBad || heightBad) {
         mismatches += 1;
@@ -542,7 +566,7 @@ export function createOracle(api) {
           if (ty > 0) neighbors.push(g - oracle.rw);
           if (ty < oracle.rh - 1) neighbors.push(g + oracle.rw);
           for (const n of neighbors) {
-            if (Math.abs(gpu.height[g] - oracle.height[n]) <= policyFor("height").tolerance) {
+            if (Math.abs(gpu.height[g] - oracle.height[n]) <= FIELD_POLICY.height.abs) {
               coordinateShift = true;
               break;
             }
@@ -557,117 +581,76 @@ export function createOracle(api) {
         }
       }
     }
-    return { name: fixture.id, texels, mismatches, samples, classified };
+    return { name: fixture.id, texels, mismatches, samples, classified, maxHeightError };
   }
 
   /**
-   * #26 normal comparison: all xyz components, finite values, unit-length
-   * vectors, and the explicit component tolerance. Reports the measured
-   * maximum component and length errors (always surfaced in the summary).
+   * #26 normal comparison (parity policy: FIELD_POLICY.normal): all xyz
+   * components finite, per-component error and |length - 1| within the
+   * policy bounds. Reports the measured maximum component and length errors
+   * (always surfaced in the summary).
    */
   function compareNormals(fixture, oracle, gpu, width) {
-    const texels = oracle.length / 3;
-    let mismatches = 0;
-    const samples = [];
-    let maxComponentError = 0;
-    let maxLengthError = 0;
-    for (let g = 0; g < texels; g++) {
-      const i = g * 3;
-      const x = gpu[i];
-      const y = gpu[i + 1];
-      const z = gpu[i + 2];
-      const length = Math.hypot(x, y, z);
-      const lengthError = Math.abs(length - 1);
-      maxLengthError = Math.max(maxLengthError, lengthError);
-      const ex = Math.abs(x - oracle[i]);
-      const ey = Math.abs(y - oracle[i + 1]);
-      const ez = Math.abs(z - oracle[i + 2]);
-      const componentError = Math.max(ex, ey, ez);
-      maxComponentError = Math.max(maxComponentError, componentError);
-      const finite = Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z);
-      if (!finite || lengthError > policyFor("normal").tolerance || componentError > policyFor("normal").tolerance) {
-        mismatches += 1;
-        if (samples.length < 8) {
-          samples.push(mismatchReport(
-            fixture,
-            "normal",
-            g,
-            width,
-            [oracle[i], oracle[i + 1], oracle[i + 2]],
-            [x, y, z],
-            { componentError, lengthError, finite },
-          ));
-        }
-      }
-    }
-    return { mismatches, samples, maxComponentError, maxLengthError };
+    const report = compareUnitVectorField(oracle, gpu, FIELD_POLICY.normal);
+    const samples = report.samples.map((s) =>
+      mismatchReport(fixture, "normal", s.index, width, s.reference, s.actual, s.delta),
+    );
+    return {
+      mismatches: report.failures,
+      samples,
+      maxComponentError: report.maxComponentError,
+      maxLengthError: report.maxLengthError,
+    };
+  }
+
+  /** Whether a fixture's raw visibility is the SOFT (#41 area-light) field. */
+  function softVisibilityMode(fixture) {
+    // an omitted sample count is the renderer default (4, soft)
+    return (
+      (fixture.shadowOptions?.samples ?? (fixture.shadowOptions !== undefined ? 4 : 0)) > 1 &&
+      Math.fround(fixture.scene?.light?.angularRadius ?? 0) > 0
+    );
+  }
+
+  function visibilitySamples(fixture, policyName, report, width) {
+    return report.samples.map((s) =>
+      mismatchReport(fixture, policyName, s.index, width, s.reference, s.actual, s.delta, {
+        classification: s.classification,
+        reason: s.reason,
+      }),
+    );
   }
 
   /**
-   * #27/#41 visibility comparison: EXACT equality against the oracle plus a
-   * finite audit of every GPU value. Hard fixtures additionally require the
-   * binary 0/1 domain; #41 soft fixtures accept the dyadic fractions (the
-   * comparison stays EXACT — no tolerance: a 0.99999 or a flipped texel is
-   * a mismatch).
+   * Raw shadow visibility comparison (parity policy: VISIBILITY_POLICY).
+   *
+   * Every GPU value must be finite and inside [0, 1]; the HARD field must be
+   * binary and equal the CPU reference except 0<->1 flips on BOUNDARY texels
+   * (3x3 reference neighborhood not uniform); the SOFT field must be within
+   * 1/64 except on boundary texels. Boundary deviations are budgeted
+   * (`fixture.parityBudget.visibility` overrides the default). The measured
+   * max error and the boundary count are always returned.
    */
   function compareVisibility(fixture, oracle, gpu, width) {
-    // an omitted sample count is the renderer default (4, soft)
-    const softMode =
-      (fixture.shadowOptions?.samples ?? (fixture.shadowOptions !== undefined ? 4 : 0)) > 1 &&
-      Math.fround(fixture.scene?.light?.angularRadius ?? 0) > 0;
-    const texels = oracle.length;
-    let mismatches = 0;
-    const samples = [];
-    for (let g = 0; g < texels; g++) {
-      const v = gpu[g];
-      const bad =
-        !Number.isFinite(v)
-          ? `non-finite ${v}`
-          : softMode
-            ? v < 0 || v > 1
-              ? `out of [0,1]: ${v}`
-              : v === oracle[g]
-                ? null
-                : `!= oracle ${oracle[g]}`
-            : v !== 0 && v !== 1
-              ? `non-binary/non-finite ${v}`
-              : v === oracle[g]
-                ? null
-                : `!= oracle ${oracle[g]}`;
-      if (bad !== null) {
-        mismatches += 1;
-        if (samples.length < 8) {
-          samples.push(mismatchReport(fixture, "visibility", g, width, oracle[g], v, v - oracle[g]));
-        }
-      }
-    }
-    return { mismatches, samples };
+    const report = compareVisibilityField(oracle, gpu, width, {
+      mode: softVisibilityMode(fixture) ? "soft" : "hard",
+      boundaryBudget: budgetFor(fixture, "visibility"),
+    });
+    return {
+      mismatches: report.failures,
+      samples: visibilitySamples(fixture, "visibility", report, width),
+      maxAbsError: report.maxAbsError,
+      boundaryCount: report.boundaryCount,
+      boundaryAllowed: report.boundaryAllowed,
+    };
   }
 
   /**
-   * #43 reconstructed-visibility comparison policy.
-   *
-   * Raw #41 soft visibility (`visibleSamples / samples`, dyadic k/n) keeps
-   * the EXACT equality contract — see `compareVisibility`. The RECONSTRUCTED
-   * field, however, is a gated tap AVERAGE `sum / tapCount` whose quotient is
-   * NOT dyadic (3/25, 7/49, ...): the CPU reference rounds the exact f64
-   * quotient to f32 once, while the GPU accumulates and divides in f32, so
-   * bit-identity must NOT be guaranteed across legal WebGPU backends (driver
-   * division rounding, relaxed evaluation). The documented policy is therefore
-   * a TIGHT NUMERIC TOLERANCE plus a strict domain audit:
-   *
-   * - every GPU value must be finite and inside [0, 1]
-   * - `abs(gpu - oracle) <= RECONSTRUCTION_VISIBILITY_TOLERANCE` (2e-6,
-   *   roughly 16-30 f32 ulp of the [0,1] range — far below any perceptual
-   *   threshold, chosen after the ULP evidence of the f32-accumulation
-   *   simulation in shadow-reconstruct.test.ts, which measures 0 ulp for the
-   *   exact-dyadic accumulation + single correctly-rounded division and
-   *   reserves headroom for backend variance)
-   * - the measured max absolute error and max ULP error are REPORTED with the
-   *   fixture result so regressions surface even when they stay under the
-   *   tolerance.
+   * Reconstructed / refined / upsampled visibility tolerance (parity policy:
+   * VISIBILITY_POLICY.soft.abs = 1/64, plus the boundary budget). Exported
+   * for reports; the comparison itself reads the policy module.
    */
-  const RECONSTRUCTION_VISIBILITY_TOLERANCE = 2e-6;
+  const RECONSTRUCTION_VISIBILITY_TOLERANCE = VISIBILITY_POLICY.soft.abs;
 
   /** IEEE f32 ULP of a normalized value (all reconstruction values are in
    * [0, 1], so the exponent-based definition is exact for them). */
@@ -682,204 +665,127 @@ export function createOracle(api) {
     return Math.pow(2, Math.floor(Math.log2(v)) - 23);
   }
 
+  /**
+   * #43/#53 reconstructed-visibility comparison (soft bilateral mode 0, hard
+   * ring refinement mode 1 — `policyName` "visibility-reconstructed-hard" —
+   * and the half-resolution upsample mode 2): finite, inside [0, 1], within
+   * 1/64 except on boundary texels within the boundary budget. Domain
+   * violations are CONTRACT breaks, tolerance exceedance is PRECISION. The
+   * measured max absolute and max ULP errors are always returned.
+   */
   function compareReconstructedVisibility(
     fixture,
     oracle,
     gpu,
     width,
-    tolerance = RECONSTRUCTION_VISIBILITY_TOLERANCE,
     policyName = "visibility-reconstructed",
   ) {
-    const texels = oracle.length;
-    let mismatches = 0;
-    let maxAbsError = 0;
+    const report = compareVisibilityField(oracle, gpu, width, {
+      mode: "soft",
+      boundaryBudget: budgetFor(fixture, policyName),
+    });
     let maxUlpError = 0;
-    const samples = [];
-    for (let g = 0; g < texels; g++) {
-      const v = gpu[g];
-      const o = oracle[g];
-      const absError = Math.abs(v - o);
-      const ulpError = absError / f32Ulp(o);
+    for (let g = 0; g < oracle.length; g++) {
+      const absError = Math.abs(gpu[g] - oracle[g]);
       if (Number.isFinite(absError)) {
-        maxAbsError = Math.max(maxAbsError, absError);
-        maxUlpError = Math.max(maxUlpError, ulpError);
-      }
-      const bad =
-        !Number.isFinite(v)
-          ? `non-finite ${v}`
-          : v < 0 || v > 1
-            ? `out of [0,1]: ${v}`
-            : !(absError <= tolerance)
-              ? `|recon diff| ${absError.toExponential(3)} > ${tolerance}`
-              : null;
-      if (bad !== null) {
-        mismatches += 1;
-        if (samples.length < 8) {
-          // Semantic/domain violations (non-finite, out of [0, 1]) are
-          // CONTRACT breaks — never hide them under the numeric tolerance;
-          // only a finite in-range value above the documented tight
-          // tolerance is a PRECISION divergence.
-          samples.push(mismatchReport(
-            fixture,
-            policyName,
-            g,
-            width,
-            o,
-            v,
-            absError,
-            {
-              tolerance,
-              classification:
-                !Number.isFinite(v) || v < 0 || v > 1
-                  ? "contract"
-                  : "precision",
-            },
-          ));
-        }
+        maxUlpError = Math.max(maxUlpError, absError / f32Ulp(oracle[g]));
       }
     }
-    return { mismatches, maxAbsError, maxUlpError, samples };
+    return {
+      mismatches: report.failures,
+      maxAbsError: report.maxAbsError,
+      maxUlpError,
+      boundaryCount: report.boundaryCount,
+      boundaryAllowed: report.boundaryAllowed,
+      samples: visibilitySamples(fixture, policyName, report, width),
+    };
   }
 
-  /** #27 caster-height comparison: the tight #25 tolerance plus the max error. */
+  function scalarCompare(fixture, buffer, oracle, gpu, width, bounds) {
+    const report = compareScalarField(oracle, gpu, bounds);
+    return {
+      mismatches: report.failures,
+      maxError: report.maxAbsError,
+      samples: report.samples.map((s) =>
+        mismatchReport(fixture, buffer, s.index, width, s.reference, s.actual, s.delta),
+      ),
+    };
+  }
+
+  /** #27 caster-height comparison (FIELD_POLICY.casterHeight) plus the max error. */
   function compareCasterHeight(fixture, oracle, gpu, width) {
-    const texels = oracle.length;
-    let mismatches = 0;
-    let maxError = 0;
-    const samples = [];
-    for (let g = 0; g < texels; g++) {
-      const dh = Math.abs(gpu[g] - oracle[g]);
-      maxError = Math.max(maxError, dh);
-      if (!(dh <= policyFor("casterHeight").tolerance) || !Number.isFinite(gpu[g])) {
-        mismatches += 1;
-        if (samples.length < 8) {
-          samples.push(mismatchReport(fixture, "casterHeight", g, width, oracle[g], gpu[g], dh));
-        }
-      }
-    }
-    return { mismatches, maxError, samples };
+    return scalarCompare(fixture, "casterHeight", oracle, gpu, width, FIELD_POLICY.casterHeight);
   }
 
   /**
-   * #28 diffuse/specular comparison: every value must be finite and within
-   * the explicit tight f32 tolerance; reports the measured maximum errors.
+   * #28 diffuse/specular comparison (FIELD_POLICY.diffuse/.specular):
+   * finite, |gpu - cpu| <= abs + rel * |cpu|; reports the measured maximum
+   * errors.
    */
   function compareLightingF32(fixture, buffer, oracle, gpu, width) {
-    const texels = oracle.length;
-    let mismatches = 0;
-    let maxError = 0;
-    const samples = [];
-    for (let g = 0; g < texels; g++) {
-      const d = Math.abs(gpu[g] - oracle[g]);
-      maxError = Math.max(maxError, d);
-      if (!Number.isFinite(gpu[g]) || !(d <= policyFor(buffer).tolerance)) {
-        mismatches += 1;
-        if (samples.length < 8) {
-          samples.push(mismatchReport(fixture, buffer, g, width, oracle[g], gpu[g], d));
-        }
-      }
-    }
-    return { mismatches, maxError, samples };
+    return scalarCompare(fixture, buffer, oracle, gpu, width, FIELD_POLICY[buffer]);
+  }
+
+  function rgba8Samples(fixture, buffer, report, width) {
+    return report.samples.map((s) =>
+      mismatchReport(fixture, buffer, s.index, width, s.reference, s.actual, s.delta, {
+        alphaMismatch: s.alphaMismatch,
+        reason: s.reason,
+      }),
+    );
   }
 
   /**
-   * #28 RGBA8 color comparison. Byte order R, G, B, A is enforced by the
-   * comparison itself (the GPU u32 packing is read back little-endian, the
-   * oracle writes R,G,B,A per texel). Alpha must be EXACTLY 255 on both sides.
-   * Each texel may differ in AT MOST ONE encoded byte, and that byte by AT
-   * MOST ONE unit (a documented f32-vs-f64 rounding justification); any
-   * larger difference or any second differing channel is a hard mismatch.
-   * Reports the per-channel maximum deltas.
+   * #28 lighting RGBA8 comparison (LIGHTING_COLOR_POLICY). Byte order R, G,
+   * B, A is enforced by the comparison itself (the GPU u32 packing is read
+   * back little-endian, the oracle writes R,G,B,A per texel). Alpha must be
+   * EXACTLY 255 on both sides; every color channel within 1 step, 2 steps on
+   * boundary texels (`options.boundaryMask`, default: every texel) within
+   * the boundary budget. Reports the per-channel maximum deltas; `soft`
+   * counts the texels that differ by 1 step.
    */
-  function compareColor(fixture, oracle, gpu, width) {
-    const texels = oracle.length / 4;
-    let hard = 0;
-    let soft = 0;
-    let alphaBad = 0;
-    const maxDelta = [0, 0, 0, 0];
-    const samples = [];
-    for (let g = 0; g < texels; g++) {
-      const i = g * 4;
-      let diffs = 0;
-      let maxd = 0;
-      for (let ch = 0; ch < 4; ch++) {
-        const d = Math.abs(gpu[i + ch] - oracle[i + ch]);
-        maxDelta[ch] = Math.max(maxDelta[ch], d);
-        maxd = Math.max(maxd, d);
-        if (d > 0) {
-          diffs += 1;
-        }
-      }
-      const alpha = oracle[i + 3] !== 255 || gpu[i + 3] !== 255;
-      if (maxd > 1 || diffs > 1 || alpha) {
-        hard += 1;
-        if (alpha) {
-          alphaBad += 1;
-        }
-        if (samples.length < 8) {
-          samples.push(mismatchReport(
-            fixture,
-            "lightingColor",
-            g,
-            width,
-            Array.from(oracle.subarray(i, i + 4)),
-            Array.from(gpu.subarray(i, i + 4)),
-            Array.from({ length: 4 }, (_, ch) => Math.abs(gpu[i + ch] - oracle[i + ch])),
-            { alphaMismatch: alpha },
-          ));
-        }
-      } else if (diffs === 1) {
-        soft += 1;
-      }
-    }
-    return { hard, soft, alphaBad, maxDelta, samples };
+  function compareColor(fixture, oracle, gpu, width, options = {}) {
+    const report = compareRgba8Image(oracle, gpu, width, {
+      ...LIGHTING_COLOR_POLICY,
+      boundaryBudget: budgetFor(fixture, "lightingColor", LIGHTING_COLOR_POLICY.boundaryBudget),
+      boundaryMask: options.boundaryMask ?? null,
+    });
+    return {
+      hard: report.failures,
+      soft: report.oneStepPixels,
+      alphaBad: report.alphaBad,
+      maxDelta: report.maxDelta,
+      boundaryCount: report.boundaryCount,
+      boundaryAllowed: report.boundaryAllowed,
+      samples: rgba8Samples(fixture, "lightingColor", report, width),
+    };
   }
 
   /**
-   * #29 canvas comparison: exact alpha and byte order (premultiplied RGBA8),
-   * with the documented at-most-one-channel-by-one policy (the GPU storage
-   * bytes -> f32 -> unorm round trip can flip one channel by one 8-bit step)
-   * and per-channel maxima always reported.
+   * #29 final canvas comparison (FINAL_IMAGE_POLICY): premultiplied RGBA8,
+   * every channel within 1 step, 2 steps on boundary pixels
+   * (`options.boundaryMask`, e.g. from the reference visibility/ownership;
+   * default every pixel) within the boundary budget. Reference alpha 0/255
+   * must match exactly and r,g,b <= a is required for every GPU pixel.
+   * Per-channel maxima are always reported.
    */
-  function compareCanvas(fixture, reference, gpu, width) {
-    const texels = reference.length / 4;
-    let hard = 0;
-    let alphaBad = 0;
-    const maxDelta = [0, 0, 0, 0];
-    const samples = [];
-    for (let g = 0; g < texels; g++) {
-      const i = g * 4;
-      let diffs = 0;
-      let maxd = 0;
-      for (let ch = 0; ch < 4; ch++) {
-        const d = Math.abs(gpu[i + ch] - reference[i + ch]);
-        maxDelta[ch] = Math.max(maxDelta[ch], d);
-        maxd = Math.max(maxd, d);
-        if (d > 0) {
-          diffs += 1;
-        }
-      }
-      const alpha = Math.abs(gpu[i + 3] - reference[i + 3]) > 0;
-      if (maxd > 1 || diffs > 1 || alpha) {
-        hard += 1;
-        if (alpha) {
-          alphaBad += 1;
-        }
-        if (samples.length < 8) {
-          samples.push(mismatchReport(
-            fixture,
-            "canvas",
-            g,
-            width,
-            Array.from(reference.subarray(i, i + 4)),
-            Array.from(gpu.subarray(i, i + 4)),
-            Array.from({ length: 4 }, (_, ch) => Math.abs(gpu[i + ch] - reference[i + ch])),
-            { alphaMismatch: alpha },
-          ));
-        }
-      }
-    }
-    return { hard, alphaBad, maxDelta, samples };
+  function compareCanvas(fixture, reference, gpu, width, options = {}) {
+    const report = compareRgba8Image(reference, gpu, width, {
+      ...FINAL_IMAGE_POLICY,
+      premultiplied: true,
+      boundaryBudget: budgetFor(fixture, "canvas", FINAL_IMAGE_POLICY.boundaryBudget),
+      boundaryMask: options.boundaryMask ?? null,
+    });
+    return {
+      hard: report.failures,
+      alphaBad: report.alphaBad,
+      premultipliedBad: report.premultipliedBad,
+      oneStepPixels: report.oneStepPixels,
+      boundaryCount: report.boundaryCount,
+      boundaryAllowed: report.boundaryAllowed,
+      maxDelta: report.maxDelta,
+      samples: rgba8Samples(fixture, "canvas", report, width),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -1193,10 +1099,14 @@ export function createOracle(api) {
 
   /**
    * #43 final-canvas quantization-margin audit for RECONSTRUCTED soft
-   * shadows.
+   * shadows. DIAGNOSTIC ONLY since parity policy v1
+   * (docs/reports/PARITY_POLICY.md): the canvas policy now tolerates one
+   * 8-bit step, so a byte flipped by backend rounding is no longer a
+   * failure; the report still shows how close a fixture sits to a rounding
+   * boundary. The text below describes the pre-v1 rationale.
    *
-   * The reconstructed visibility is NOT dyadic and carries a documented
-   * cross-backend tolerance (`RECONSTRUCTION_VISIBILITY_TOLERANCE`, 2e-6),
+   * The reconstructed visibility is NOT dyadic and carried a documented
+   * cross-backend tolerance (`RECONSTRUCTION_BACKEND_VARIANCE`, 2e-6),
    * so every byte it feeds through the premultiplied compositor must sit
    * FAR enough from an 8-bit rounding boundary (.5 in byte space), or two
    * legal backends legitimately land one byte apart and the exact-alpha
@@ -1227,11 +1137,21 @@ export function createOracle(api) {
    */
   const REQUIRED_SAFETY_FACTOR = 16;
 
+  /**
+   * The historical #43 cross-backend variance estimate of the soft
+   * reconstruction quotient (|diff| <= 2e-6 under the pre-policy-v1 exact
+   * canvas contract). Since parity policy v1 the canvas tolerates one 8-bit
+   * step, so the quantization-margin report built on it is DIAGNOSTIC only
+   * (it tells how close a fixture sits to a rounding boundary) and never
+   * gates.
+   */
+  const RECONSTRUCTION_BACKEND_VARIANCE = 2e-6;
+
   function reconstructedCanvasQuantizationReport(
     visibility,
     objectId,
     compositeOptions,
-    valueTolerance = RECONSTRUCTION_VISIBILITY_TOLERANCE,
+    valueTolerance = RECONSTRUCTION_BACKEND_VARIANCE,
   ) {
     const opts = sanitizeCompositeOptions(compositeOptions ?? {});
     const saByte = Math.round(opts.shadowAlpha * 255);
@@ -1330,6 +1250,7 @@ export function createOracle(api) {
     reconstructionOracle,
     compareReconstructedVisibility,
     RECONSTRUCTION_VISIBILITY_TOLERANCE,
+    RECONSTRUCTION_BACKEND_VARIANCE,
     effectiveReconstructionOptions,
     lightingOracleCPU,
     presentationReference,
@@ -1345,6 +1266,8 @@ export function createOracle(api) {
     compareColor,
     compareCanvas,
     mismatchReport,
+    // boundary masks for the final-image / lighting-color boundary allowance
+    boundaryMaskFromFields,
     // classification
     classifyMismatch,
     // sanitizers for the golden computation (the same effective values the

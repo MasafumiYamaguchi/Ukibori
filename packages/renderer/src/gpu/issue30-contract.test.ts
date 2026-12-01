@@ -12,6 +12,12 @@ import { parseResultMarker } from "../../scripts/test-webgpu.mjs";
 import { createCatalog, CATALOG_VERSION, ISSUE_48_ADVERSARIAL_FIXTURE_IDS, POLICY_TABLE, REQUIRED_COVERAGE, policyFor } from "../../test-browser/catalog.mjs";
 // @ts-expect-error - test-browser modules are plain ESM without declarations
 import { createOracle } from "../../test-browser/oracle.mjs";
+import {
+  FIELD_POLICY,
+  FINAL_IMAGE_POLICY,
+  LIGHTING_COLOR_POLICY,
+  VISIBILITY_POLICY,
+} from "../../test-browser/parity-policy.mjs";
 import * as api from "../index";
 
 /**
@@ -75,13 +81,14 @@ interface PolicyEntry {
   buffer: string;
   policy: string;
   tolerance: number;
+  goldenQuantum: number;
   description: string;
 }
 const policyEntries = POLICY_TABLE as PolicyEntry[];
 
 describe("#30 catalog — every fixture has explicit metadata", () => {
   it("pins the catalog version and fixture totals (129 compute + 22 presentation)", () => {
-    expect(CATALOG_VERSION).toBe(12);
+    expect(CATALOG_VERSION).toBe(13);
     expect(catalog.computeFixtures.length).toBe(129);
     expect(catalog.presentationFixtures.length).toBe(22);
   });
@@ -155,26 +162,37 @@ describe("#30 catalog — every fixture has explicit metadata", () => {
     }
   });
 
-  it("centralizes the comparison policy table with the fixed tolerances", () => {
+  it("centralizes the comparison policy table on the parity-policy constants", () => {
     const byName = new Map<string, PolicyEntry>(
       policyEntries.map((entry) => [entry.buffer, entry]),
     );
-    expect(byName.get("height")!.tolerance).toBe(1e-4);
-    expect(byName.get("casterHeight")!.tolerance).toBe(1e-4);
-    expect(byName.get("normal")!.tolerance).toBe(1e-4);
-    expect(byName.get("diffuse")!.tolerance).toBe(1e-3);
-    expect(byName.get("specular")!.tolerance).toBe(1e-3);
+    // CPU-reference-vs-GPU tolerances come from test-browser/parity-policy.mjs
+    expect(byName.get("height")!.tolerance).toBe(FIELD_POLICY.height.abs);
+    expect(byName.get("casterHeight")!.tolerance).toBe(FIELD_POLICY.casterHeight.abs);
+    expect(byName.get("normal")!.tolerance).toBe(FIELD_POLICY.normal.component);
+    expect(byName.get("diffuse")!.tolerance).toBe(FIELD_POLICY.diffuse.abs);
+    expect(byName.get("specular")!.tolerance).toBe(FIELD_POLICY.specular.abs);
     expect(byName.get("coverage")!.policy).toBe("exact");
     expect(byName.get("objectId")!.policy).toBe("exact");
     expect(byName.get("materialId")!.policy).toBe("exact");
-    expect(byName.get("visibility")!.policy).toBe("exact-0-1");
-    // #43: the reconstructed field has its OWN documented tight tolerance,
-    // distinct from the raw exact contract
-    expect(byName.get("visibility-reconstructed")!.policy).toBe("reconstructed-abs-tolerance");
-    expect(byName.get("visibility-reconstructed")!.tolerance).toBe(2e-6);
     expect(byName.get("encodedHeader")!.policy).toBe("exact");
-    expect(byName.get("lightingColor")!.description).toContain("exact alpha");
-    expect(byName.get("canvas")!.description).toContain("exact alpha");
+    for (const name of ["visibility", "visibility-reconstructed", "visibility-reconstructed-hard"]) {
+      expect(byName.get(name)!.policy).toBe("visibility-boundary");
+      expect(byName.get(name)!.tolerance).toBe(VISIBILITY_POLICY.soft.abs);
+    }
+    expect(byName.get("lightingColor")!.tolerance).toBe(LIGHTING_COLOR_POLICY.channelTolerance);
+    expect(byName.get("lightingColor")!.description).toContain("alpha exactly 255");
+    expect(byName.get("canvas")!.tolerance).toBe(FINAL_IMAGE_POLICY.channelTolerance);
+    expect(byName.get("canvas")!.description).toContain("0 and 255 must match exactly");
+    expect(byName.get("canvas")!.description).toContain("no invalid premultiplied value");
+    // the static-golden quantization is decoupled from the parity tolerance
+    // and keeps the historical steps (digests never move with the policy)
+    expect(byName.get("height")!.goldenQuantum).toBe(1e-4);
+    expect(byName.get("casterHeight")!.goldenQuantum).toBe(1e-4);
+    expect(byName.get("normal")!.goldenQuantum).toBe(1e-4);
+    expect(byName.get("diffuse")!.goldenQuantum).toBe(1e-3);
+    expect(byName.get("specular")!.goldenQuantum).toBe(1e-3);
+    expect(byName.get("visibility")!.goldenQuantum).toBe(0);
   });
 });
 
@@ -218,12 +236,16 @@ describe("#30 mismatch classification — exactly one of the six, else unclassif
         classification: "precision",
       }),
     ).toBe("precision");
-    // and the comparison itself passes exactly those classifications
+    // and the comparison itself passes exactly those classifications (a
+    // uniform reference has no boundary texel, so a deviation above the
+    // policy tolerance is a precision failure)
+    const above = 0.5 + 2 * VISIBILITY_POLICY.soft.abs;
+    const within = 0.5 + VISIBILITY_POLICY.soft.abs / 2;
     const mismatches = oracle.compareReconstructedVisibility(
       { id: "x", shadowOptions: { samples: 4 }, scene: { light: { angularRadius: 0.2 } } },
-      new Float32Array([0.5, 0.5, 0.5]),
-      new Float32Array([0.5, Number.NaN, 0.5001]),
-      3,
+      new Float32Array([0.5, 0.5, 0.5, 0.5]),
+      new Float32Array([within, Number.NaN, above, 0.5]),
+      4,
     );
     expect(mismatches.mismatches).toBe(2);
     expect(mismatches.samples[0].includes("classification=contract")).toBe(true);
@@ -262,7 +284,7 @@ describe("#30 mismatch classification — exactly one of the six, else unclassif
       "gpu=0.5",
       "delta=0.25",
       "policy=abs-tolerance",
-      "tolerance=0.0001",
+      `tolerance=${FIELD_POLICY.height.abs}`,
       "classification=precision",
     ]) {
       expect(sample).toContain(field);
