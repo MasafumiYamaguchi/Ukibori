@@ -323,8 +323,11 @@ describe("GpuScenePipeline —full-chain orchestrator", () => {
     expect(stats.height.composePasses).toBe(5);
     expect(stats.normal.allocationCount).toBe(2);
     expect(stats.shadow.allocationCount).toBe(3); // uniform, output, caster tile bounds
-    expect(stats.lighting.allocationCount).toBe(3); // uniform, debug sink, color (debug fields off)
-    expect(stats.presentation.allocationCount).toBe(1);
+    // phase 2-2: no lighting compute pass (and no lighting color buffer) by
+    // default — the composite render pass shades every pixel
+    expect(stats.lighting.allocationCount).toBe(0);
+    expect(stats.lighting.workgroupCountX).toBe(0);
+    expect(stats.presentation.allocationCount).toBe(2); // params + header uniforms
   });
 
   it("derives every downstream binding with current per-frame provenance", () => {
@@ -334,26 +337,31 @@ describe("GpuScenePipeline —full-chain orchestrator", () => {
     pipeline.render({ scene: sceneB(), dpr: 1 });
     const second = pipeline.getSnapshot();
     expect(first.heightPass.provenance).not.toBe(second.heightPass.provenance);
-    // the snapshot is current: lighting provenance matches this frame's height
-    expect(second.lightingPass.provenance).toBe(second.heightPass.provenance);
+    // phase 2-2: no lighting color buffer exists on the default path
+    expect(second.lightingPass).toBeNull();
     expect(second.normalPass.provenance).toBe(second.heightPass.provenance);
     expect(second.shadowPass.provenance).toBe(second.heightPass.provenance);
     expect(second.width).toBe(64);
     expect(second.height).toBe(48);
     expect(second.dpr).toBe(1);
-    // the presentation bind group references THIS frame's lighting output
-    // with THIS frame's extent (pass-level allocations may be reused across
-    // frames —the caching contract —so the per-frame identity is the
-    // provenance object and the bound byte sizes, not buffer object identity)
+    // the composite bind group references THIS frame's fields with THIS
+    // frame's extent (pass-level allocations may be reused across frames
+    // —the caching contract —so the per-frame identity is the provenance
+    // object and the bound byte sizes, not buffer object identity).
+    // Composite bindings: params, header, materials, materialId, objectId,
+    // normal, visibility.
     const presentationGroup = device.bindGroups.at(-1)!;
-    const colorEntry = presentationGroup.entries[1];
-    expect(colorEntry.resource.buffer).toBe(second.lightingPass.color.buffer);
-    expect(colorEntry.resource.size).toBe(second.lightingPass.color.byteLength);
-    expect(colorEntry.resource.size).toBe(64 * 48 * 4);
-    const objectIdEntry = presentationGroup.entries[2];
+    expect(presentationGroup.entries.map((entry) => entry.binding)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    const materialIdEntry = presentationGroup.entries[3];
+    expect(materialIdEntry.resource.buffer).toBe(second.heightPass.outputs.materialId.buffer);
+    expect(materialIdEntry.resource.size).toBe(64 * 48 * 4);
+    const objectIdEntry = presentationGroup.entries[4];
     expect(objectIdEntry.resource.buffer).toBe(second.heightPass.outputs.objectId.buffer);
     expect(objectIdEntry.resource.size).toBe(second.heightPass.outputs.objectId.byteLength);
-    const visibilityEntry = presentationGroup.entries[3];
+    const normalEntry = presentationGroup.entries[5];
+    expect(normalEntry.resource.buffer).toBe(second.normalPass.output.buffer);
+    expect(normalEntry.resource.size).toBe(64 * 48 * 12);
+    const visibilityEntry = presentationGroup.entries[6];
     // #53: the display field is the reconstruction stage's output (the hard
     // frame ran the ring-rule refinement; the raw field stays the shadow
     // snapshot's oracle/debug source)
@@ -453,14 +461,15 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.retained).toBe(false);
     expect(device.submits).toHaveLength(1);
     // per-frame profile: one dispatch per compute pass (height = sdf(0) +
-    // compose(5); normal/shadow/reconstruction/lighting = 1 each) and ONE
+    // compose(5); normal/shadow/reconstruction = 1 each; phase 2-2: the
+    // lighting is computed inside the composite render pass) and ONE
     // queue.submit for the whole frame (upload only writeBuffer -> 0)
-    expect(stats.frame.dispatchCount).toBe(9);
+    expect(stats.frame.dispatchCount).toBe(8);
     expect(stats.frame.submissions).toBe(1);
     expect(stats.frame.bytesUploaded).toBeGreaterThan(0);
     expect(stats.frame.newAllocations).toBeGreaterThan(0);
     expect(stats.totals.frames).toBe(1);
-    expect(stats.totals.dispatches).toBe(9);
+    expect(stats.totals.dispatches).toBe(8);
     expect(stats.totals.submissions).toBe(1);
     // all durations are labeled host (wall-clock) values
     for (const stage of ["upload", "height", "normal", "shadow", "lighting", "presentation"] as const) {
@@ -507,7 +516,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     // the retained snapshot is IDENTICAL (same buffers, same provenance token)
     const secondSnapshot = pipeline.getSnapshot();
     expect(secondSnapshot.heightPass.provenance).toBe(firstSnapshot.heightPass.provenance);
-    expect(secondSnapshot.lightingPass.color.buffer).toBe(firstSnapshot.lightingPass.color.buffer);
+    expect(secondSnapshot.normalPass.output.buffer).toBe(firstSnapshot.normalPass.output.buffer);
     expect(secondSnapshot.shadowPass.output.buffer).toBe(firstSnapshot.shadowPass.output.buffer);
     // cumulative profiling: one retained (skipped) frame counted, no dispatches
     expect(second.totals.frames).toBe(2);
@@ -558,7 +567,9 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.executed).toEqual(["normal", "lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["upload", "height", "shadow", "reconstruction"]);
     expect(device.submits.length).toBe(submits + 1);
-    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(3);
+    // normal compute + the composite render pass (phase 2-2: no lighting
+    // compute pass)
+    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(2);
     // upstream allocations are untouched (retained counts reported)
     expect(stats.upload.allocationCount).toBe(first.upload.allocationCount);
     expect(stats.height.allocationCount).toBe(first.height.allocationCount);
@@ -566,7 +577,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     // provenance is unchanged (height retained), so downstream mixes are legal
     const snapshot = pipeline.getSnapshot();
     expect(snapshot.normalPass.provenance).toBe(snapshot.heightPass.provenance);
-    expect(snapshot.lightingPass.provenance).toBe(snapshot.heightPass.provenance);
+    expect(snapshot.lightingPass).toBeNull();
   });
 
   it("propagates a shadow-options change only to shadow, lighting and presentation", () => {
@@ -582,9 +593,10 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.executed).toEqual(["shadow", "reconstruction", "lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["upload", "height", "normal"]);
     // hard-shadow scene: the #53 ring-rule edge refinement now runs as the
-    // reconstruction stage (4 dispatching stages, one frame submission)
+    // reconstruction stage (shadow + reconstruction compute, then the
+    // composite render pass; one frame submission)
     expect(device.submits.length).toBe(submits + 1);
-    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(4);
+    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(3);
   });
 
   it("propagates a lighting-options (ambient) change only to lighting and presentation", () => {
@@ -596,8 +608,11 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.executed).toEqual(["lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["upload", "height", "normal", "shadow", "reconstruction"]);
     expect(device.submits.length).toBe(submits + 1);
-    // the effective ambient is the f32-packed value actually dispatched
-    expect(pipeline.getSnapshot().lightingPass.ambient).toBeCloseTo(0.3, 6);
+    // the effective ambient is the f32-packed value the composite used
+    expect(pipeline.getSnapshot().presentationPass.ambient).toBeCloseTo(0.3, 6);
+    // the debug lighting compute pass reports the same effective ambient
+    pipeline.render({ scene: sceneA(), dpr: 1, lightingOptions: { ambient: 0.3 }, debugLightingOutputs: true });
+    expect(pipeline.getSnapshot().lightingPass!.ambient).toBe(pipeline.getSnapshot().presentationPass.ambient);
   });
 
   it("propagates a composite-options change to presentation only", () => {
@@ -679,7 +694,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     // every downstream stage shares the fresh per-dispatch provenance
     expect(snapshot.normalPass.provenance).toBe(snapshot.heightPass.provenance);
     expect(snapshot.shadowPass.provenance).toBe(snapshot.heightPass.provenance);
-    expect(snapshot.lightingPass.provenance).toBe(snapshot.heightPass.provenance);
+    expect(snapshot.lightingPass).toBeNull(); // phase 2-2: no lighting compute pass by default
     // the pre-failure scene ALSO recovers: re-uploading sceneA must not
     // skip the upload (no mixed provenance from the failed frame)
     const replayA = pipeline.render({ scene: sceneA(), dpr: 1 });
@@ -776,10 +791,10 @@ describe("GpuScenePipeline —semantic scene invalidation (light/env/material)",
     expect(stats.invalidation.reasons).toEqual(["light-direction", "shadow-options"]);
     expect(stats.invalidation.executed).toEqual(["upload", "shadow", "reconstruction", "lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["height", "normal"]);
-    // four compute/present stages recorded (incl. the #53 hard-mode
-    // refinement) into one submission: no height/normal work
+    // shadow + #53 hard-mode refinement compute passes and the composite
+    // render pass, recorded into one submission: no height/normal work
     expect(device.submits.length).toBe(submits + 1);
-    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(4);
+    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(3);
     // only the changed header frame-value bytes are re-uploaded
     expect(stats.upload.bytesUploaded).toBeGreaterThan(0);
     expect(stats.upload.bytesUploaded).toBeLessThanOrEqual(64);
@@ -789,7 +804,7 @@ describe("GpuScenePipeline —semantic scene invalidation (light/env/material)",
     expect(snapshot.heightPass.provenance).toBe(firstProvenance);
     expect(snapshot.normalPass.provenance).toBe(firstProvenance);
     expect(snapshot.shadowPass.provenance).toBe(firstProvenance);
-    expect(snapshot.lightingPass.provenance).toBe(firstProvenance);
+    expect(snapshot.lightingPass).toBeNull(); // phase 2-2: no lighting compute pass by default
     // the planning report never plans a partial for a retained height frame
     expect(stats.planning.mode).toBe("full");
     expect(stats.planning.reason).toBe("light-direction-change");
@@ -830,7 +845,7 @@ describe("GpuScenePipeline —semantic scene invalidation (light/env/material)",
       expect(snapshot.heightPass.provenance).toBe(provenance);
       expect(snapshot.normalPass.provenance).toBe(provenance);
       expect(snapshot.shadowPass.provenance).toBe(provenance);
-      expect(snapshot.lightingPass.provenance).toBe(provenance);
+      expect(snapshot.lightingPass).toBeNull(); // phase 2-2: no lighting compute pass by default
     }
   });
 
@@ -857,7 +872,7 @@ describe("GpuScenePipeline —semantic scene invalidation (light/env/material)",
     expect(snapshot.heightPass.provenance).not.toBe(firstProvenance);
     expect(snapshot.normalPass.provenance).toBe(snapshot.heightPass.provenance);
     expect(snapshot.shadowPass.provenance).toBe(snapshot.heightPass.provenance);
-    expect(snapshot.lightingPass.provenance).toBe(snapshot.heightPass.provenance);
+    expect(snapshot.lightingPass).toBeNull(); // phase 2-2: no lighting compute pass by default
   });
 
   it("unions light-direction and light-intensity changes into one closure", () => {
@@ -1065,8 +1080,8 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
       expect(snapshot.reconstructionPass!.lastDispatch.upsampleRadius, name).toBe(
         reconstruction?.radius === 4 ? 2 : 1,
       );
-      // lighting consumes the render-extent upsampled field
-      expect(snapshot.lightingPass.width, name).toBe(100);
+      // the composite lighting consumes the render-extent upsampled field
+      expect(snapshot.presentationPass.width, name).toBe(100);
     }
   });
 
@@ -1156,7 +1171,8 @@ describe("debugForceFull benchmark seam (#46)", () => {
     expect(stats.height.composePasses).toBe(5);
     expect(stats.normal.workgroupCountX).toBeGreaterThan(0);
     expect(stats.shadow.workgroupCountX).toBeGreaterThan(0);
-    expect(stats.lighting.workgroupCountX).toBeGreaterThan(0);
+    // phase 2-2: the lighting runs inside the composite render pass
+    expect(stats.lighting.workgroupCountX).toBe(0);
     expect(stats.presentation.workSubmitted).toBeGreaterThan(0);
     expect(stats.frame.dispatchCount).toBeGreaterThan(0);
   });
@@ -1232,7 +1248,7 @@ it("updates emissive values without recomputing retained geometry or shadows", (
   const stats = pipeline.render({ scene, dpr: 1 });
   expect(stats.invalidation.executed).toEqual(["upload", "lighting", "presentation"]);
   expect(pipeline.getSnapshot().heightPass.provenance).toBe(prior);
-  expect(pipeline.getSnapshot().lightingPass.provenance).toBe(prior);
+  expect(pipeline.getSnapshot().lightingPass).toBeNull(); // phase 2-2: no lighting compute pass by default
   pipeline.dispose();
 });
 
@@ -1266,7 +1282,12 @@ it("R3 grain enable/edit/disable executes only lighting and keeps height/shadow 
     const frame = pipeline.render({ scene, dpr: 1 });
     expect(frame.invalidation.executed).toEqual(["upload", "lighting", "presentation"]);
     expect(frame.height.maskSdfPasses).toBe(0); expect(frame.height.composePasses).toBe(0);
-    expect(frame.frame.dispatchCount).toBe(1);
+    // phase 2-2: the (grain) lighting runs in the composite render pass
+    expect(frame.frame.dispatchCount).toBe(0);
+    expect(frame.presentation.workSubmitted).toBeGreaterThan(0);
+    // the grain shading table is uploaded with the composite params only
+    // while a material has grain
+    expect(frame.frame.bytesUploaded).toBeGreaterThan(0);
     expect(pipeline.getSnapshot().heightPass.outputs.height.buffer).toBe(first.heightPass.outputs.height.buffer);
     expect(pipeline.getSnapshot().shadowPass.output.buffer).toBe(first.shadowPass.output.buffer);
     expect(pipeline.render({ scene, dpr: 1 }).frame.dispatchCount).toBe(0);

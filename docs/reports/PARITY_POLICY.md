@@ -97,6 +97,7 @@ CPU 参照実装 (TypeScript) と WebGPU 実装の結果をどこまで一致さ
 | 保持したフレーム B = 新しいパイプラインのフレーム B (global-change / material-change / light-color) | `parity.mjs` (`exactGpuProblems`)。旧方針では許容誤差つきだったが、v1 で完全一致に揃えた |
 | 復元したパイプライン = 元のフレーム、帯 dispatch の帯の外の行 = 先行する全体の dispatch | `tile-skip-shadow-parity.mjs` (旧方針では CPU 参照と比べていた) |
 | 上流のバッファが照明 dispatch で変わらないこと | `parity.mjs` の mutation 検査 |
+| 統合パス (フェーズ 2-2) = 分かれたパスの連鎖 (FinishPass の AO/AA → EmissiveEffectsPass の apply/bloom)、統合パスの照明 = 照明 compute (debug)、`present()` = `render()`、保持した AO 係数・発光の光の項・ブルーム横 = 強制的な全体の作り直し | `composite-parity.mjs` |
 | 同じ seed の grain が同じ画素を再現すること | `dynamic-material-parity.mjs` |
 
 例外: `dynamic-material-parity.mjs` の「面の大きさを変えても grain の局所スケールが保たれる」「平行移動した grain」は
@@ -173,6 +174,7 @@ CPU 参照実装 (TypeScript) と WebGPU 実装の結果をどこまで一致さ
 | large-mask-sdf-parity.mjs | マスクの SDF / 高さ | 5e-4 / 5e-4 | 2.3e-5 / 0 | — |
 | retained-mask-parity.mjs | 高さ | 5e-4 | (合否のみ) | — |
 | dynamic-material-parity.mjs | grain 入りの照明 RGBA8 | 1 段 (境界 2 段) | 0 段 | 0 |
+| composite-parity.mjs (フェーズ 2-2 で追加、160 fixture) | キャンバス (CPU の照明 → applyFinish → 発光 / 床の合成) | 1 段 (境界 2 段) | 1 段 | 0 |
 
 GPU どうしの完全一致の比較 (frame-values、retained / partial / recon-partial、global-change / material-change / light-color、
 base-plane の保持と作り直し、tile-skip の復元と帯の外) もすべて通っている。

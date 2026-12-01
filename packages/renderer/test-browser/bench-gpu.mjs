@@ -1283,7 +1283,7 @@ async function suitePresentation() {
     const p4WallSeries = await benchSeries(p4Wall);
     const p4Gpu = async () => {
       const result = await timedRender(pipeline, { scene, dpr: 1, debugReadback: true, repaint: true });
-      return result.gpuTiming?.passGpuMs?.presentation;
+      return result.gpuTiming?.passGpuMs?.composite;
     };
     const p4GpuSeries = await benchSeries(p4Gpu);
     pushCase(

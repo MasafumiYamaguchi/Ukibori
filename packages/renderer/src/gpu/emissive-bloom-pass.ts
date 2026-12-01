@@ -2,6 +2,7 @@ import type { GpuComputeDeviceLike, GpuComputePipelineLike, GpuBindGroupLayoutLi
 import type { GpuBufferLike } from './uploader';
 import { BindGroupCache, endStage, stageEncoder } from './frame-recorder';
 import type { GpuFrameRecorder } from './frame-recorder';
+import type { GpuTimestampWritesLike } from './timestamp-profiler';
 const SHARED = /* wgsl */ `
 struct Params { width:u32, height:u32, quality:u32, materialCount:u32,
  dpr:f32, exposure:f32, lightIntensity:f32, lightRadius:f32,
@@ -84,24 +85,21 @@ export class EmissiveBloomPass {
     let newAllocations = 0;
     if (!this.horizontal || this.horizontal.size < bytes * 4) {
       this.horizontal?.destroy();
-      this.output?.destroy();
       this.horizontal = this.device.createBuffer({ size: bytes * 4, usage: 128 });
-      this.output = this.device.createBuffer({ size: bytes, usage: 140 });
       this.horizontalSource = null;
-      newAllocations += 2;
+      newAllocations++;
+    }
+    if (!this.output || this.output.size < bytes) {
+      this.output?.destroy();
+      this.output = this.device.createBuffer({ size: bytes, usage: 140 });
+      newAllocations++;
     }
     if (!this.params) {
       this.params = this.device.createBuffer({ size: 80, usage: 72 });
       newAllocations++;
     }
     this.device.queue.writeBuffer(this.params, 0, params);
-    if (!this.pipelines.length)
-      this.pipelines = [HORIZONTAL, VERTICAL].map((code, index) => {
-        const outputBinding = index === 0 ? 2 : 4;
-        const layout = this.device.createBindGroupLayout({ entries: Array.from({ length: outputBinding + 2 }, (_, binding) => ({ binding, visibility: 4, buffer: { type: binding > outputBinding ? 'uniform' as const : binding === outputBinding ? 'storage' as const : 'read-only-storage' as const } })) });
-        const pipeline = this.device.createComputePipeline({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module: this.device.createShaderModule({ code }), entryPoint: 'main' } });
-        return { pipeline, layout, groups: new BindGroupCache() };
-      });
+    if (!this.pipelines.length) this.createPipelines();
     const retained = this.horizontalSource;
     const runHorizontal = horizontalKey === undefined || retained === null || retained.key !== horizontalKey ||
       retained.materialIds !== inputs[2] || retained.materials !== inputs[5] || retained.target !== this.horizontal;
@@ -126,6 +124,58 @@ export class EmissiveBloomPass {
     }
     return { buffer: this.output!, newAllocations, byteLength: bytes, dispatches, submissions, horizontalRecomputed: runHorizontal };
   }
+  /**
+   * Phase 2-2: run (or keep) ONLY the retained horizontal pass; the
+   * composite pass performs the vertical gather. Same retention rule as
+   * `dispatch`. Returns the horizontal buffer (vec4<f32> per texel).
+   */
+  horizontalOnly(materialIds: GpuBufferLike, materials: GpuBufferLike, width: number, height: number, params: Uint8Array, horizontalKey?: string, recorder?: GpuFrameRecorder, timestampWrites?: GpuTimestampWritesLike) {
+    const bytes = width * height * 4;
+    if (bytes * 4 > this.device.limits.maxStorageBufferBindingSize || bytes * 4 > (this.device.limits.maxBufferSize ?? Infinity))
+      throw new RangeError('bloom intermediate exceeds device limits');
+    let newAllocations = 0;
+    if (!this.horizontal || this.horizontal.size < bytes * 4) {
+      this.horizontal?.destroy();
+      this.horizontal = this.device.createBuffer({ size: bytes * 4, usage: 128 });
+      this.horizontalSource = null;
+      newAllocations++;
+    }
+    if (!this.params) {
+      this.params = this.device.createBuffer({ size: 80, usage: 72 });
+      newAllocations++;
+    }
+    if (!this.pipelines.length) this.createPipelines();
+    const retained = this.horizontalSource;
+    const runHorizontal = horizontalKey === undefined || retained === null || retained.key !== horizontalKey ||
+      retained.materialIds !== materialIds || retained.materials !== materials || retained.target !== this.horizontal;
+    let dispatches = 0, submissions = 0;
+    if (runHorizontal) {
+      this.horizontalSource = null;
+      this.device.queue.writeBuffer(this.params, 0, params);
+      const { pipeline, layout, groups } = this.pipelines[0];
+      const group = groups.get(this.device, { layout, entries: [materialIds, materials, this.horizontal, this.params].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+      const encoder = stageEncoder(this.device, recorder, 'ukibori-emissive-bloom');
+      const pass = encoder.beginComputePass(timestampWrites ? { timestampWrites } : undefined);
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+      pass.end();
+      dispatches++;
+      submissions += endStage(this.device, recorder, encoder, false);
+      if (horizontalKey !== undefined) this.horizontalSource = { key: horizontalKey, materialIds, materials, target: this.horizontal };
+    }
+    return { buffer: this.horizontal, newAllocations, dispatches, submissions, horizontalRecomputed: runHorizontal };
+  }
+
+  private createPipelines(): void {
+    this.pipelines = [HORIZONTAL, VERTICAL].map((code, index) => {
+      const outputBinding = index === 0 ? 2 : 4;
+      const layout = this.device.createBindGroupLayout({ entries: Array.from({ length: outputBinding + 2 }, (_, binding) => ({ binding, visibility: 4, buffer: { type: binding > outputBinding ? 'uniform' as const : binding === outputBinding ? 'storage' as const : 'read-only-storage' as const } })) });
+      const pipeline = this.device.createComputePipeline({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module: this.device.createShaderModule({ code }), entryPoint: 'main' } });
+      return { pipeline, layout, groups: new BindGroupCache() };
+    });
+  }
+
   /** Forget the retained horizontal pass (the next dispatch recomputes it). */
   discardRetained(): void { this.horizontalSource = null; }
   dispose() { this.horizontal?.destroy(); this.output?.destroy(); this.params?.destroy(); this.horizontal = this.output = this.params = null; this.pipelines = []; this.horizontalSource = null; }

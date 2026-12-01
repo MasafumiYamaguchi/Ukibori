@@ -37,7 +37,7 @@ const benchProps = bench ? { ...(benchDpr !== undefined && Number.isFinite(bench
 
 /**
  * ?profile=1 shows GPU pass timings (timestamp queries, where the browser
- * allows them). "presentation" covers finishing, effects and presentation.
+ * allows them). "composite" covers lighting, finishing, effects and presentation.
  */
 const profiling = query.has("profile");
 function useProfile() {

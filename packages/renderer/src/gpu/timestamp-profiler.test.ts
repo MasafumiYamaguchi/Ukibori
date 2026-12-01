@@ -192,6 +192,9 @@ describe("GpuTimestampProfiler", () => {
     const mock = mockDevice();
     const profiler = new GpuTimestampProfiler(mock.device);
     const frame = profiler.beginFrame([
+      "composite",
+      // the scheduler-only stages are not timed (phase 2-2: the composite
+      // stage replaces the presentation timing)
       "presentation",
       "upload",
       "shadow",
@@ -215,7 +218,7 @@ describe("GpuTimestampProfiler", () => {
       beginningOfPassWriteIndex: 2,
       endOfPassWriteIndex: 3,
     });
-    expect(frame.getTimestampWrites("presentation")).toEqual({
+    expect(frame.getTimestampWrites("composite")).toEqual({
       querySet: mock.querySets[0],
       beginningOfPassWriteIndex: 4,
       endOfPassWriteIndex: 5,
@@ -310,7 +313,7 @@ describe("GpuTimestampProfiler", () => {
   it("disposes unresolved frames and the profiler idempotently", async () => {
     const mock = mockDevice();
     const profiler = new GpuTimestampProfiler(mock.device);
-    const frame = profiler.beginFrame(["presentation"]);
+    const frame = profiler.beginFrame(["composite"]);
 
     profiler.dispose();
     profiler.dispose();

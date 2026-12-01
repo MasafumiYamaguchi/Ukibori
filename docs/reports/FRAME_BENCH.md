@@ -212,3 +212,65 @@ GPU 単体で 0.2〜9.8% (A · DPR 2 が最大)。上の「Run-to-run spread」�
 - メインスレッドの稼働時間は `render()` の約 2〜3 倍になった (フェーズ 0 では `render()` + 0.25〜0.5 ms)。`render()` が小さくなり、React の再レンダーやスタイル・ペイントなど
   `render()` 以外の比重が相対的に見えるようになった。
 - GPU 時間は DOM 側の変更では変わらない (A · DPR 2 で 5.2 ms、B · DPR 2 で 5.1 ms)。フェーズ 1 の GPU 目標 (4 ms) との差はフェーズ 2・3 の対象。
+
+## フェーズ 2-2 後の計測結果
+
+- 2026-12-02、commit `c1bf221` + 作業ツリー (フェーズ 2-2 = 照明・AO の適用・AA・発光の合成・ブルーム縦・床の影・表示を `CompositePass` の
+  フラグメントパスに統合)。同じ機材・条件 (Apple M4 Pro、Chrome 158、ウィンドウ付き、120 Hz、1280×800 CSS px)、`npm run bench:frame` (240 フレーム × 2 回)。
+- **段の区切りが変わった**: GPU timestamp の `lighting` と `presentation` は `composite` 1 段にまとめた (`lighting` は
+  デバッグ用の照明 compute パス `debugLightingOutputs` を使ったときだけ出る)。`composite` は AO 係数・発光の光の項・ブルーム横の
+  保持された compute (そのフレームで作り直したときだけ) と、統合パスの render pass (AA 有効時は 2 本) を含む。
+  比較の「変更前」は同じ日に同じ手順で取った `c1bf221` の値 (DPR 2 のみ) の `lighting + presentation`。
+- 計測上の注意: render pass の先頭に timestamp を置くと、全画面三角形の頂点段がどのバッファにも依存しないため、Apple の GPU では
+  直前の shadow / reconstruction の compute と重なって先に始まり、`composite` が約 4 ms 水増しされた (中身を空にしたシェーダーでも 4.4 ms)。
+  そこで段の開始 timestamp は、可視性バッファを 1 texel 読む 1 workgroup の compute パスに置いている (`CompositePass.encodeTimestampAnchor`)。
+
+#### 段別の前後比較 (操作中の中央値、ms、DPR 2)
+
+| condition | 段 | 変更前 (`c1bf221`) | フェーズ 2-2 後 | 差 |
+|---|---|---|---|---|
+| A · DPR 2 | lighting + presentation → composite | 0.26 + 0.42 = 0.68 | 0.42 | −0.26 |
+| A · DPR 2 | shadow / reconstruction | 2.05 / 2.52 | 2.06 / 2.57 | (対象外) |
+| A · DPR 2 | GPU total | 5.30 | 5.03 | −0.27 |
+| B · DPR 2 | lighting + presentation → composite | 0.28 + 1.49 = 1.77 | 1.32 | −0.45 |
+| B · DPR 2 | shadow / reconstruction | 0.78 / 2.34 | 0.79 / 2.44 | (対象外) |
+| B · DPR 2 | GPU total | 5.08 | 4.60 | −0.48 |
+
+GPU 単体 (GPU only) の composite は A 0.44 ms (変更前 0.27 + 0.42)、B 1.49 ms (変更前 0.30 + 1.55)。
+
+#### Overview (フェーズ 2-2 後。セルは中央値 / p90)
+
+| condition | render size | effective fps | render() CPU ms | main-thread busy ms/frame | GPU total ms (interactive) | GPU total ms (GPU only) | upload KB | submits |
+|---|---|---|---|---|---|---|---|---|
+| A · DPR 1 | 1120×600 | 120.5 | 0.78 / 0.95 | 1.88 / 2.18 | 2.40 / 5.06 | 4.23 / 6.00 | 0.3 | 1 |
+| A · DPR 2 | 2240×1200 | 120.5 | 0.52 / 0.87 | 1.31 / 1.95 | 5.03 / 5.14 | 5.58 / 7.08 | 0.3 | 1 |
+| B · DPR 1 | 1120×600 | 120.5 | 0.78 / 1.03 | 2.18 / 2.79 | 2.05 / 4.23 | 3.35 / 3.93 | 4.6 | 1 |
+| B · DPR 2 | 2240×1200 | 120.5 | 0.53 / 0.93 | 1.65 / 2.49 | 4.60 / 5.22 | 5.43 / 7.16 | 4.6 | 1 |
+
+#### GPU time by stage (interactive, ms, median)
+
+| condition | height | normal | shadow | reconstruction | lighting | composite | total |
+|---|---|---|---|---|---|---|---|
+| A · DPR 1 | — | — | 1.49 | 0.58 | — | 0.28 | 2.40 |
+| A · DPR 2 | — | — | 2.06 | 2.57 | — | 0.42 | 5.03 |
+| B · DPR 1 | — | — | 0.66 | 0.61 | — | 0.61 | 2.05 |
+| B · DPR 2 | — | — | 0.79 | 2.44 | — | 1.32 | 4.60 |
+
+compute dispatch は光だけのフレームで 2 (shadow、reconstruction) になった (変更前は A 5・B 8)。DPR 1 の操作中の GPU total は回ごとのばらつきが
+約 40% あり (クロックの違いと考えられる。未検証)、比較には使わない。
+
+#### テクスチャ化の計測 (B · DPR 2、120 フレーム × 1 回、操作中の composite 中央値)
+
+| 試したこと | composite ms | 採否 |
+|---|---|---|
+| 基準 (ブルーム横はストレージバッファ `array<vec4<f32>>`) | 1.38 | 採用 |
+| ブルーム横を rgba32float のストレージテクスチャに書き、縦は `textureLoad` | 1.42 | 不採用 (差なし。値は完全一致) |
+| 同 rgba16float | 1.31 | 不採用 (−0.07 ms はばらつき程度。f16 化で分かれたパスとの完全一致が崩れる) |
+| (参考) ブルームを切った B | 0.55 | — (ブルーム縦の 33 タップの読み込みが B の composite の約 0.8 ms) |
+
+### 読み取れること (事実のみ)
+
+- 照明以降の段は A で 0.68 → 0.42 ms、B で 1.77 → 1.32 ms。GPU total は A 5.30 → 5.03 ms、B 5.08 → 4.60 ms (DPR 2、操作中)。
+- 残りの 4 ms 超過分は shadow と reconstruction (A で合わせて約 4.6 ms、B で約 3.2 ms) で、フェーズ 3 の対象。
+- B の composite の大半はブルーム縦の 33 タップ (radius 8 × DPR 2)。テクスチャ化では縮まなかった。ハードウェアの線形補間で
+  隣り合うタップを 1 回の読みにまとめる手 (タップ数がほぼ半分) は、ブルームのアルゴリズム (CPU 参照実装) を変えるので今回はやっていない。

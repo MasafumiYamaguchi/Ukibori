@@ -270,6 +270,10 @@ function movedScene(offsetX = 2, offsetY = 1): Scene {
   });
 }
 
+// Phase 2-2: these tests pin the #32/#43 band dispatch of the LIGHTING
+// compute pass, which since phase 2-2 only runs on the explicit debug path
+// (`debugLightingOutputs`); the composite pass always draws the whole frame
+// (composite-pass.test.ts covers the default path).
 function setup() {
   const device = new MockFullDevice();
   const context = new MockCanvasContext(0, 0);
@@ -282,7 +286,7 @@ function setup() {
 }
 
 function render(pipeline: GpuScenePipeline, scene: Scene, extra: Record<string, unknown> = {}) {
-  return pipeline.render({
+  return pipeline.render({ debugLightingOutputs: true,
     scene,
     dpr: 1,
     shadowOptions: BOUNDED_SHADOW,
@@ -368,7 +372,7 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     expect(pipeline.getSnapshot().heightPass.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
     expect(pipeline.getSnapshot().normalPass.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
     expect(pipeline.getSnapshot().shadowPass.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
-    expect(pipeline.getSnapshot().lightingPass.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
+    expect(pipeline.getSnapshot().lightingPass!.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
     // full-frame uniforms keep the historical zeroed pad bytes (the region
     // sentinel is regionEnd == 0; yOffset is also 0)
     const uniforms = uniformWrites(device);
@@ -436,7 +440,7 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     expect(snapshotAfter.shadowPass.lastDispatch.workgroupCountX).toBe(bandWorkgroups);
     expect(snapshotAfter.reconstructionPass?.lastDispatch.workgroupCountX).toBe(haloWorkgroups);
     expect(snapshotAfter.reconstructionPass?.lastDispatch.mode).toBe(1);
-    expect(snapshotAfter.lightingPass.lastDispatch.workgroupCountX).toBe(haloWorkgroups);
+    expect(snapshotAfter.lightingPass!.lastDispatch.workgroupCountX).toBe(haloWorkgroups);
     // the dispatch CALL count is unchanged (one call per pass) but every
     // call submits the SMALLER band workgroup count, provable on the mock.
     // #53: normal/reconstruction/lighting submit the halo-expanded count.
@@ -490,7 +494,7 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     expect(snapshot.heightPass.provenance).not.toBe(firstSnapshot.heightPass.provenance);
     expect(snapshot.normalPass.provenance).toBe(snapshot.heightPass.provenance);
     expect(snapshot.shadowPass.provenance).toBe(snapshot.heightPass.provenance);
-    expect(snapshot.lightingPass.provenance).toBe(snapshot.heightPass.provenance);
+    expect(snapshot.lightingPass!.provenance).toBe(snapshot.heightPass.provenance);
     // the band matches the standalone planner on the exact same inputs
     const standalone = planPartialScene({
       prevBytes: encodeScene(tallScene(), 1).bytes,
@@ -516,7 +520,7 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     expect(stats.upload.bytesUploaded).toBeGreaterThan(0); // scene re-uploaded
     // the output buffers are the SAME GPU allocations (retention, not copies)
     const snapshot = pipeline.getSnapshot();
-    expect(snapshot.lightingPass.color.buffer).toBe(firstSnapshot.lightingPass.color.buffer);
+    expect(snapshot.lightingPass!.color.buffer).toBe(firstSnapshot.lightingPass!.color.buffer);
     expect(snapshot.heightPass.outputs.height.buffer).toBe(
       firstSnapshot.heightPass.outputs.height.buffer,
     );
@@ -644,8 +648,8 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
       materials: { matte: { baseColor: { r: 1, g: 0, b: 0 }, roughness: 0.5, metallic: 0 } },
     });
     const { pipeline } = setup();
-    pipeline.render({ scene: baseScene, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
-    const stats = pipeline.render({ scene: edited, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    pipeline.render({ debugLightingOutputs: true, scene: baseScene, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    const stats = pipeline.render({ debugLightingOutputs: true, scene: edited, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
     expect(stats.invalidation.reasons).toEqual(["scene", "material-values"]);
     expect(stats.planning.mode).toBe("full");
     expect(stats.planning.reason).toBe("material-values-change");
@@ -703,8 +707,8 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
       ],
     });
     const { pipeline } = setup();
-    pipeline.render({ scene: baseScene, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
-    const stats = pipeline.render({ scene: edited, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    pipeline.render({ debugLightingOutputs: true, scene: baseScene, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    const stats = pipeline.render({ debugLightingOutputs: true, scene: edited, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
     // material table bytes identical -> geometry-only partial eligibility
     expect(stats.invalidation.reasons).toEqual(["scene"]);
     expect(stats.invalidation.reasons).not.toContain("material-values");
@@ -770,12 +774,12 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     });
     const zeroOptions = { maxDistance: 15, stepSize: 0.5, bias: 0.5 };
     const { device, pipeline } = setup();
-    pipeline.render({ scene: zeroBase, dpr: 1, shadowOptions: zeroOptions, tileSize: 32 });
+    pipeline.render({ debugLightingOutputs: true, scene: zeroBase, dpr: 1, shadowOptions: zeroOptions, tileSize: 32 });
     const edited = createScene({
       ...zeroBase,
       surfaces: [zeroBase.surfaces[0], zeroBase.surfaces[1]],
     });
-    const stats = pipeline.render({ scene: edited, dpr: 1, shadowOptions: zeroOptions, tileSize: 32 });
+    const stats = pipeline.render({ debugLightingOutputs: true, scene: edited, dpr: 1, shadowOptions: zeroOptions, tileSize: 32 });
     expect(stats.planning.mode).toBe("partial");
     expect(stats.planning.candidateIndices).toEqual([]);
     expect(stats.planning.candidateSurfaceCount).toBe(0);
@@ -811,7 +815,7 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
   }
 
   function renderSoft(pipeline: GpuScenePipeline, scene: Scene) {
-    return pipeline.render({
+    return pipeline.render({ debugLightingOutputs: true,
       scene,
       dpr: 1,
       shadowOptions: SOFT_RECON_SHADOW,
@@ -872,7 +876,7 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
       reconstruction: { enabled: false },
     };
     const renderDisabled = (scene: Scene) =>
-      pipeline.render({ scene, dpr: 1, shadowOptions, tileSize: 32 });
+      pipeline.render({ debugLightingOutputs: true, scene, dpr: 1, shadowOptions, tileSize: 32 });
     renderDisabled(softTallScene());
     const moved = createScene({
       ...TALL_SCENE,
@@ -922,8 +926,8 @@ describe("GpuScenePipeline — half-resolution soft shadows on partial frames", 
     it(`maps the render band to low rows and expands the upsample halo (${label})`, () => {
       const { device, pipeline } = setup();
       const shadowOptions = { ...BOUNDED_SHADOW, reconstruction };
-      pipeline.render({ scene: softTallScene(), dpr: 1, shadowOptions, tileSize: 32 });
-      const stats = pipeline.render({ scene: moved(), dpr: 1, shadowOptions, tileSize: 32 });
+      pipeline.render({ debugLightingOutputs: true, scene: softTallScene(), dpr: 1, shadowOptions, tileSize: 32 });
+      const stats = pipeline.render({ debugLightingOutputs: true, scene: moved(), dpr: 1, shadowOptions, tileSize: 32 });
       expect(stats.planning.mode).toBe("partial");
       expect(stats.reconstructionActive).toBe(true);
       const snapshot = pipeline.getSnapshot();
@@ -959,8 +963,8 @@ describe("GpuScenePipeline — half-resolution soft shadows on partial frames", 
 
   it("geometry + resolution change plans full (option-change-with-scene)", () => {
     const { pipeline } = setup();
-    pipeline.render({ scene: softTallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
-    const stats = pipeline.render({
+    pipeline.render({ debugLightingOutputs: true, scene: softTallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    const stats = pipeline.render({ debugLightingOutputs: true,
       scene: moved(),
       dpr: 1,
       shadowOptions: { ...BOUNDED_SHADOW, resolution: "full" },
@@ -1000,13 +1004,13 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
 
   it("geometry + samples/radius change plans full (option-change-with-scene)", () => {
     const { pipeline } = setup();
-    pipeline.render({ scene: softTall(), dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
+    pipeline.render({ debugLightingOutputs: true, scene: softTall(), dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
     const moved = createScene({
       ...TALL_SCENE,
       light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
       surfaces: [{ ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } }, TALL_SCENE.surfaces![1]!, TALL_SCENE.surfaces![2]!],
     });
-    const stats = pipeline.render({ scene: moved, dpr: 1, shadowOptions: SOFT_OPTIONS_B, tileSize: 32 });
+    const stats = pipeline.render({ debugLightingOutputs: true, scene: moved, dpr: 1, shadowOptions: SOFT_OPTIONS_B, tileSize: 32 });
     expect(stats.invalidation.reasons).toEqual(["scene", "shadow-options", "reconstruction-options"]);
     expect(stats.planning.mode).toBe("full");
     expect(stats.planning.reason).toBe("option-change-with-scene");
@@ -1017,13 +1021,13 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
 
   it("geometry + angularRadius change plans full (<semantic>-change)", () => {
     const { pipeline } = setup();
-    pipeline.render({ scene: softTall(Math.fround(0.1)), dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
+    pipeline.render({ debugLightingOutputs: true, scene: softTall(Math.fround(0.1)), dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
     const moved = createScene({
       ...TALL_SCENE,
       light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
       surfaces: [{ ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } }, TALL_SCENE.surfaces![1]!, TALL_SCENE.surfaces![2]!],
     });
-    const stats = pipeline.render({ scene: moved, dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
+    const stats = pipeline.render({ debugLightingOutputs: true, scene: moved, dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
     expect(stats.invalidation.reasons).toContain("scene");
     expect(stats.invalidation.reasons).toContain("light-angular-radius");
     expect(stats.planning.mode).toBe("full");
@@ -1032,7 +1036,7 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
 
   it("geometry + reconstruction disabled plans full (no stale reconstructed field outside the band)", () => {
     const { pipeline } = setup();
-    pipeline.render({ scene: softTall(), dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
+    pipeline.render({ debugLightingOutputs: true, scene: softTall(), dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
     const moved = createScene({
       ...TALL_SCENE,
       light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
@@ -1044,7 +1048,7 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
       resolution: "full" as const,
       reconstruction: { enabled: false },
     };
-    const stats = pipeline.render({ scene: moved, dpr: 1, shadowOptions: disabledOpts, tileSize: 32 });
+    const stats = pipeline.render({ debugLightingOutputs: true, scene: moved, dpr: 1, shadowOptions: disabledOpts, tileSize: 32 });
     expect(stats.invalidation.reasons).toContain("scene");
     expect(stats.invalidation.reasons).toContain("reconstruction-options");
     expect(stats.planning.mode).toBe("full");
@@ -1058,13 +1062,13 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
     // soft -> hard (angularRadius 0)
     {
       const { pipeline } = setup();
-      pipeline.render({ scene: softTall(), dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
+      pipeline.render({ debugLightingOutputs: true, scene: softTall(), dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
       const moved = createScene({
         ...TALL_SCENE,
         light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: 0 },
         surfaces: [{ ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } }, TALL_SCENE.surfaces![1]!, TALL_SCENE.surfaces![2]!],
       });
-      const stats = pipeline.render({ scene: moved, dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
+      const stats = pipeline.render({ debugLightingOutputs: true, scene: moved, dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
       expect(stats.invalidation.reasons).toContain("scene");
       expect(stats.invalidation.reasons).toContain("light-angular-radius");
       expect(stats.planning.mode).toBe("full");
@@ -1076,13 +1080,13 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
     {
       const { pipeline } = setup();
       const hardOpts = { ...BOUNDED_SHADOW, samples: 1 as const, reconstruction: { enabled: true, radius: 2 } };
-      pipeline.render({ scene: tallScene(), dpr: 1, shadowOptions: hardOpts, tileSize: 32 });
+      pipeline.render({ debugLightingOutputs: true, scene: tallScene(), dpr: 1, shadowOptions: hardOpts, tileSize: 32 });
       const moved = createScene({
         ...TALL_SCENE,
         light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
         surfaces: [{ ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } }, TALL_SCENE.surfaces![1]!, TALL_SCENE.surfaces![2]!],
       });
-      const stats = pipeline.render({ scene: moved, dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
+      const stats = pipeline.render({ debugLightingOutputs: true, scene: moved, dpr: 1, shadowOptions: SOFT_OPTIONS_A, tileSize: 32 });
       expect(stats.invalidation.reasons).toContain("scene");
       expect(stats.invalidation.reasons).toContain("shadow-options");
       expect(stats.planning.mode).toBe("full");
@@ -1099,13 +1103,13 @@ describe("GpuScenePipeline — #45 geometry + light-color is NEVER partial", () 
   // with the new color and leave the retained region in the old one.
   it("plans full for geometry + light-color and retains light-color-only updates", () => {
     const { pipeline } = setup();
-    pipeline.render({ scene: tallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    pipeline.render({ debugLightingOutputs: true, scene: tallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
     // pure light-color change: retained lighting/presentation update only
     const colored = createScene({
       ...TALL_SCENE,
       light: { ...TALL_SCENE.light, color: { r: 1, g: 0, b: 0 } },
     });
-    const colorOnly = pipeline.render({ scene: colored, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    const colorOnly = pipeline.render({ debugLightingOutputs: true, scene: colored, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
     expect(colorOnly.invalidation.reasons).toEqual(["light-color"]);
     expect(colorOnly.invalidation.executed).toEqual(["upload", "lighting", "presentation"]);
     expect(colorOnly.invalidation.skipped).toEqual(["height", "normal", "shadow", "reconstruction"]);
@@ -1119,8 +1123,8 @@ describe("GpuScenePipeline — #45 geometry + light-color is NEVER partial", () 
       surfaces: [{ ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } }, TALL_SCENE.surfaces![1]!, TALL_SCENE.surfaces![2]!],
     });
     const fresh = setup();
-    fresh.pipeline.render({ scene: tallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
-    const combined = fresh.pipeline.render({ scene: moved, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    fresh.pipeline.render({ debugLightingOutputs: true, scene: tallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    const combined = fresh.pipeline.render({ debugLightingOutputs: true, scene: moved, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
     expect(combined.invalidation.reasons).toEqual(["scene", "light-color"]);
     expect(combined.planning.mode).toBe("full");
     expect(combined.planning.reason).toBe("light-color-change");
@@ -1132,8 +1136,8 @@ describe("GpuScenePipeline — #45 geometry + light-color is NEVER partial", () 
       ...TALL_SCENE,
       light: { ...TALL_SCENE.light, color: { r: 1, g: 0, b: 0 } },
     });
-    pipeline.render({ scene: colored, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
-    const stats = pipeline.render({ scene: tallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    pipeline.render({ debugLightingOutputs: true, scene: colored, dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
+    const stats = pipeline.render({ debugLightingOutputs: true, scene: tallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
     expect(stats.invalidation.reasons).toEqual(["light-color"]);
     expect(stats.invalidation.executed).toEqual(["upload", "lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["height", "normal", "shadow", "reconstruction"]);

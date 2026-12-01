@@ -99,23 +99,10 @@ export class EmissiveEffectsPass {
       this.params = this.device.createBuffer({ size: PARAMS_BYTE_LENGTH, usage: 72 });
       newAllocations++;
     }
-    if (!this.lightPipeline || !this.applyPipeline) {
-      const create = (code: string, storage: number) => {
-        const layout = this.device.createBindGroupLayout({ entries: [...Array.from({ length: storage }, (_, binding) => ({ binding, visibility: 4, buffer: { type: binding === storage - 1 ? 'storage' as const : 'read-only-storage' as const } })), { binding: storage, visibility: 4, buffer: { type: 'uniform' } }] });
-        const pipeline = this.device.createComputePipeline({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module: this.device.createShaderModule({ code }), entryPoint: 'main' } });
-        return { layout, pipeline };
-      };
-      const light = create(EMISSIVE_LIGHT_TERM_WGSL, 6), apply = create(EMISSIVE_APPLY_WGSL, 7);
-      this.lightLayout = light.layout; this.lightPipeline = light.pipeline;
-      this.applyLayout = apply.layout; this.applyPipeline = apply.pipeline;
-    }
-    const v = new DataView(this.paramBytes.buffer);
-    [width, height, options.quality, materialCount].forEach((n, i) => v.setUint32(i * 4, n, true));
-    [dpr, Math.min(65504, exposure), options.lightIntensity, options.lightRadius, options.bloomIntensity, options.bloomRadius, options.threshold, Math.round(shadowAlpha * 255) / 255, ...shadowColor.map(n => n / 255), 0].forEach((n, i) => v.setFloat32(16 + i * 4, n, true));
-    const plane = sanitizeBasePlane(basePlane);
-    [plane?.baseColor.r ?? 0, plane?.baseColor.g ?? 0, plane?.baseColor.b ?? 0, plane ? 1 : 0].forEach((n, i) => v.setFloat32(64 + i * 4, n, true));
+    if (!this.lightPipeline || !this.applyPipeline) this.createPipelines();
+    this.packParams(width, height, materialCount, dpr, exposure, options, shadowColor, shadowAlpha, basePlane);
     this.bloomParamBytes.set(this.paramBytes);
-    v.setFloat32(32, 0, true); // Gaussian bloom runs after illumination.
+    new DataView(this.paramBytes.buffer).setFloat32(32, 0, true); // Gaussian bloom runs after illumination.
     this.device.queue.writeBuffer(this.params, 0, this.paramBytes);
 
     // The light term reads owners, material ids, heights, normals and the
@@ -133,7 +120,7 @@ export class EmissiveEffectsPass {
     if (recomputeLight) {
       const group = this.lightGroup.get(this.device, { layout: this.lightLayout!, entries: [...lightInputs, this.lightTerm, this.params].map((buffer, binding) => ({ binding, resource: { buffer } })) });
       const pass = encoder.beginComputePass(timestampWrites ? { timestampWrites: { querySet: timestampWrites.querySet, beginningOfPassWriteIndex: timestampWrites.beginningOfPassWriteIndex } } : undefined);
-      pass.setPipeline(this.lightPipeline);
+      pass.setPipeline(this.lightPipeline!);
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(groups.x, groups.y);
       pass.end();
@@ -144,7 +131,7 @@ export class EmissiveEffectsPass {
       ? (timestampWrites.endOfPassWriteIndex === undefined ? undefined : { querySet: timestampWrites.querySet, endOfPassWriteIndex: timestampWrites.endOfPassWriteIndex })
       : timestampWrites;
     const pass = encoder.beginComputePass(applyTimestamps ? { timestampWrites: applyTimestamps } : undefined);
-    pass.setPipeline(this.applyPipeline);
+    pass.setPipeline(this.applyPipeline!);
     pass.setBindGroup(0, applyGroup);
     pass.dispatchWorkgroups(groups.x, groups.y);
     pass.end();
@@ -166,6 +153,111 @@ export class EmissiveEffectsPass {
     }
     return { buffer: this.output, newAllocations, byteLength: bytes, dispatches, submissions, lightTermRecomputed: recomputeLight, bloomHorizontalRecomputed: false };
   }
+  /**
+   * Phase 2-2: compute (or keep) ONLY the retained geometry-only terms — the
+   * emitter light term (three f32 per texel) and, when bloom is on, the
+   * bloom horizontal pass (vec4<f32> per texel). The composite pass then
+   * performs the per-frame apply and the bloom vertical gather itself, so no
+   * per-frame color buffer is written here. `inputs` are
+   * `[objectId, materialId, height, normal, materials]`. The retention rules
+   * are those of `dispatch` (keys + bound buffers + allocations).
+   * `timestampWrites` (beginning only) goes on the first pass that runs.
+   */
+  prepareRetained(inputs: readonly GpuBufferLike[], width: number, height: number, materialCount: number, dpr: number, exposure: number, options: EffectiveEmissiveEffects, timestampWrites?: GpuTimestampWritesLike, basePlane?: BasePlaneOptions, retention?: EmissiveEffectsRetention): {
+    lightTerm: GpuBufferLike;
+    lightTermByteLength: number;
+    bloomHorizontal: GpuBufferLike | null;
+    bloomHorizontalByteLength: number;
+    newAllocations: number;
+    dispatches: number;
+    submissions: number;
+    lightTermRecomputed: boolean;
+    bloomHorizontalRecomputed: boolean;
+  } {
+    const bytes = width * height * 4, limits = this.device.limits;
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 || !Number.isFinite(dpr) || dpr <= 0) throw new RangeError('invalid emissive extent or dpr');
+    const lightBytes = width * height * LIGHT_TERM_BYTES_PER_TEXEL;
+    if (!Number.isSafeInteger(lightBytes) || lightBytes > limits.maxStorageBufferBindingSize || lightBytes > (limits.maxBufferSize ?? Infinity))
+      throw new Error('emissive light term exceeds device limits');
+    if (Math.ceil(width / 8) > (limits.maxComputeWorkgroupsPerDimension ?? 65535) || Math.ceil(height / 8) > (limits.maxComputeWorkgroupsPerDimension ?? 65535))
+      throw new Error('emissive dispatch exceeds device limits');
+    const required = [bytes, bytes, bytes, bytes * 3, Math.max(4, materialCount * 64)];
+    if (inputs.length !== 5 || inputs.some((buffer, i) => buffer.size < required[i])) throw new RangeError('invalid emissive input buffer');
+    const bloom = options.bloomIntensity > 0 && options.bloomRadius > 0;
+    if (bloom && (bytes * 4 > limits.maxStorageBufferBindingSize || bytes * 4 > (limits.maxBufferSize ?? Infinity))) throw new RangeError('bloom intermediate exceeds device limits');
+    const recorder = retention?.recorder;
+    let newAllocations = 0;
+    if (!this.lightTerm || this.lightTerm.size < lightBytes) {
+      this.lightTerm?.destroy();
+      this.lightTerm = this.device.createBuffer({ size: lightBytes, usage: 128 });
+      this.lightTermSource = null;
+      newAllocations++;
+    }
+    if (!this.params) {
+      this.params = this.device.createBuffer({ size: PARAMS_BYTE_LENGTH, usage: 72 });
+      newAllocations++;
+    }
+    if (!this.lightPipeline) this.createPipelines();
+    // Identical params packing to `dispatch` (the shadow fields are unused
+    // by the light-term and bloom-horizontal kernels).
+    this.packParams(width, height, materialCount, dpr, exposure, options, [0, 0, 0], 0, basePlane);
+    this.bloomParamBytes.set(this.paramBytes);
+    new DataView(this.paramBytes.buffer).setFloat32(32, 0, true); // as in `dispatch`
+    const lightKey = retention?.lightTermKey;
+    const retained = this.lightTermSource;
+    const lightInputs = inputs;
+    const recomputeLight = lightKey === undefined || retained === null || retained.key !== lightKey ||
+      retained.target !== this.lightTerm || retained.inputs.some((buffer, i) => buffer !== lightInputs[i]);
+    let dispatches = 0, submissions = 0;
+    let pendingBegin = timestampWrites;
+    if (recomputeLight) {
+      this.lightTermSource = null;
+      this.device.queue.writeBuffer(this.params!, 0, this.paramBytes);
+      const encoder = stageEncoder(this.device, recorder, 'ukibori-emissive-light-term');
+      const group = this.lightGroup.get(this.device, { layout: this.lightLayout!, entries: [...lightInputs, this.lightTerm, this.params].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+      const pass = encoder.beginComputePass(pendingBegin ? { timestampWrites: pendingBegin } : undefined);
+      pendingBegin = undefined;
+      pass.setPipeline(this.lightPipeline!);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+      pass.end();
+      dispatches++;
+      submissions += endStage(this.device, recorder, encoder, false);
+      if (lightKey !== undefined) this.lightTermSource = { key: lightKey, inputs: lightInputs, target: this.lightTerm };
+    }
+    let bloomHorizontal: GpuBufferLike | null = null, bloomHorizontalRecomputed = false;
+    if (bloom) {
+      const result = this.bloom.horizontalOnly(inputs[1], inputs[4], width, height, this.bloomParamBytes, retention?.bloomKey, recorder, pendingBegin);
+      if (result.dispatches > 0) pendingBegin = undefined;
+      bloomHorizontal = result.buffer;
+      bloomHorizontalRecomputed = result.horizontalRecomputed;
+      newAllocations += result.newAllocations;
+      dispatches += result.dispatches;
+      submissions += result.submissions;
+    }
+    return { lightTerm: this.lightTerm, lightTermByteLength: lightBytes, bloomHorizontal, bloomHorizontalByteLength: bytes * 4,
+      newAllocations, dispatches, submissions, lightTermRecomputed: recomputeLight, bloomHorizontalRecomputed };
+  }
+
+  private createPipelines(): void {
+    const create = (code: string, storage: number) => {
+      const layout = this.device.createBindGroupLayout({ entries: [...Array.from({ length: storage }, (_, binding) => ({ binding, visibility: 4, buffer: { type: binding === storage - 1 ? 'storage' as const : 'read-only-storage' as const } })), { binding: storage, visibility: 4, buffer: { type: 'uniform' } }] });
+      const pipeline = this.device.createComputePipeline({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module: this.device.createShaderModule({ code }), entryPoint: 'main' } });
+      return { layout, pipeline };
+    };
+    const light = create(EMISSIVE_LIGHT_TERM_WGSL, 6), apply = create(EMISSIVE_APPLY_WGSL, 7);
+    this.lightLayout = light.layout; this.lightPipeline = light.pipeline;
+    this.applyLayout = apply.layout; this.applyPipeline = apply.pipeline;
+  }
+
+  private packParams(width: number, height: number, materialCount: number, dpr: number, exposure: number, options: EffectiveEmissiveEffects, shadowColor: readonly number[], shadowAlpha: number, basePlane?: BasePlaneOptions): void {
+    const v = new DataView(this.paramBytes.buffer);
+    [width, height, options.quality, materialCount].forEach((n, i) => v.setUint32(i * 4, n, true));
+    [dpr, Math.min(65504, exposure), options.lightIntensity, options.lightRadius, options.bloomIntensity, options.bloomRadius, options.threshold, Math.round(shadowAlpha * 255) / 255, ...shadowColor.map(n => n / 255), 0].forEach((n, i) => v.setFloat32(16 + i * 4, n, true));
+    const plane = sanitizeBasePlane(basePlane);
+    [plane?.baseColor.r ?? 0, plane?.baseColor.g ?? 0, plane?.baseColor.b ?? 0, plane ? 1 : 0].forEach((n, i) => v.setFloat32(64 + i * 4, n, true));
+  }
+
   /** Forget every retained intermediate (the next dispatch recomputes it). */
   discardRetained(): void { this.lightTermSource = null; this.bloom.discardRetained(); }
   dispose() {

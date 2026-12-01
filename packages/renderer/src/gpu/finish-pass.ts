@@ -44,7 +44,7 @@ export class FinishPass {
    * `recorder` encodes into the frame's shared encoder instead of submitting
    * one encoder per stage.
    */
-  dispatch(color: GpuBufferLike, height: GpuBufferLike, width: number, rows: number, dpr: number, finish: EffectiveFinish, heightChanged: boolean, timestampWrites?: GpuTimestampWritesLike, recorder?: GpuFrameRecorder): {
+  dispatch(color: GpuBufferLike, height: GpuBufferLike, width: number, rows: number, dpr: number, finish: EffectiveFinish, heightChanged: boolean, timestampWrites?: GpuTimestampWritesLike, recorder?: GpuFrameRecorder, factorOnly = false): {
     buffer: GpuBufferLike;
     byteLength: number;
     newAllocations: number;
@@ -110,10 +110,12 @@ export class FinishPass {
         this.factorHeight = height;
         occlusionRecomputed = true;
       }
-      this.apply ??= this.createStage(FINISH_AO_APPLY_WGSL, 2);
-      this.occluded = ensure(this.occluded);
-      run(this.apply, [current, this.factor!, this.occluded]);
-      current = this.occluded;
+      if (!factorOnly) {
+        this.apply ??= this.createStage(FINISH_AO_APPLY_WGSL, 2);
+        this.occluded = ensure(this.occluded);
+        run(this.apply, [current, this.factor!, this.occluded]);
+        current = this.occluded;
+      }
     }
     if (finish.antialias) {
       this.aa ??= this.createStage(FINISH_AA_WGSL, 1);
@@ -122,6 +124,29 @@ export class FinishPass {
       current = this.smoothed;
     }
     return { buffer: current, byteLength: bytes, newAllocations, dispatches, submissions, occlusionRecomputed };
+  }
+
+  /**
+   * Phase 2-2: compute (or keep) ONLY the retained occlusion factor field —
+   * the composite pass applies it per pixel instead of the color-to-color
+   * apply kernel. Returns the factor buffer (one f32 per texel, 1 = open),
+   * or null when occlusion is off. Same retention rule as `dispatch`.
+   * `timestampWrites` is attached to the factor pass when it runs.
+   */
+  occlusionFactor(height: GpuBufferLike, width: number, rows: number, dpr: number, finish: EffectiveFinish, heightChanged: boolean, timestampWrites?: GpuTimestampWritesLike, recorder?: GpuFrameRecorder): {
+    buffer: GpuBufferLike | null;
+    byteLength: number;
+    newAllocations: number;
+    dispatches: number;
+    submissions: number;
+    occlusionRecomputed: boolean;
+  } {
+    const bytes = width * rows * 4;
+    if (finish.aoIntensity <= 0) {
+      return { buffer: null, byteLength: bytes, newAllocations: 0, dispatches: 0, submissions: 0, occlusionRecomputed: false };
+    }
+    const result = this.dispatch(height, height, width, rows, dpr, { ...finish, antialias: false }, heightChanged, timestampWrites, recorder, true);
+    return { buffer: this.factor, byteLength: bytes, newAllocations: result.newAllocations, dispatches: result.dispatches, submissions: result.submissions, occlusionRecomputed: result.occlusionRecomputed };
   }
 
   /** `inputs` read-only storage buffers, then one output, then the uniform. */

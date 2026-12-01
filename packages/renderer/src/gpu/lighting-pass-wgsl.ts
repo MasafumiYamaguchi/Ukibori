@@ -119,24 +119,13 @@ export const LIGHTING_PARAMS_BYTE_LENGTH = 48;
 /** Logical output bytes per render texel (diffuse/specular/color all 4). */
 export const LIGHTING_OUTPUT_BYTES_PER_TEXEL = 4;
 
-export const LIGHTING_PASS_WGSL = /* wgsl */ `
-${WGSL_SCENE_BASE}
-// #28 lighting pass params (48 bytes, align 16; offsets pinned by
-// lighting-pass.ts)
-struct LightingPassParams {
-  ambient: f32,          //  0 effective ambient fill in [0, 1] (default 0.08)
-  workgroupSize: u32,    //  4 documented dispatch workgroup size
-  yOffset: u32,          //  8 #32 region dispatch texel offset (0 = full frame)
-  regionEnd: u32,        // 12 #32 exclusive texel end of the dispatched region
-                         //    (0 = full-frame sentinel — a band may start at
-                         //    y0 = 0, so the region is signaled by regionEnd
-                         //    alone; the shader guards regionEnd != 0 &&
-                         //    g >= regionEnd)
-  basePlane: vec4<f32>,  // 16 linear albedo RGB, w = physical receiver enabled
-  pointLight: vec4<f32>, // 32 light position in scene units, w = enabled
-}                        // size 48, align 16
-
-const LIGHTING_WORKGROUP_SIZE: u32 = ${LIGHTING_WORKGROUP_SIZE}u;
+/**
+ * The per-texel #28 shading (constants, BRDF helpers and `shadeTexel`), shared
+ * by the compute lighting pass and the composite fragment pass. It reads the
+ * module-scope names `params` (ambient, basePlane, pointLight), `sceneHeader`,
+ * `materials`, `materialId`, `inNormal` and `inVisibility`.
+ */
+export const LIGHTING_SHADE_WGSL = /* wgsl */ `
 const NO_OWNER: u32 = 0xffffffffu;
 // Largest finite f32: the saturation bound of the #22 overflow-safe
 // add/multiply (mirrors saturatingAdd / saturatingMulF32 in math.ts; the
@@ -147,23 +136,6 @@ const PI: f32 = 3.141592653589793;
 const GGX_ALPHA_EPS: f32 = 1e-4;
 // The #16 GGX denominator floor (same value as brdf.ts dGgx).
 const GGX_DENOM_EPS: f32 = 1e-7;
-
-@group(0) @binding(0) var<uniform> params: LightingPassParams;
-// The exact uploaded scene header (read-only storage, never copied).
-@group(0) @binding(1) var<storage, read> sceneHeader: SceneHeader;
-// The exact uploaded ABI material table (read-only; empty logical tables
-// bind the one-record ABI floor and are never read here).
-@group(0) @binding(2) var<storage, read> materials: array<MaterialRecord>;
-// #25 material-id field (u32 ABI material index or NO_OWNER).
-@group(0) @binding(3) var<storage, read> materialId: array<u32>;
-// #26 tightly packed f32 xyz normal triple per texel (12-byte stride).
-@group(0) @binding(4) var<storage, read> inNormal: array<f32>;
-// #27 f32 visibility field (read-only storage, bound DIRECTLY).
-@group(0) @binding(5) var<storage, read> inVisibility: array<f32>;
-// Tightly packed row-major outputs (4 logical bytes per texel).
-@group(0) @binding(6) var<storage, read_write> outDiffuse: array<f32>;
-@group(0) @binding(7) var<storage, read_write> outSpecular: array<f32>;
-@group(0) @binding(8) var<storage, read_write> outColor: array<u32>;
 
 // Overflow-safe saturated add: finite non-negative inputs yield a finite
 // result <= F32_MAX (a sum that would overflow to +Infinity saturates).
@@ -311,25 +283,19 @@ fn packRgba(r: u32, g: u32, b: u32) -> u32 {
   return r | (g << 8u) | (b << 16u) | 0xff000000u;
 }
 
-@compute @workgroup_size(LIGHTING_WORKGROUP_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  // #32 region dispatch: yOffset (0 on a full frame) shifts the 1D texel
-  // index into the dispatched band. The first guard is the historical
-  // full-frame bound; the second uses regionEnd (0 = full-frame sentinel; a
-  // band may legitimately start at y0 = 0, so the region is signaled by
-  // regionEnd alone) to stop the tail workgroup's padded invocations, which
-  // lie inside the buffer but past the band end, so they can never write a
-  // retained texel outside the band.
-  let g = gid.x + params.yOffset;
+// One texel of the #28 lighting stage: the packed sRGB RGBA8 color plus the
+// two debug values. Shared VERBATIM by the compute lighting pass (below) and
+// the phase 2-2 composite fragment pass (composite-pass-wgsl.ts), which
+// declare the same module-scope names (params.ambient/basePlane/pointLight,
+// sceneHeader, materials, materialId, inNormal, inVisibility).
+struct LitTexel {
+  packed: u32,
+  cosine: f32,
+  specular: f32,
+}
+
+fn shadeTexel(g: u32) -> LitTexel {
   let width = sceneHeader.renderWidth;
-  let height = sceneHeader.renderHeight;
-  let texelCount = width * height;
-  if (g >= texelCount) {
-    return; // in-shader bounds guard
-  }
-  if (params.regionEnd != 0u && g >= params.regionEnd) {
-    return; // #32 region-bound guard (padding-safe; never active on a full frame)
-  }
   // #26 tightly packed f32 xyz normal triple at indices [g*3, g*3+1, g*3+2].
   let o = g * 3u;
   let flatFloor = params.basePlane.w != 0.0 && materialId[g] == NO_OWNER;
@@ -356,8 +322,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let cosine = max(nx * lx + ny * ly + nz * lz, 0.0);
   let nDotV = max(nz, 0.0);
-  // Debug output: raw max(N dot L, 0) (#28 contract).
-  outDiffuse[g] = cosine;
 
   let owner = materialId[g];
   let m = materialFor(owner);
@@ -385,7 +349,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Lambert diffuse with 1/PI; metals have no diffuse term (1 - metallic).
     brdfDiffuse = (base * (vec3<f32>(1.0) - f) * (1.0 - m.metallic)) / PI;
   }
-  outSpecular[g] = specularOutput(brdfSpecular, cosine, vis);
 
   // Direct contribution scaled by the #45 directional-light color (linear
   // RGB per channel), light intensity and visibility only. Validated
@@ -438,25 +401,109 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let exposedR = satMul(linear.r, exposure);
   let exposedG = satMul(linear.g, exposure);
   let exposedB = satMul(linear.b, exposure);
-  outColor[g] = packRgba(
-    srgbEncodeChannel(exposedR),
-    srgbEncodeChannel(exposedG),
-    srgbEncodeChannel(exposedB),
+  // Debug outputs mirror the CPU meanings: diffuse = raw max(N dot L, 0)
+  // (#28 contract), specular = specularOutput (see above).
+  return LitTexel(
+    packRgba(
+      srgbEncodeChannel(exposedR),
+      srgbEncodeChannel(exposedG),
+      srgbEncodeChannel(exposedB),
+    ),
+    cosine,
+    specularOutput(brdfSpecular, cosine, vis),
   );
 }
 `;
 
-/** Optional R3 shader: same bindings and dispatch count as the default pass. */
-export const LIGHTING_GRAIN_PASS_WGSL = LIGHTING_PASS_WGSL
-  .replace("materials: array<MaterialRecord>", "materials: array<ShadingRecord>")
-  .replace("owner < sceneHeader.materialCount", "owner < sceneHeader.surfaceCount")
-  .replace("return materials[owner];", "return materials[owner].material;")
-  .replace("  let m = materialFor(owner);", `  var m = materialFor(owner);
+export const LIGHTING_PASS_WGSL = /* wgsl */ `
+${WGSL_SCENE_BASE}
+// #28 lighting pass params (48 bytes, align 16; offsets pinned by
+// lighting-pass.ts)
+struct LightingPassParams {
+  ambient: f32,          //  0 effective ambient fill in [0, 1] (default 0.08)
+  workgroupSize: u32,    //  4 documented dispatch workgroup size
+  yOffset: u32,          //  8 #32 region dispatch texel offset (0 = full frame)
+  regionEnd: u32,        // 12 #32 exclusive texel end of the dispatched region
+                         //    (0 = full-frame sentinel — a band may start at
+                         //    y0 = 0, so the region is signaled by regionEnd
+                         //    alone; the shader guards regionEnd != 0 &&
+                         //    g >= regionEnd)
+  basePlane: vec4<f32>,  // 16 linear albedo RGB, w = physical receiver enabled
+  pointLight: vec4<f32>, // 32 light position in scene units, w = enabled
+}                        // size 48, align 16
+
+const LIGHTING_WORKGROUP_SIZE: u32 = ${LIGHTING_WORKGROUP_SIZE}u;
+
+@group(0) @binding(0) var<uniform> params: LightingPassParams;
+// The exact uploaded scene header (read-only storage, never copied).
+@group(0) @binding(1) var<storage, read> sceneHeader: SceneHeader;
+// The exact uploaded ABI material table (read-only; empty logical tables
+// bind the one-record ABI floor and are never read here).
+@group(0) @binding(2) var<storage, read> materials: array<MaterialRecord>;
+// #25 material-id field (u32 ABI material index or NO_OWNER).
+@group(0) @binding(3) var<storage, read> materialId: array<u32>;
+// #26 tightly packed f32 xyz normal triple per texel (12-byte stride).
+@group(0) @binding(4) var<storage, read> inNormal: array<f32>;
+// #27 f32 visibility field (read-only storage, bound DIRECTLY).
+@group(0) @binding(5) var<storage, read> inVisibility: array<f32>;
+// Tightly packed row-major outputs (4 logical bytes per texel).
+@group(0) @binding(6) var<storage, read_write> outDiffuse: array<f32>;
+@group(0) @binding(7) var<storage, read_write> outSpecular: array<f32>;
+@group(0) @binding(8) var<storage, read_write> outColor: array<u32>;
+
+${LIGHTING_SHADE_WGSL}
+@compute @workgroup_size(LIGHTING_WORKGROUP_SIZE)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  // #32 region dispatch: yOffset (0 on a full frame) shifts the 1D texel
+  // index into the dispatched band. The first guard is the historical
+  // full-frame bound; the second uses regionEnd (0 = full-frame sentinel; a
+  // band may legitimately start at y0 = 0, so the region is signaled by
+  // regionEnd alone) to stop the tail workgroup's padded invocations, which
+  // lie inside the buffer but past the band end, so they can never write a
+  // retained texel outside the band.
+  let g = gid.x + params.yOffset;
+  let width = sceneHeader.renderWidth;
+  let height = sceneHeader.renderHeight;
+  let texelCount = width * height;
+  if (g >= texelCount) {
+    return; // in-shader bounds guard
+  }
+  if (params.regionEnd != 0u && g >= params.regionEnd) {
+    return; // #32 region-bound guard (padding-safe; never active on a full frame)
+  }
+  let lit = shadeTexel(g);
+  // Debug output: raw max(N dot L, 0) (#28 contract).
+  outDiffuse[g] = lit.cosine;
+  outSpecular[g] = lit.specular;
+  outColor[g] = lit.packed;
+}
+`;
+
+/**
+ * R3 grain transform of a source that contains `LIGHTING_SHADE_WGSL` (and,
+ * for a full module, the `materials` binding declaration): the material
+ * table becomes the per-surface `ShadingRecord` table indexed by objectId
+ * and the roughness is perturbed by the grain noise. Shared by the compute
+ * lighting pass and the composite pass. `GRAIN_WGSL` is NOT appended.
+ */
+export function withLightingGrain(source: string): string {
+  const out = source
+    .replace("materials: array<MaterialRecord>", "materials: array<ShadingRecord>")
+    .replace("owner < sceneHeader.materialCount", "owner < sceneHeader.surfaceCount")
+    .replace("return materials[owner];", "return materials[owner].material;")
+    .replace("  let m = materialFor(owner);", `  var m = materialFor(owner);
   if (owner < sceneHeader.surfaceCount && m.grainStrength > 0.0) {
     let pos = vec2<f32>(texelCenterToLogical(g % width, sceneHeader.dpr), texelCenterToLogical(g / width, sceneHeader.dpr));
     m.roughness = grainRoughness(m, pos - materials[owner].origin.xy, sceneHeader.dpr);
-  }`)
-  + GRAIN_WGSL;
+  }`);
+  if (!out.includes("materials[owner].origin")) {
+    throw new Error("lighting shader no longer contains the grain injection point");
+  }
+  return out;
+}
+
+/** Optional R3 shader: same bindings and dispatch count as the default pass. */
+export const LIGHTING_GRAIN_PASS_WGSL = withLightingGrain(LIGHTING_PASS_WGSL) + GRAIN_WGSL;
 
 /**
  * Production variant of a lighting shader: identical to `source` except the
@@ -467,8 +514,8 @@ export const LIGHTING_GRAIN_PASS_WGSL = LIGHTING_PASS_WGSL
  * longer contains the debug writes (keeps the variant honest).
  */
 export function withoutLightingDebugOutputs(source: string): string {
-  const diffuseWrite = "  outDiffuse[g] = cosine;\n";
-  const specularWrite = "  outSpecular[g] = specularOutput(brdfSpecular, cosine, vis);\n";
+  const diffuseWrite = "  outDiffuse[g] = lit.cosine;\n";
+  const specularWrite = "  outSpecular[g] = lit.specular;\n";
   if (!source.includes(diffuseWrite) || !source.includes(specularWrite)) {
     throw new Error("lighting shader no longer contains the debug output writes");
   }

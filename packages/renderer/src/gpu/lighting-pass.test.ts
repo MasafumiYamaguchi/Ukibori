@@ -1125,8 +1125,11 @@ describe("LightingPass shader — #16 BRDF formulas pinned in WGSL", () => {
 
   it("pins Lambert 1/PI, metals with no diffuse, and the debug outputs", () => {
     expect(LIGHTING_PASS_WGSL).toContain("brdfDiffuse = (base * (vec3<f32>(1.0) - f) * (1.0 - m.metallic)) / PI;");
-    expect(LIGHTING_PASS_WGSL).toContain("outDiffuse[g] = cosine;");
-    expect(LIGHTING_PASS_WGSL).toContain("outSpecular[g] = specularOutput(brdfSpecular, cosine, vis);");
+    // phase 2-2: the per-texel shading is the shared `shadeTexel` (also
+    // used by the composite pass); the compute pass stores its debug values
+    expect(LIGHTING_PASS_WGSL).toContain("outDiffuse[g] = lit.cosine;");
+    expect(LIGHTING_PASS_WGSL).toContain("outSpecular[g] = lit.specular;");
+    expect(LIGHTING_PASS_WGSL).toContain("specularOutput(brdfSpecular, cosine, vis),");
     expect(LIGHTING_PASS_WGSL).toContain("return min(luminance(specular) * cosine * vis, 1.0);");
   });
 

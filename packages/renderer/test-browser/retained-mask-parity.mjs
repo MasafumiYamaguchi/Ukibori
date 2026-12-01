@@ -37,15 +37,15 @@ export async function runRetainedMaskParity(api, device) {
   device.pushErrorScope('validation');
   try {
     for (const dpr of [0.75, 1, 1.5, 2]) {
-      pipeline.render({ scene: make(), dpr });
+      pipeline.render({ debugLightingOutputs: true, scene: make(), dpr });
       for (const p of [0.125, 0.375, 0.625, 0.875, 1, 0]) {
-        const scene = make(p), frame = pipeline.render({ scene, dpr });
+        const scene = make(p), frame = pipeline.render({ debugLightingOutputs: true, scene, dpr });
         check(frame.height.maskSdfPasses === 0, 'R1 elevation re-ran SDF');
         const retained = await fields();
         const expected = oracle.cpuOracle(scene, dpr);
         compare(retained.height, expected.height, FIELD_POLICY.height.abs, 'CPU height');
         compare(retained.owners, expected.objectId, 0, 'CPU owners');
-        const full = pipeline.render({ scene, dpr, debugForceFull: true });
+        const full = pipeline.render({ debugLightingOutputs: true, scene, dpr, debugForceFull: true });
         check(full.height.maskSdfPasses === 1, 'forced full did not regenerate SDF');
         const rebuilt = await fields();
         for (const key of Object.keys(retained)) compare(retained[key], rebuilt[key], 0, `R1 forced-full ${key}`);
@@ -58,12 +58,12 @@ export async function runRetainedMaskParity(api, device) {
       for (const surfaces of [[original.surfaces[0], glyph, second], [original.surfaces[0], second, glyph],
         [original.surfaces[0], large], [original.surfaces[0], floating], [original.surfaces[0]], original.surfaces]) {
         const scene = api.createScene({ ...original, surfaces });
-        const frame = pipeline.render({ scene, dpr });
+        const frame = pipeline.render({ debugLightingOutputs: true, scene, dpr });
         const expectedPasses = surfaces.some(s => s.shape.kind === "mask") ? 1 : 0;
         check(frame.height.maskSdfPasses === expectedPasses, 'R1 mask mutation did not invalidate');
         const retained = await fields(), cpu = oracle.cpuOracle(scene, dpr);
         compare(retained.height, cpu.height, FIELD_POLICY.height.abs, 'R1 changed-mask CPU height');
-        pipeline.render({ scene, dpr, debugForceFull: true });
+        pipeline.render({ debugLightingOutputs: true, scene, dpr, debugForceFull: true });
         const rebuilt = await fields();
         for (const key of Object.keys(retained)) compare(retained[key], rebuilt[key], 0, `R1 changed-mask full ${key}`);
       }
@@ -76,13 +76,13 @@ export async function runRetainedMaskParity(api, device) {
         glyph,
       ]) {
         const scene = api.createScene({ ...original, surfaces: [original.surfaces[0], changed] });
-        const frame = pipeline.render({ scene, dpr });
+        const frame = pipeline.render({ debugLightingOutputs: true, scene, dpr });
         check(frame.height.maskSdfPasses === 0, 'R1 scene-space mask edit re-ran local SDF');
         check(frame.height.composePasses > 0, 'R1 mask geometry edit did not invalidate composition');
         const retained = await fields(), cpu = oracle.cpuOracle(scene, dpr);
         compare(retained.height, cpu.height, FIELD_POLICY.height.abs, 'R1 moved/resized-mask CPU height');
         compare(retained.owners, cpu.objectId, 0, 'R1 moved/resized-mask CPU ownership');
-        pipeline.render({ scene, dpr, debugForceFull: true });
+        pipeline.render({ debugLightingOutputs: true, scene, dpr, debugForceFull: true });
         const rebuilt = await fields();
         for (const key of Object.keys(retained)) compare(retained[key], rebuilt[key], 0, `R1 moved/resized-mask full ${key}`);
       }
@@ -95,18 +95,18 @@ export async function runRetainedMaskParity(api, device) {
   const lostDevice = await adapter.requestDevice();
   const makePipeline = d => new api.GpuScenePipeline(d, document.createElement('canvas').getContext('webgpu'), navigator.gpu.getPreferredCanvasFormat());
   const lostPipeline = makePipeline(lostDevice);
-  check(lostPipeline.render({ scene: make(), dpr: 1 }).height.maskSdfPasses === 1, 'new device missed SDF');
+  check(lostPipeline.render({ debugLightingOutputs: true, scene: make(), dpr: 1 }).height.maskSdfPasses === 1, 'new device missed SDF');
   await lostDevice.queue.onSubmittedWorkDone();
   lostDevice.destroy(); await lostDevice.lost; await Promise.resolve();
   let rejected = false;
-  try { lostPipeline.render({ scene: make(0.5), dpr: 1 }); } catch { rejected = true; }
+  try { lostPipeline.render({ debugLightingOutputs: true, scene: make(0.5), dpr: 1 }); } catch { rejected = true; }
   check(rejected, 'lost pipeline accepted stale resources'); lostPipeline.dispose();
   const freshAdapter = await navigator.gpu.requestAdapter();
   const freshDevice = await freshAdapter.requestDevice(), freshPipeline = makePipeline(freshDevice);
   freshDevice.pushErrorScope('validation');
   try {
-    check(freshPipeline.render({ scene: make(), dpr: 1 }).height.maskSdfPasses === 1, 'recovery reused stale SDF');
-    check(freshPipeline.render({ scene: make(0.5), dpr: 1 }).height.maskSdfPasses === 0, 'recovery did not retain SDF');
+    check(freshPipeline.render({ debugLightingOutputs: true, scene: make(), dpr: 1 }).height.maskSdfPasses === 1, 'recovery reused stale SDF');
+    check(freshPipeline.render({ debugLightingOutputs: true, scene: make(0.5), dpr: 1 }).height.maskSdfPasses === 0, 'recovery did not retain SDF');
     await freshDevice.queue.onSubmittedWorkDone();
     const error = await freshDevice.popErrorScope(); check(!error, error?.message);
   } finally { freshPipeline.dispose(); freshDevice.destroy(); }

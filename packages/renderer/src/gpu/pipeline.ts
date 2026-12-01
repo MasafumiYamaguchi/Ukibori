@@ -13,27 +13,23 @@ import type {
 } from "./lighting-pass";
 import { NormalPass } from "./normal-pass";
 import type { NormalPassDispatchStats, NormalPassSnapshot } from "./normal-pass";
-import {
-  PresentationPass,
-  presentationColorBindingFromLightingPass,
-  presentationObjectIdBindingFromHeightPass,
-  presentationVisibilityBindingFromShadowPass,
-} from "./presentation-pass";
-import type { Canvas8BitFormat, GpuCanvasContextLike, GpuPresentationDeviceLike, PresentationPassSnapshot, PresentationPassStats } from "./presentation-pass";
+import type { Canvas8BitFormat, GpuCanvasContextLike, PresentationPassStats } from "./presentation-pass";
+import { CompositePass } from "./composite-pass";
+import type { CompositePassSnapshot, GpuCompositeDeviceLike } from "./composite-pass";
 import { ShadowPass } from "./shadow-pass";
 import type { ShadowPassDispatchStats, ShadowPassSnapshot } from "./shadow-pass";
 import {
   ReconstructionPass,
   lightingVisibilityBindingFromReconstructionPass,
-  presentationVisibilityBindingFromReconstructionPass,
 } from "./reconstruction-pass";
 import type {
   ReconstructionPassDispatchStats,
   ReconstructionPassSnapshot,
 } from "./reconstruction-pass";
 import { SceneUploader } from "./uploader";
-import type { UploadStats } from "./uploader";
+import type { GpuBufferLike, UploadStats } from "./uploader";
 import { sanitizeCompositeOptions, type CompositeOptions } from "./composite";
+import { sanitizeAmbient } from "./lighting-pass";
 import { emissiveEffectsActive } from "../emissive-effects";
 import { EmissiveEffectsPass } from "./emissive-effects-pass";
 import { FinishPass } from "./finish-pass";
@@ -93,6 +89,7 @@ import type {
   GpuTimestampDeviceLike,
   GpuTimestampFrame,
   GpuTimestampFrameResult,
+  GpuTimestampStage,
 } from "./timestamp-profiler";
 import { bytesEqual, computeTileGrid, planPartialScene } from "./tiles";
 import type { BandRegion, PartialPlan } from "./tiles";
@@ -104,7 +101,7 @@ import { parseHeader } from "./encode";
  *
  * ```text
  * encodeScene -> SceneUploader -> HeightPass -> NormalPass -> ShadowPass
- *             -> ShadowReconstructionPass (#43) -> LightingPass -> PresentationPass
+ *             -> ShadowReconstructionPass (#43) -> CompositePass (phase 2-2)
  * ```
  *
  * The #43 reconstruction stage consumes the #41 raw visibility field plus
@@ -145,6 +142,25 @@ import { parseHeader } from "./encode";
  * - composite/debug target changes -> presentation only.
  * - unknown ABI mutation / fingerprint collision with different bytes ->
  *   conservative full chain (a hash never authorizes a skip or a reuse).
+ *
+ * ## Phase 2-2: the composite stage
+ *
+ * The scheduler stages `lighting` and `presentation` are still the
+ * invalidation units, but no lighting color buffer is written on the
+ * default path: `CompositePass` shades every pixel (the shared
+ * `shadeTexel`), applies the retained occlusion factor, the emissive apply
+ * and the bloom vertical gather, composes the floor shadow and writes the
+ * swapchain in ONE fullscreen render pass. With anti-aliasing on it is two
+ * render passes (lighting + AO into an `r32uint` texture, then AA + effects
+ * + floor into the swapchain), because the AA reads the lit neighborhood.
+ * The geometry-only inputs (AO factor, emissive light term, bloom
+ * horizontal pass) are still computed by `FinishPass` / `EmissiveEffectsPass`
+ * compute kernels and retained. The composite always draws the whole frame
+ * (a #32 partial frame updates only the fields inside its band). The #28
+ * lighting compute pass (color + debug fields, with the #32 band dispatch)
+ * runs only when `debugLightingOutputs` is set. GPU timing: the `composite`
+ * timestamp stage spans the retained kernels that run on the frame and the
+ * render pass(es).
  *
  * ## Phase 1: one submission, validate once, retained geometry-only results
  *
@@ -220,7 +236,8 @@ import { parseHeader } from "./encode";
  *
  * `GpuPipelineDeviceLike` is the intersection of the compute-pass mirror
  * (`GpuComputeDeviceLike`) and the presentation mirror
- * (`GpuPresentationDeviceLike`): the real `GPUDevice` satisfies both (the
+ * (`GpuCompositeDeviceLike`, the presentation mirror plus the optional
+ * `createTexture` for the AA intermediate): the real `GPUDevice` satisfies both (the
  * cast happens at the harness boundary; the Node test mock implements the
  * same surface). The canvas target format is resolved ONCE by the caller
  * from `navigator.gpu.getPreferredCanvasFormat()` at the real API boundary
@@ -228,7 +245,7 @@ import { parseHeader } from "./encode";
  * `navigator.gpu` or a fabricated context method itself.
  */
 
-export type GpuPipelineDeviceLike = GpuComputeDeviceLike & GpuPresentationDeviceLike;
+export type GpuPipelineDeviceLike = GpuComputeDeviceLike & GpuCompositeDeviceLike;
 
 export interface GpuScenePipelineInput {
   /** the EXISTING #13 scene model (no redesign) */
@@ -294,9 +311,12 @@ export interface GpuScenePipelineInput {
    */
   readonly geometryGeneration?: number;
   /**
-   * Test/oracle seam: also write the lighting pass's #28 DEBUG fields
-   * (`diffuse` / `specular` in the lighting snapshot). Off by default —
-   * production frames only consume the packed color.
+   * Test/oracle seam: ALSO run the #28 lighting compute pass, which writes
+   * the packed lighting color and the DEBUG fields (`color` / `diffuse` /
+   * `specular` in the lighting snapshot). Off by default — since phase 2-2
+   * the composite pass computes the lighting per pixel and no lighting
+   * color buffer exists (`snapshot.lightingPass` is null). The presented
+   * frame is identical either way.
    */
   readonly debugLightingOutputs?: boolean;
 }
@@ -409,8 +429,14 @@ export interface GpuScenePipelineSnapshot {
    * lighting/presentation then consume the RAW shadow visibility.
    */
   readonly reconstructionPass: ReconstructionPassSnapshot | null;
-  readonly lightingPass: LightingPassSnapshot;
-  readonly presentationPass: PresentationPassSnapshot;
+  /**
+   * The #28 lighting compute pass outputs; null unless the frame set
+   * `debugLightingOutputs` (phase 2-2: the default path computes the
+   * lighting inside the composite pass and writes no lighting color).
+   */
+  readonly lightingPass: LightingPassSnapshot | null;
+  /** the phase 2-2 composite stage (lighting through presentation) */
+  readonly presentationPass: CompositePassSnapshot;
 }
 
 const ZERO_UPLOAD: UploadStats = {
@@ -464,7 +490,7 @@ export class GpuScenePipeline {
   private readonly shadowPass: ShadowPass;
   private readonly reconstructionPass: ReconstructionPass;
   private readonly lightingPass: LightingPass;
-  private readonly presentationPass: PresentationPass;
+  private readonly compositePass: CompositePass;
   private readonly effectsPass: EmissiveEffectsPass;
   private readonly finishPass: FinishPass;
   /**
@@ -491,7 +517,6 @@ export class GpuScenePipeline {
   /** raw `input.dpr` of the last successful frame (fast-path guard) */
   private lastInputDpr: number | null = null;
   private readonly headerScratch = new Uint8Array(HEADER_SIZE);
-  private effectsColor: ReturnType<typeof presentationColorBindingFromLightingPass> | null = null;
   private readonly profiler = new GpuPipelineProfiler();
   private readonly timestampProfiler: GpuTimestampProfiler;
   private activeTimestampFrame: GpuTimestampFrame | null = null;
@@ -516,9 +541,7 @@ export class GpuScenePipeline {
     readonly shadowPass: ShadowPassSnapshot;
     /** #43 null when the frame bypassed reconstruction (raw visibility consumed) */
     readonly reconstructionPass: ReconstructionPassSnapshot | null;
-    readonly lightingPass: LightingPassSnapshot;
-    readonly compositeOptions: CompositeOptions | undefined;
-    readonly debugReadback: boolean;
+    readonly lightingPass: LightingPassSnapshot | null;
   } | null = null;
   /** last known stats per stage (reported with zeroed activity when skipped) */
   private readonly retained = {
@@ -547,7 +570,7 @@ export class GpuScenePipeline {
     this.shadowPass = new ShadowPass(this.device);
     this.reconstructionPass = new ReconstructionPass(this.device);
     this.lightingPass = new LightingPass(this.device);
-    this.presentationPass = new PresentationPass(this.device);
+    this.compositePass = new CompositePass(this.device);
     this.effectsPass = new EmissiveEffectsPass(this.device);
     this.finishPass = new FinishPass(this.device);
     this.recorder = new FrameCommandRecorder(this.device);
@@ -588,7 +611,6 @@ export class GpuScenePipeline {
       this.lastKey = null;
       this.lastEncoded = null;
       this.lastFrame = null;
-      this.effectsColor = null;
       // Work recorded into the frame encoder was never submitted: drop it and
       // forget every retained GPU result the failed frame may have claimed.
       this.recorder.discard();
@@ -681,7 +703,18 @@ export class GpuScenePipeline {
     }
     const executed = new Set(report.executed);
     const records: ProfilerStageRecord[] = [];
-    const timestampFrame = this.timestampProfiler.beginFrame(report.executed);
+    // Phase 2-2: the lighting stage computes nothing by itself unless the
+    // debug lighting compute pass is requested; the composite pass (the
+    // scheduler's presentation stage) shades every pixel.
+    const debugLighting = input.debugLightingOutputs === true;
+    const presented = executed.has("presentation") || input.repaint === true;
+    const timedStages: GpuTimestampStage[] = [];
+    for (const stage of report.executed) {
+      if (stage === "height" || stage === "normal" || stage === "shadow" || stage === "reconstruction") timedStages.push(stage);
+      else if (stage === "lighting" && debugLighting) timedStages.push("lighting");
+    }
+    if (presented) timedStages.push("composite");
+    const timestampFrame = this.timestampProfiler.beginFrame(timedStages);
     this.activeTimestampFrame = timestampFrame;
     const region: BandRegion | undefined =
       plan.mode === "partial" && plan.band !== null ? plan.band : undefined;
@@ -909,7 +942,7 @@ export class GpuScenePipeline {
       : null;
 
     let lighting: LightingPassDispatchStats;
-    if (executed.has("lighting")) {
+    if (executed.has("lighting") && debugLighting) {
       const t0 = performance.now();
       lighting = this.lightingPass.dispatch({
         scene,
@@ -923,11 +956,11 @@ export class GpuScenePipeline {
             : lightingVisibilityBindingFromShadowPass(shadowSnapshot),
         options: { ...input.lightingOptions, basePlane: input.compositeOptions?.basePlane },
         // #43: lighting recomputes the FULL region the reconstruction wrote
-        // (band + filter halo), so the presented color is never stale where
-        // the reconstructed visibility changed.
+        // (band + filter halo), so the debug color is never stale where the
+        // reconstructed visibility changed.
         region: lightingRegion,
         timestampWrites: timestampFrame.getTimestampWrites("lighting"),
-        debugOutputs: input.debugLightingOutputs === true,
+        debugOutputs: true,
         recorder: this.recorder,
         validated,
       });
@@ -944,9 +977,14 @@ export class GpuScenePipeline {
     } else {
       lighting = skippedFieldDispatch(this.retained.lighting);
     }
-    const lightingSnapshot = this.lightingPass.getSnapshot();
+    // The debug lighting outputs exist only while the frames request them
+    // (the lighting stage re-runs whenever the flag toggles: it is part of
+    // the lighting option key).
+    const lightingSnapshot = debugLighting ? this.lightingPass.getSnapshot() : null;
+    const visibilityBuffer = reconstructionSnapshot !== null
+      ? lightingVisibilityBindingFromReconstructionPass(reconstructionSnapshot)
+      : lightingVisibilityBindingFromShadowPass(shadowSnapshot);
 
-    const presented = executed.has("presentation") || input.repaint === true;
     let presentation: PresentationPassStats;
     if (presented) {
       // Resize the canvas backing store (the SAME object the presentation
@@ -957,68 +995,88 @@ export class GpuScenePipeline {
       const composite = sanitizeCompositeOptions(input.compositeOptions);
       const effects = composite.emissive;
       const active = effects !== undefined && emissiveEffectsActive(effects);
-      let rawColor = presentationColorBindingFromLightingPass(lightingSnapshot);
-      // Optional finishing passes replace the lit color before effects and
-      // presentation; the default path binds the lighting output directly.
-      const timestamps = timestampFrame.getTimestampWrites("presentation");
-      const beginTimestamp = timestamps ? { querySet: timestamps.querySet, beginningOfPassWriteIndex: timestamps.beginningOfPassWriteIndex } : undefined;
-      let finishAllocations = 0, finishDispatches = 0;
-      if (composite.finish !== undefined) {
-        // The presentation timing spans finishing, effects and presentation,
-        // so the first pass that runs carries its beginning timestamp. The
-        // occlusion factor is retained until the height field changes (the
-        // height generation moved since it was computed).
-        const finished = this.finishPass.dispatch(rawColor.buffer, normalHeightBindingFromHeightPass(heightSnapshot).buffer,
-          heightSnapshot.width, heightSnapshot.height, heightSnapshot.dpr, composite.finish,
-          this.finishFactorGeneration !== this.heightGeneration, beginTimestamp, this.recorder);
-        rawColor = { ...rawColor, buffer: finished.buffer, byteLength: finished.byteLength };
-        finishAllocations = finished.newAllocations;
-        finishDispatches = finished.dispatches;
-        if (composite.finish.aoIntensity > 0) this.finishFactorGeneration = this.heightGeneration;
+      const width = heightSnapshot.width, rows = heightSnapshot.height, dpr = heightSnapshot.dpr;
+      const texelBytes = width * rows * 4;
+      // The composite timing spans the retained geometry-only kernels that
+      // run on this frame (they precede the render passes) and the render
+      // pass(es).
+      const timestamps = timestampFrame.getTimestampWrites("composite");
+      // The beginning query sits on a dependency-carrying anchor pass ahead
+      // of every kernel of the stage (see CompositePass.encodeTimestampAnchor).
+      if (timestamps !== undefined) this.compositePass.encodeTimestampAnchor(this.recorder, timestamps, visibilityBuffer.buffer);
+      let computeAllocations = 0, computeDispatches = 0;
+      let aoFactor: { buffer: GpuBufferLike; byteLength: number } | null = null;
+      if (composite.finish !== undefined && composite.finish.aoIntensity > 0) {
+        // The occlusion factor is retained until the height field changes
+        // (the height generation moved since it was computed).
+        const factor = this.finishPass.occlusionFactor(normalHeightBindingFromHeightPass(heightSnapshot).buffer,
+          width, rows, dpr, composite.finish, this.finishFactorGeneration !== this.heightGeneration, undefined, this.recorder);
+        computeAllocations += factor.newAllocations;
+        computeDispatches += factor.dispatches;
+        aoFactor = { buffer: factor.buffer!, byteLength: texelBytes };
+        this.finishFactorGeneration = this.heightGeneration;
       }
-      const visibility = reconstructionSnapshot !== null
-        ? presentationVisibilityBindingFromReconstructionPass(reconstructionSnapshot)
-        : presentationVisibilityBindingFromShadowPass(shadowSnapshot);
-      let effectsAllocations = 0, effectsDispatches = 0;
-      this.effectsColor = null;
+      let emissive: Parameters<CompositePass["compose"]>[0]["emissive"] = null;
       if (active) {
-        const keys = this.retainedResultKeys(heightSnapshot.width, heightSnapshot.height, heightSnapshot.dpr,
+        const keys = this.retainedResultKeys(width, rows, dpr,
           parsedFrameHeader.materialCount, parsedFrameHeader.exposure, effects, composite.basePlane);
-        const result = this.effectsPass.dispatch([
-          rawColor.buffer, presentationObjectIdBindingFromHeightPass(heightSnapshot).buffer,
+        const terms = this.effectsPass.prepareRetained([
+          heightSnapshot.outputs.objectId.buffer,
           lightingMaterialIdBindingFromHeightPass(heightSnapshot).buffer,
           normalHeightBindingFromHeightPass(heightSnapshot).buffer,
-          lightingNormalBindingFromNormalPass(normalSnapshot).buffer, bindings.materials.buffer, visibility.buffer,
-        ], heightSnapshot.width, heightSnapshot.height, parsedFrameHeader.materialCount,
-        heightSnapshot.dpr, parsedFrameHeader.exposure, effects, composite.shadowColor, composite.shadowAlpha,
-        finishDispatches > 0 ? undefined : beginTimestamp, composite.basePlane,
+          lightingNormalBindingFromNormalPass(normalSnapshot).buffer, bindings.materials.buffer,
+        ], width, rows, parsedFrameHeader.materialCount, dpr, parsedFrameHeader.exposure, effects,
+        undefined, composite.basePlane,
         { lightTermKey: keys.lightTerm, bloomKey: keys.bloomHorizontal, recorder: this.recorder });
-        this.effectsColor = { ...rawColor, buffer: result.buffer, byteLength: result.byteLength };
-        effectsAllocations = result.newAllocations;
-        effectsDispatches = result.dispatches;
+        computeAllocations += terms.newAllocations;
+        computeDispatches += terms.dispatches;
+        emissive = {
+          lightTerm: { buffer: terms.lightTerm, byteLength: terms.lightTermByteLength },
+          bloomHorizontal: terms.bloomHorizontal === null ? null : { buffer: terms.bloomHorizontal, byteLength: terms.bloomHorizontalByteLength },
+          exposure: parsedFrameHeader.exposure,
+          lightIntensity: effects.lightIntensity,
+          bloomIntensity: effects.bloomIntensity,
+          bloomRadius: effects.bloomRadius,
+        };
       }
-      presentation = this.presentationPass.present({
-        color: this.effectsColor ?? rawColor,
-        precomposited: active,
-        objectId: presentationObjectIdBindingFromHeightPass(heightSnapshot),
-        visibility:
-          reconstructionSnapshot !== null
-            ? presentationVisibilityBindingFromReconstructionPass(reconstructionSnapshot)
-            : presentationVisibilityBindingFromShadowPass(shadowSnapshot),
+      const composed = this.compositePass.compose({
+        scene,
+        validated,
+        materials: bindings.materials.buffer,
+        materialId: { buffer: heightSnapshot.outputs.materialId.buffer, byteLength: texelBytes },
+        objectId: { buffer: heightSnapshot.outputs.objectId.buffer, byteLength: texelBytes },
+        normal: { buffer: normalSnapshot.output.buffer, byteLength: texelBytes * 3 },
+        visibility: { buffer: visibilityBuffer.buffer, byteLength: texelBytes },
+        ambient: sanitizeAmbient(input.lightingOptions?.ambient),
+        basePlane: input.compositeOptions?.basePlane,
+        pointLight: input.lightingOptions?.pointLight,
+        composite,
+        aoFactor,
+        emissive,
         context: this.context,
         canvasFormat: this.canvasFormat,
-        options: input.compositeOptions,
         debug: input.debugReadback === true,
-        timestampWrites: (active || finishDispatches > 0) && timestamps ? { querySet: timestamps.querySet, endOfPassWriteIndex: timestamps.endOfPassWriteIndex } : timestamps,
+        timestampWrites: timestamps?.endOfPassWriteIndex === undefined ? undefined : {
+          querySet: timestamps.querySet,
+          endOfPassWriteIndex: timestamps.endOfPassWriteIndex,
+        },
         recorder: this.recorder,
       });
+      presentation = {
+        hostEncodeMs: composed.hostEncodeMs,
+        configured: composed.configured,
+        workSubmitted: composed.workSubmitted,
+        newAllocations: composed.newAllocations,
+        allocationCount: composed.allocationCount,
+        totalAllocationBytes: composed.totalAllocationBytes,
+      };
       const hostMs = performance.now() - t0;
       records.push({
         stage: "presentation",
         hostMs,
-        newAllocations: presentation.newAllocations + effectsAllocations + finishAllocations,
-        bytesUploaded: (active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 160 : 80) : 0) + (finishDispatches > 0 ? 32 : 0),
-        dispatches: effectsDispatches + finishDispatches,
+        newAllocations: composed.newAllocations + computeAllocations,
+        bytesUploaded: composed.bytesUploaded,
+        dispatches: computeDispatches,
         // recorded into the frame encoder; the frame's single submission is
         // attributed to the last executed stage below
         submissions: 0,
@@ -1060,8 +1118,6 @@ export class GpuScenePipeline {
       shadowPass: shadowSnapshot,
       reconstructionPass: reconstructionSnapshot,
       lightingPass: lightingSnapshot,
-      compositeOptions: input.compositeOptions,
-      debugReadback: input.debugReadback === true,
     };
     this.lastKey = key;
     this.lastEncoded = scene;
@@ -1422,19 +1478,17 @@ export class GpuScenePipeline {
     }
     this.resizeCanvas(frame.width, frame.height);
     const t0 = performance.now();
-    const stats = this.presentationPass.present({
-      color: this.effectsColor ?? presentationColorBindingFromLightingPass(frame.lightingPass),
-      precomposited: this.effectsColor !== null,
-      objectId: presentationObjectIdBindingFromHeightPass(frame.heightPass),
-      visibility:
-        frame.reconstructionPass !== null
-          ? presentationVisibilityBindingFromReconstructionPass(frame.reconstructionPass)
-          : presentationVisibilityBindingFromShadowPass(frame.shadowPass),
-      context: this.context,
-      canvasFormat: this.canvasFormat,
-      options: frame.compositeOptions,
-      debug: frame.debugReadback,
-    });
+    // Phase 2-2: re-run the composite pass(es) with the retained uniforms
+    // and fields (the composite is a pure function of them).
+    const composed = this.compositePass.represent(this.context);
+    const stats: PresentationPassStats = {
+      hostEncodeMs: composed.hostEncodeMs,
+      configured: composed.configured,
+      workSubmitted: composed.workSubmitted,
+      newAllocations: composed.newAllocations,
+      allocationCount: composed.allocationCount,
+      totalAllocationBytes: composed.totalAllocationBytes,
+    };
     this.profiler.recordPresent(performance.now() - t0);
     return stats;
   }
@@ -1469,7 +1523,7 @@ export class GpuScenePipeline {
       shadowPass: frame.shadowPass,
       reconstructionPass: frame.reconstructionPass,
       lightingPass: frame.lightingPass,
-      presentationPass: this.presentationPass.getSnapshot(),
+      presentationPass: this.compositePass.getSnapshot(),
     };
   }
 
@@ -1489,10 +1543,9 @@ export class GpuScenePipeline {
     this.activeTimestampFrame?.dispose();
     this.activeTimestampFrame = null;
     this.timestampProfiler.dispose();
-    this.presentationPass.dispose();
+    this.compositePass.dispose();
     this.effectsPass.dispose();
     this.finishPass.dispose();
-    this.effectsColor = null;
     this.lightingPass.dispose();
     this.reconstructionPass.dispose();
     this.shadowPass.dispose();

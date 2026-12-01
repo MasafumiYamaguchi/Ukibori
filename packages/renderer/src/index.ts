@@ -522,6 +522,25 @@ export type {
 export { sanitizeEmissiveEffects, emissiveEffectsActive, scaleEmissiveEffects, renderEmissiveEffects } from "./emissive-effects";
 export type { EmissiveEffectsOptions, EffectiveEmissiveEffects, EmissiveEffectFields } from "./emissive-effects";
 export { EmissiveEffectsPass } from "./gpu/emissive-effects-pass";
+export { CompositePass, COMPOSITE_LIT_TEXTURE_FORMAT } from "./gpu/composite-pass";
+export type {
+  CompositeEmissiveInput,
+  CompositeFieldBuffer,
+  CompositePassInput,
+  CompositePassSnapshot,
+  CompositePassStats,
+  GpuCompositeDeviceLike,
+  GpuOwnedTextureLike,
+} from "./gpu/composite-pass";
+export {
+  COMPOSITE_BINDING,
+  COMPOSITE_PARAMS_BYTE_LENGTH,
+  compositeBindings,
+  compositeStorageBufferCount,
+  compositeVariantKey,
+  compositeWgsl,
+} from "./gpu/composite-pass-wgsl";
+export type { CompositePhase, CompositeVariant } from "./gpu/composite-pass-wgsl";
 
 export { sanitizeGrain, grainRoughness, GRAIN_STRETCH_MAX } from "./grain";
 export type { GrainMaterial, GrainAxis, EffectiveGrain } from "./grain";

@@ -41,9 +41,9 @@ export async function runDynamicMaterialParity(api, device) {
   try {
     for (const dpr of [0.75, 1, 1.5, 2]) {
       let stable = make(0);
-      pipeline.render({ scene: stable, dpr }); const unchanged = await fields();
+      pipeline.render({ debugLightingOutputs: true, scene: stable, dpr }); const unchanged = await fields();
       for (const grain of [{ scale: 4, strength: 0.5, seed: 42 }, { scale: 3, strength: 0.7, seed: 43 }, { scale: 0.25, strength: 1, seed: 42 }, { scale: 4, strength: 0, seed: 42 }, undefined]) {
-        const scene = make(0, grain), frame = pipeline.render({ scene, dpr });
+        const scene = make(0, grain), frame = pipeline.render({ debugLightingOutputs: true, scene, dpr });
         check(frame.height.composePasses === 0 && frame.shadow.submissions === 0, 'R3 material-only invalidated geometry/shadow');
         await device.queue.onSubmittedWorkDone();
         const validationError = await device.popErrorScope(); device.pushErrorScope("validation");
@@ -58,25 +58,25 @@ export async function runDynamicMaterialParity(api, device) {
           `${colorReport.failures} texels, first ${JSON.stringify(colorReport.samples[0] ?? null)}`);
         if (!grain || grain.strength === 0 || grain.scale * dpr <= 1) compare(result.color, unchanged.color, 0, 'R3 disabled/unresolved grain matches default output');
         else if (grain.scale * dpr >= 4) check(result.color.some((value, i) => value !== unchanged.color[i]), 'R3 resolved grain has no visible samples');
-        pipeline.render({ scene, dpr, debugForceFull: true });
+        pipeline.render({ debugLightingOutputs: true, scene, dpr, debugForceFull: true });
         const full = await fields();
         for (const key of Object.keys(result)) compare(result[key], full[key], 0, `R3 retained/full ${key}`);
         rows.push({ dpr, grain: grain ?? null, allocations: frame.lighting.totalAllocationBytes, dispatchCount: frame.frame.dispatchCount });
-        check(pipeline.render({ scene, dpr }).frame.dispatchCount === 0, 'R3 idle dispatched');
+        check(pipeline.render({ debugLightingOutputs: true, scene, dpr }).frame.dispatchCount === 0, 'R3 idle dispatched');
       }
     }
     // Surface-local translation, shared material, and resized target at DPR 1.
     const grain = { scale: 4, strength: 0.7, seed: 42 };
-    pipeline.render({ scene: make(0, grain), dpr: 1 }); const a = await fields();
-    pipeline.render({ scene: make(0, { ...grain, seed: 43 }), dpr: 1 });
-    pipeline.render({ scene: make(0, grain), dpr: 1 }); const repeated = await fields();
+    pipeline.render({ debugLightingOutputs: true, scene: make(0, grain), dpr: 1 }); const a = await fields();
+    pipeline.render({ debugLightingOutputs: true, scene: make(0, { ...grain, seed: 43 }), dpr: 1 });
+    pipeline.render({ debugLightingOutputs: true, scene: make(0, grain), dpr: 1 }); const repeated = await fields();
     compare(repeated.color, a.color, 0, 'same seed reproduces GPU pixels exactly');
-    pipeline.render({ scene: make(0, grain, 0, 36, 20), dpr: 1 }); const resized = await fields();
+    pipeline.render({ debugLightingOutputs: true, scene: make(0, grain, 0, 36, 20), dpr: 1 }); const resized = await fields();
     for (let y = 7; y < 16; y++) for (let x = 7; x < 16; x++) {
       const offset = (y * 36 + x) * 4;
       compare(a.color.subarray(offset, offset + 4), resized.color.subarray(offset, offset + 4), 1, 'surface resize preserves local grain scale');
     }
-    pipeline.render({ scene: make(0, grain, 2, 40), dpr: 1 }); const b = await fields();
+    pipeline.render({ debugLightingOutputs: true, scene: make(0, grain, 2, 40), dpr: 1 }); const b = await fields();
     for (let y = 7; y < 17; y++) for (let x = 7; x < 17; x++) {
       for (let c = 0; c < 4; c++) compare([a.color[(y * 36 + x) * 4 + c]], [b.color[(y * 40 + x + 2) * 4 + c]], 1, 'translated grain');
     }

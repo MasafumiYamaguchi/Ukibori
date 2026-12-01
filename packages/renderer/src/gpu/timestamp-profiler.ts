@@ -17,7 +17,10 @@ export const GPU_TIMESTAMP_USAGE_COPY_SRC = 0x0004;
 export const GPU_TIMESTAMP_USAGE_COPY_DST = 0x0008;
 export const GPU_TIMESTAMP_USAGE_QUERY_RESOLVE = 0x0200;
 
-/** Six timed stages (#43 adds reconstruction), with two queries each. */
+/**
+ * Six timed stages (#43 adds reconstruction; phase 2-2 replaces the separate
+ * presentation timing with `composite`), with two queries each.
+ */
 export const GPU_TIMESTAMP_QUERY_COUNT = 12;
 /** WebGPU query-resolve offsets are 256-byte aligned. */
 export const GPU_TIMESTAMP_BUFFER_SIZE = 256;
@@ -25,7 +28,16 @@ export const GPU_TIMESTAMP_BUFFER_SIZE = 256;
 const GPU_MAP_MODE_READ = 0x0001;
 const TIMESTAMP_BYTES = 8;
 
-export type GpuTimestampStage = Exclude<PipelineStage, "upload">;
+/**
+ * Timed GPU stages. `composite` (phase 2-2) is the fused lighting ->
+ * occlusion -> emissive -> bloom -> floor -> presentation render pass(es),
+ * including the retained geometry-only kernels (occlusion factor, emissive
+ * light term, bloom horizontal) on the frames that recompute them; it is
+ * timed whenever the scheduler's `presentation` stage runs. `lighting` is
+ * only timed when the explicit debug lighting compute pass runs
+ * (`debugLightingOutputs`).
+ */
+export type GpuTimestampStage = "height" | "normal" | "shadow" | "reconstruction" | "lighting" | "composite";
 
 export const GPU_TIMESTAMP_STAGES: readonly GpuTimestampStage[] = Object.freeze([
   "height",
@@ -33,7 +45,7 @@ export const GPU_TIMESTAMP_STAGES: readonly GpuTimestampStage[] = Object.freeze(
   "shadow",
   "reconstruction",
   "lighting",
-  "presentation",
+  "composite",
 ]);
 
 export interface GpuTimestampQuerySetLike {
@@ -189,7 +201,7 @@ export class GpuTimestampProfiler {
    * frame. Upload is intentionally ignored because queue.writeBuffer is not
    * a pass and therefore has no pass timestampWrites descriptor.
    */
-  beginFrame(executed: readonly PipelineStage[]): GpuTimestampFrame {
+  beginFrame(executed: readonly (PipelineStage | GpuTimestampStage)[]): GpuTimestampFrame {
     if (this.disposed) {
       return new ImmediateTimestampFrame(failedResult("timestamp profiler is disposed"));
     }
@@ -459,8 +471,8 @@ function inspectCapability(device: GpuTimestampDeviceLike): {
   return { device: device as CapableTimestampDevice, reason: null };
 }
 
-function normalizeStages(executed: readonly PipelineStage[]): GpuTimestampStage[] {
-  const requested = new Set<PipelineStage>(executed);
+function normalizeStages(executed: readonly (PipelineStage | GpuTimestampStage)[]): GpuTimestampStage[] {
+  const requested = new Set<string>(executed);
   return GPU_TIMESTAMP_STAGES.filter((stage) => requested.has(stage));
 }
 

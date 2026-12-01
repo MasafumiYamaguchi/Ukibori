@@ -56,6 +56,7 @@ import {
 import { runRetainedMaskParity } from "./retained-mask-parity.mjs";
 import { runDynamicMaterialParity } from "./dynamic-material-parity.mjs";
 import { runBasePlaneParity } from "./base-plane-parity.mjs";
+import { runCompositeParity } from "./composite-parity.mjs";
 import { runLargeMaskSdfParity } from "./large-mask-sdf-parity.mjs";
 import { runTileSkipShadowParity } from "./tile-skip-shadow-parity.mjs";
 import { runFrameValuesParity } from "./frame-values-parity.mjs";
@@ -1406,7 +1407,7 @@ async function runPresentationFixture(device, fixture) {
         frame.scene,
         frame.dpr,
         snapshot.shadowPass.options,
-        snapshot.lightingPass.ambient,
+        snapshot.presentationPass.ambient,
         frame.compositeOptions,
         frame.shadowOptions?.reconstruction,
       );
@@ -1554,7 +1555,7 @@ async function runPresentationBenchmark(device) {
       scene,
       1,
       snapshot.shadowPass.options,
-      snapshot.lightingPass.ambient,
+      snapshot.presentationPass.ambient,
       undefined,
     );
     const parity = oracle.compareCanvas(
@@ -2016,7 +2017,8 @@ async function runRetainedParity(device) {
     }
 
     // 5) normal-options invalidation: normal/lighting/presentation only
-    //    (normal 1 + lighting 1 = 2 compute dispatches this frame).
+    //    (phase 2-2: the lighting is computed inside the composite render
+    //    pass, so the normal pass is the frame's only compute dispatch).
     const frameE = pipeline.render({
       scene,
       dpr: 1,
@@ -2029,8 +2031,8 @@ async function runRetainedParity(device) {
           `(expected normal,lighting,presentation)`,
       );
     }
-    if (frameE.frame.dispatchCount !== 2) {
-      problems.push(`normal change dispatchCount=${frameE.frame.dispatchCount} (expected 2)`);
+    if (frameE.frame.dispatchCount !== 1) {
+      problems.push(`normal change dispatchCount=${frameE.frame.dispatchCount} (expected 1)`);
     }
     const normalChanged = await capturePresented(
       device,
@@ -2289,6 +2291,8 @@ async function runPartialParity(device) {
       shadowOptions: base.shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     if (frameBase.planning.mode !== "full" || frameBase.planning.reason !== "first-frame") {
       problems.push(
@@ -2317,6 +2321,8 @@ async function runPartialParity(device) {
       shadowOptions: move.shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     if (frameMove.planning.mode !== "partial") {
       problems.push(
@@ -2394,6 +2400,8 @@ async function runPartialParity(device) {
       shadowOptions: move.shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     const fullCanvas = await capturePresented(
       device,
@@ -2449,6 +2457,8 @@ async function runPartialParity(device) {
         shadowOptions: base.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       const edited = retainedPipeline.render({
         scene: edit.scene,
@@ -2456,6 +2466,8 @@ async function runPartialParity(device) {
         shadowOptions: edit.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       if (scenario in expectedReasons) {
         if (edited.planning.mode !== "full") {
@@ -2489,6 +2501,8 @@ async function runPartialParity(device) {
         shadowOptions: edit.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       const forcedBytes = await capturePresented(
         device,
@@ -2522,6 +2536,8 @@ async function runPartialParity(device) {
         shadowOptions: zeroBase.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       const zcFrame = zcPipeline.render({
         scene: zeroEdit.scene,
@@ -2529,6 +2545,8 @@ async function runPartialParity(device) {
         shadowOptions: zeroEdit.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       if (zcFrame.planning.mode !== "partial") {
         problems.push(
@@ -2558,6 +2576,8 @@ async function runPartialParity(device) {
         shadowOptions: zeroEdit.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       const zcForcedBytes = await capturePresented(
         device,
@@ -2588,6 +2608,8 @@ async function runPartialParity(device) {
         shadowOptions: maskBase.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       const mcFrame = mcPipeline.render({
         scene: maskEdit.scene,
@@ -2595,6 +2617,8 @@ async function runPartialParity(device) {
         shadowOptions: maskEdit.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       if (mcFrame.planning.mode !== "partial") {
         problems.push(
@@ -2618,6 +2642,8 @@ async function runPartialParity(device) {
         shadowOptions: maskEdit.shadowOptions,
         tileSize: 32,
         debugReadback: true,
+        // phase 2-2: the lighting color buffer exists only on the debug path
+        debugLightingOutputs: true,
       });
       const mcForcedBytes = await capturePresented(
         device,
@@ -2686,6 +2712,8 @@ async function runPartialReconstructionParity(device, resolution = "full") {
       shadowOptions: base.shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     if (frameBase.planning.mode !== "full") {
       problems.push(`recon baseline plan ${frameBase.planning.mode} (expected full/first-frame)`);
@@ -2714,6 +2742,8 @@ async function runPartialReconstructionParity(device, resolution = "full") {
       shadowOptions: move.shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     // #43 regression proof: the sampled-direction UNION shadow halo must be
     // strictly wider than the historical center-only halo for this soft
@@ -2852,6 +2882,8 @@ async function runPartialReconstructionParity(device, resolution = "full") {
       shadowOptions: move.shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     const fullCanvas = await capturePresented(
       device,
@@ -3037,6 +3069,8 @@ async function runRetainedGlobalChangeParity(device) {
       shadowOptions: optionsA,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     // Frame B on the RETAINED pipeline: geometry + global options together.
     const statsB = pipeline.render({
@@ -3045,6 +3079,8 @@ async function runRetainedGlobalChangeParity(device) {
       shadowOptions: optionsB,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     if (statsB.planning.mode !== "full") {
       problems.push(
@@ -3085,6 +3121,8 @@ async function runRetainedGlobalChangeParity(device) {
       shadowOptions: optionsB,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     const freshSnapshot = fresh.getSnapshot();
     const [rawF, reconF, colorF] = await Promise.all([
@@ -3224,6 +3262,8 @@ async function runRetainedMaterialChangeParity(device) {
       shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     const statsB = pipeline.render({
       scene: frameB(),
@@ -3231,6 +3271,8 @@ async function runRetainedMaterialChangeParity(device) {
       shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     if (statsB.planning.mode !== "full") {
       problems.push(
@@ -3269,6 +3311,8 @@ async function runRetainedMaterialChangeParity(device) {
       shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     const freshSnapshot = fresh.getSnapshot();
     const [colorF] = await Promise.all([
@@ -3367,6 +3411,8 @@ async function runLightColorParity(device) {
       shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     const colored = api.createScene({
       ...baseScene(),
@@ -3378,6 +3424,8 @@ async function runLightColorParity(device) {
       shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     if (colorOnly.invalidation.reasons.join(",") !== "light-color") {
       problems.push(
@@ -3418,6 +3466,8 @@ async function runLightColorParity(device) {
       shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     const freshColorSnapshot = freshColorPipeline.getSnapshot();
     const [colorFreshBytes] = await Promise.all([
@@ -3457,6 +3507,8 @@ async function runLightColorParity(device) {
       shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     const geoStats = geoPipeline.render({
       scene: moved,
@@ -3464,6 +3516,8 @@ async function runLightColorParity(device) {
       shadowOptions,
       tileSize: 32,
       debugReadback: true,
+      // phase 2-2: the lighting color buffer exists only on the debug path
+      debugLightingOutputs: true,
     });
     if (geoStats.planning.mode !== "full") {
       problems.push(
@@ -3962,6 +4016,10 @@ async function main() {
     summaryData.retainedMasks = await runRetainedMaskParity(api, device);
     summaryData.dynamicMaterial = await runDynamicMaterialParity(api, device);
     detail.push(`#75 base-plane parity: ${JSON.stringify(await runBasePlaneParity(api, device))}`);
+    // phase 2-2: the fused composite pass (finish / emissive / grain / point
+    // light / floor) against the CPU chain, plus its exact GPU-vs-GPU seams
+    summaryData.composite = await runCompositeParity(api, device);
+    detail.push(`composite parity: ${JSON.stringify(summaryData.composite)}`);
     device.destroy();
 
     for (const problem of shaderProblems) {

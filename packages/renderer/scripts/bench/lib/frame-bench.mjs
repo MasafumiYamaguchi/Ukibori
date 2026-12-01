@@ -4,7 +4,11 @@
 import { median, percentile } from "./stats.mjs";
 
 export const FRAME_BENCH_SCHEMA = "ukibori-frame-bench/1";
-export const GPU_STAGES = ["height", "normal", "shadow", "reconstruction", "lighting", "presentation"];
+// GPU timestamp stages (phase 2-2: lighting..presentation are one "composite"
+// stage; "lighting" appears only with the debug lighting compute pass).
+export const GPU_STAGES = ["height", "normal", "shadow", "reconstruction", "lighting", "composite"];
+// Scheduler stages whose host command-encoding time is in frame.passDurations.
+export const HOST_STAGES = ["height", "normal", "shadow", "reconstruction", "lighting", "presentation"];
 /** rAF interval median above this is reported as throttled (60 Hz = 16.7 ms). */
 export const THROTTLE_LIMIT_MS = 17;
 
@@ -78,7 +82,7 @@ export function mainThreadFromTrace(events, markName) {
 }
 
 const sum = (values) => values.reduce((a, b) => a + b, 0);
-const stagesHostMs = (gpu) => sum(GPU_STAGES.map((s) => gpu.passDurations?.[s] ?? 0));
+const stagesHostMs = (gpu) => sum(HOST_STAGES.map((s) => gpu.passDurations?.[s] ?? 0));
 
 /** Per-phase series for the CPU breakdown of one phase's GPU-rendered frames. */
 function cpuBreakdown(gpuRecords) {

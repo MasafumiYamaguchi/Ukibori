@@ -4,7 +4,7 @@ import { Surface, Ukibori } from "../src/index";
 import type { UkiboriDom } from "ukibori-dom";
 
 const result = document.getElementById("result")!;
-const requiredPasses = ["shadow", "reconstruction", "lighting", "presentation"] as const;
+const requiredPasses = ["shadow", "reconstruction", "composite"] as const;
 
 function finish(marker: string, detail: unknown) {
   result.textContent = `${marker}\n${JSON.stringify(detail, null, 2)}`;

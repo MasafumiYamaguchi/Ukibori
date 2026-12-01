@@ -131,9 +131,30 @@ class MemDevice {
     this.bindGroupCount += 1;
     // the group's identity, expressed in creation-order buffer indices
     const id = desc.entries
-      .map((entry) => `${entry.binding}=${(entry.resource.buffer as MemBuffer).index}`)
+      .map((entry) => {
+        const buffer = (entry.resource as { buffer?: MemBuffer }).buffer;
+        // a texture view (the composite's r32uint AA intermediate)
+        return `${entry.binding}=${buffer !== undefined ? buffer.index : `tex${(entry.resource as unknown as { id: number }).id}`}`;
+      })
       .join(",");
     return { label: desc.label, id } as GpuBindGroupLike;
+  }
+  readonly textures: Array<{ width: number; height: number; format: string; destroyed: boolean }> = [];
+  /** the composite pass's r32uint AA intermediate */
+  createTexture(desc: { size: readonly [number, number]; format: string }) {
+    const id = this.textures.length;
+    const texture = {
+      width: desc.size[0],
+      height: desc.size[1],
+      format: desc.format,
+      destroyed: false,
+      createView: () => ({ label: `texture-${id}`, id }),
+      destroy() {
+        texture.destroyed = true;
+      },
+    };
+    this.textures.push(texture);
+    return texture;
   }
   createCommandEncoder(): LogEncoder {
     const encoder = new LogEncoder();
@@ -362,9 +383,10 @@ describe("GpuScenePipeline — retained geometry-only GPU results", () => {
     const light = pipeline.render({ ...OPTIONS, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1 });
     expect(light.invalidation.reasons).toContain("light-direction");
     expect(light.shadow.tileBoundBuilds).toBe(0);
-    // light-direction frame: shadow march, reconstruction, lighting, AO
-    // apply, AA, emissive apply, bloom vertical — but no AO factor, no light
-    // term and no bloom horizontal pass
+    // light-direction frame: shadow march and reconstruction, then the
+    // composite render passes (lighting + AO apply, then AA + emissive apply
+    // + bloom vertical) — but no AO factor, no light term and no bloom
+    // horizontal pass
     // (the profile counts the shadow stage as one dispatch either way)
     expect(light.frame.dispatchCount).toBe(first.frame.dispatchCount - 5 /* height */ - 1 /* normal */ - 3 /* AO factor, light term, bloom horizontal */);
     // the recorded compute pipelines also drop the caster tile-bound build
@@ -379,12 +401,14 @@ describe("GpuScenePipeline — retained geometry-only GPU results", () => {
     // exposure: only the bloom horizontal pass depends on it
     const exposure = pipeline.render({ ...OPTIONS, scene: frame({ exposure: 1.3 }), dpr: 1 });
     expect(exposure.invalidation.reasons).toEqual(["environment"]);
-    // lighting + AO apply + AA + emissive apply + bloom horizontal + vertical
-    expect(exposure.frame.dispatchCount).toBe(6);
+    // phase 2-2: lighting, AO apply, AA, emissive apply and bloom vertical
+    // are the composite render pass(es); the only compute dispatch left is
+    // the (exposure-dependent) bloom horizontal pass
+    expect(exposure.frame.dispatchCount).toBe(1);
     // light color: nothing retained is affected
     const color = pipeline.render({ ...OPTIONS, scene: frame({ exposure: 1.3, light: { ...BASE.light!, color: { r: 0.5, g: 1, b: 1 } } }), dpr: 1 });
     expect(color.invalidation.reasons).toEqual(["light-color"]);
-    expect(color.frame.dispatchCount).toBe(5);
+    expect(color.frame.dispatchCount).toBe(0);
     // material values: the light term and the bloom horizontal pass re-run
     const recolored = createScene({
       ...BASE,
@@ -395,17 +419,43 @@ describe("GpuScenePipeline — retained geometry-only GPU results", () => {
     const material = pipeline.render({ ...OPTIONS, scene: recolored, dpr: 1 });
     expect(material.invalidation.reasons).toEqual(["material-values"]);
     expect(material.sceneSource).toBe("retained");
-    expect(material.frame.dispatchCount).toBe(7);
+    expect(material.frame.dispatchCount).toBe(2 /* light term, bloom horizontal */);
     // normal options: the light term reads the normals
     const normals = pipeline.render({ ...OPTIONS, scene: recolored, dpr: 1, normalOptions: { normalScale: 2 } });
     expect(normals.invalidation.reasons).toEqual(["normal-options"]);
-    expect(normals.frame.dispatchCount).toBe(1 /* normal */ + 1 /* lighting */ + 2 /* AO apply, AA */ + 2 /* light term, apply */ + 1 /* bloom vertical */);
+    expect(normals.frame.dispatchCount).toBe(1 /* normal */ + 1 /* light term */);
     // geometry: everything is rebuilt
     const moved = createScene({ ...BASE, surfaces: [{ ...BASE.surfaces[0], elevation: 3 }, BASE.surfaces[1]] });
     const geometry = pipeline.render({ ...OPTIONS, scene: moved, dpr: 1 });
     expect(geometry.invalidation.reasons).toContain("scene");
     expect(geometry.frame.dispatchCount).toBe(steady);
     expect(geometry.shadow.tileBoundBuilds).toBe(1);
+  });
+
+  it("phase 2-2: a light-only frame writes no full-resolution color buffer (composite render passes only)", () => {
+    const { device, pipeline } = setup();
+    pipeline.render({ ...OPTIONS, scene: frame({}), dpr: 1, geometryGeneration: 1 });
+    const created = device.created.length;
+    const light = pipeline.render({ ...OPTIONS, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1 });
+    const log = device.encoders.at(-1)!.log;
+    // compute work: only the shadow march and its reconstruction; no
+    // lighting, AO apply, AA, emissive apply or bloom vertical kernels
+    const computePipelines = log.filter((entry) => entry.startsWith("pipeline:"));
+    expect(computePipelines.length).toBeGreaterThan(0);
+    expect(computePipelines.every((entry) => entry === "pipeline:ukibori-shadow-pass" || entry === "pipeline:ukibori-reconstruction-pass")).toBe(true);
+    // AA on: lighting + AO into the r32uint intermediate, then AA + effects
+    // + floor into the swapchain
+    expect(log.filter((entry) => entry === "render")).toHaveLength(2);
+    expect(log.filter((entry) => entry === "draw(3)")).toHaveLength(2);
+    expect(light.lighting.workgroupCountX).toBe(0);
+    expect(pipeline.getSnapshot().lightingPass).toBeNull();
+    expect(pipeline.getSnapshot().presentationPass.renderPasses).toBe(2);
+    // nothing new allocated on the steady path
+    expect(device.created.length).toBe(created);
+    // without anti-aliasing the whole chain is ONE render pass
+    pipeline.render({ ...OPTIONS, compositeOptions: { ...OPTIONS.compositeOptions, finish: { ambientOcclusion: { radius: 6, intensity: 1 } } }, scene: frame(FRAME_VALUE_SEQUENCE[2]), dpr: 1, geometryGeneration: 1 });
+    expect(device.encoders.at(-1)!.log.filter((entry) => entry === "render")).toHaveLength(1);
+    expect(pipeline.getSnapshot().presentationPass.renderPasses).toBe(1);
   });
 
   it("reuses bind groups across steady light-only frames", () => {
@@ -477,6 +527,9 @@ describe("GpuScenePipeline — disposal of the new allocations", () => {
       pipeline.render({ ...options, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1 });
       pipeline.dispose();
       expect(device.created.filter((buffer) => !buffer.destroyed).map((buffer) => buffer.label ?? `#${buffer.index}`)).toEqual([]);
+      // the composite pass's AA intermediate (only with anti-aliasing)
+      expect(device.textures.length).toBe(options === OPTIONS ? 1 : 0);
+      expect(device.textures.every((texture) => texture.destroyed)).toBe(true);
     }
   });
 
