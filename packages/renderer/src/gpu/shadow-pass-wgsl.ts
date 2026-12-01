@@ -82,6 +82,17 @@ import { WGSL_SCENE_BASE } from "./wgsl";
  *   padded caster union AABB, so known-zero prefixes and suffixes execute no
  *   march iterations while sample positions and the strict comparison stay
  *   unchanged.
+ * - Tile empty-space skipping: a separate build entry point
+ *   (`SHADOW_TILE_MAX_WGSL`, dispatched in the SAME compute pass right
+ *   before the march on every frame, band frames included) reduces the
+ *   caster field to one conservative upper bound per
+ *   `SHADOW_TILE_SIZE`-square texel tile (`casterTileMax`, binding 6). A
+ *   rising ray whose historical threshold already reaches the bound of the
+ *   tile holding its bilinear base texel cannot be occluded by any sample
+ *   whose base texel stays within that tile widened by one texel, so those
+ *   steps are proven lit without reading the height field. See
+ *   `tileSkipLastStep` for the exact discrete rule; sampled steps keep the
+ *   historical expressions and the strict comparison.
  *
  * ## Conservative early-exit bound (host-derived, no readback)
  *
@@ -106,6 +117,13 @@ import { WGSL_SCENE_BASE } from "./wgsl";
  * | 4       | storage| surfaces: array<SurfaceRecord> (uploaded ABI   |
  * |         |        | records, read-only, receivesShadow only)       |
  * | 5       | storage| outVisibility: array<f32> (read_write)         |
+ * | 6       | storage| casterTileMax: array<f32> (pass-owned, read-   |
+ * |         |        | only here; written by the tile build entry)    |
+ *
+ * The tile build module (`SHADOW_TILE_MAX_WGSL`) has its own group 0:
+ * binding 0 the same ShadowPassParams uniform (only width/height are
+ * read), binding 1 `inCasterHeight` (read-only) and binding 2
+ * `casterTileMax` (read_write) — two storage bindings.
  *
  * ## ShadowPassParams — 2144 bytes, align 16, little-endian host packing
  *
@@ -205,8 +223,33 @@ export const SHADOW_OUTPUT_BYTES_PER_TEXEL = 4;
  */
 export const MAX_SHADOW_STEP_COUNT = 1 << 24;
 
-export const SHADOW_PASS_WGSL = /* wgsl */ `
-${WGSL_SCENE_BASE}
+/**
+ * Side of one square caster-height tile in render texels (the single knob
+ * for the march's empty-space skip). Any positive value is correct; it only
+ * trades how far one skip jumps against how tightly a tile bounds the
+ * casters. Measured on Apple Metal (Chrome) with the sundial rough's pegs
+ * (heights up to 56) under its low light, 8 samples, 2560x1600 texels:
+ * shadow 149 ms without the skip, 53 / 31 / 21 ms with 8 / 16 / 32.
+ */
+export const SHADOW_TILE_SIZE = 32;
+
+/**
+ * Texels each tile bound is widened by on every side (clamped to the
+ * field). `sampleCasterHeight` reads its base texel x0 and x0 + 1; the
+ * skip accepts base texels up to one texel outside the tile, so the four
+ * bilinear taps of every skipped step stay within two texels of the tile.
+ */
+export const SHADOW_TILE_PAD = 2;
+
+/** Workgroup size of the tile build entry point (one invocation per tile). */
+export const SHADOW_TILE_WORKGROUP_SIZE = 64;
+
+/** Tiles per axis for one render extent (ceil division; extent >= 1). */
+export function shadowTileCount(extent: number): number {
+  return Math.floor((extent - 1) / SHADOW_TILE_SIZE) + 1;
+}
+
+const SHADOW_PARAMS_STRUCT_WGSL = /* wgsl */ `
 // #27/#41/#48 shadow pass params (2144 bytes, align 16; offsets pinned by
 // shadow-pass.ts)
 struct ShadowPassParams {
@@ -239,8 +282,102 @@ struct ShadowPassParams {
   // maxY); all direction reads intentionally consume xyz only.
   sampleDirs: array<vec4<f32>, ${SHADOW_KERNEL_VARIANTS * SHADOW_MAX_SAMPLES}>, // 96..
 }                       // size ${SHADOW_PARAMS_BYTE_LENGTH}, align 16
+`;
 
+/**
+ * Upper-bound slack added to each tile's maximum (see the derivation in
+ * SHADOW_TILE_MAX_WGSL). Kept as WGSL hex literals so the values are exact.
+ */
+const TILE_MAX_RELATIVE_SLACK_WGSL = "0x1p-16f";
+const TILE_MAX_ABSOLUTE_SLACK_WGSL = "0x1p-100f";
+
+/**
+ * Caster-height tile bound build (one invocation per tile, grid-stride so
+ * the dispatch always fits `maxComputeWorkgroupsPerDimension`).
+ *
+ * `casterTileMax[tile] = V + (M * 2^-16 + 2^-100)` where, over the tile
+ * widened by SHADOW_TILE_PAD texels and clamped to the field, `V` is the
+ * largest caster value and `M` the largest magnitude. NaN texels are
+ * ignored by both reductions (explicit `>` comparisons, never `max`, whose
+ * NaN behavior is implementation-defined): a NaN tap makes the bilinear
+ * sample NaN, which never satisfies `sample > threshold`.
+ *
+ * Why the slack bounds `sampleCasterHeight` (u = 2^-24, one f32 rounding).
+ * Let the four taps lie in [-M, M] with maximum V. `tx`/`ty` are exact
+ * (`fx - floor(fx)` is exact in f32) and lie in [0, 1).
+ *   top = a + (b - a) * tx, rounded per operation:
+ *     fl(b - a)   adds at most u|b - a|        <= 2Mu
+ *     fl(d * tx)  adds at most u|d|            <= 2Mu(1 + u)
+ *     fl(a + p)   adds at most u|a + p|        <= Mu(1 + 5u)
+ *   The exact convex combination is <= V, so top <= V + 5.01Mu and
+ *   |top| <= M(1 + 5.01u); a fused multiply-add only removes a rounding
+ *   (<= V + 3.01Mu). `bottom` obeys the same bound, and the final lerp of
+ *   top/bottom adds at most another 5.01 * M(1 + 5.01u) * u, so
+ *     sampleCasterHeight <= V + 10.1 Mu  (< V + M * 2^-20).
+ * The slack M * 2^-16 (256 Mu) covers that bound 25 times over, including
+ * the two roundings of the slack sum and of `V + slack` (each <= u of a
+ * value <= 2M). The absolute 2^-100 term covers subnormal operands and
+ * flush-to-zero devices (each of the at most 8 operations then moves a
+ * value by < 2^-125). Infinite taps make M infinite, so the bound becomes
+ * +inf (or NaN), which never permits a skip. Overestimating only skips
+ * fewer steps; it never changes a result.
+ */
+export const SHADOW_TILE_MAX_WGSL = /* wgsl */ `
+${SHADOW_PARAMS_STRUCT_WGSL}
+const SHADOW_TILE_SIZE: u32 = ${SHADOW_TILE_SIZE}u;
+const SHADOW_TILE_PAD: u32 = ${SHADOW_TILE_PAD}u;
+const SHADOW_TILE_WORKGROUP_SIZE: u32 = ${SHADOW_TILE_WORKGROUP_SIZE}u;
+const LOWEST_F32: f32 = -0x1.fffffep+127f;
+
+@group(0) @binding(0) var<uniform> params: ShadowPassParams;
+@group(0) @binding(1) var<storage, read> inCasterHeight: array<f32>;
+@group(0) @binding(2) var<storage, read_write> casterTileMax: array<f32>;
+
+@compute @workgroup_size(SHADOW_TILE_WORKGROUP_SIZE)
+fn main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) workgroups: vec3<u32>,
+) {
+  // (extent - 1) / S + 1 is the overflow-free ceil division (extent >= 1).
+  let tilesX = (params.width - 1u) / SHADOW_TILE_SIZE + 1u;
+  let tilesY = (params.height - 1u) / SHADOW_TILE_SIZE + 1u;
+  let tileCount = tilesX * tilesY;
+  let stride = workgroups.x * SHADOW_TILE_WORKGROUP_SIZE;
+  for (var tile = gid.x; tile < tileCount; tile += stride) {
+    let originX = (tile % tilesX) * SHADOW_TILE_SIZE;
+    let originY = (tile / tilesX) * SHADOW_TILE_SIZE;
+    // Widened, edge-clamped tile rectangle (inclusive), written without
+    // any u32 overflow even for extents near the u32 limit.
+    let xLo = originX - min(originX, SHADOW_TILE_PAD);
+    let yLo = originY - min(originY, SHADOW_TILE_PAD);
+    let xHi = originX + min(SHADOW_TILE_SIZE - 1u + SHADOW_TILE_PAD, params.width - 1u - originX);
+    let yHi = originY + min(SHADOW_TILE_SIZE - 1u + SHADOW_TILE_PAD, params.height - 1u - originY);
+    var highest = LOWEST_F32;
+    var magnitude = 0.0;
+    for (var y = yLo; y <= yHi; y += 1u) {
+      let row = y * params.width;
+      for (var x = xLo; x <= xHi; x += 1u) {
+        let value = inCasterHeight[row + x];
+        if (value > highest) {
+          highest = value;
+        }
+        let size = abs(value);
+        if (size > magnitude) {
+          magnitude = size;
+        }
+      }
+    }
+    let slack = magnitude * ${TILE_MAX_RELATIVE_SLACK_WGSL} + ${TILE_MAX_ABSOLUTE_SLACK_WGSL};
+    casterTileMax[tile] = highest + slack;
+  }
+}
+`;
+
+export const SHADOW_PASS_WGSL = /* wgsl */ `
+${WGSL_SCENE_BASE}
+${SHADOW_PARAMS_STRUCT_WGSL}
 const SHADOW_WORKGROUP_SIZE: u32 = ${SHADOW_WORKGROUP_SIZE}u;
+const SHADOW_TILE_SIZE: u32 = ${SHADOW_TILE_SIZE}u;
 const SHADOW_MAX_SAMPLES: u32 = ${SHADOW_MAX_SAMPLES}u;
 // #43 must mirror SHADOW_KERNEL_VARIANTS in shadow-sampling.ts exactly.
 const SHADOW_KERNEL_VARIANTS: u32 = ${SHADOW_KERNEL_VARIANTS}u;
@@ -259,6 +396,9 @@ const FLAG_RECEIVES_SHADOW: u32 = 0x2u;
 @group(0) @binding(4) var<storage, read> surfaces: array<SurfaceRecord>;
 // Tightly packed row-major f32 visibility scalar per texel.
 @group(0) @binding(5) var<storage, read_write> outVisibility: array<f32>;
+// Conservative per-tile caster-height upper bounds, rebuilt by
+// SHADOW_TILE_MAX_WGSL in the same compute pass right before this dispatch.
+@group(0) @binding(6) var<storage, read> casterTileMax: array<f32>;
 
 // Bilinear sample of the caster height field at a CONTINUOUS LOGICAL scene
 // position, mirroring the CPU oracle's DPR-aware conversion (shadow.ts):
@@ -443,6 +583,85 @@ fn rayPrefixStepLimit(
   return lo;
 }
 
+// Base texel (x0, y0) that sampleCasterHeight(sx, sy) interpolates from,
+// written with the IDENTICAL expressions (same operations, same order, same
+// clamp), so it names exactly the texel the sampled path would read. For a
+// fixed ray it is monotone in the step index on each axis: t = f32(k) *
+// stepSize, dx * t, px + dx * t, sx * dpr - 0.5, clamp and floor are each a
+// monotone function of the previous value (one correctly rounded f32
+// operation, or a monotone builtin).
+fn casterBaseTexel(sx: f32, sy: f32) -> vec2<u32> {
+  let fx = clamp(sx * params.dpr - 0.5, 0.0, f32(params.width - 1u));
+  let fy = clamp(sy * params.dpr - 0.5, 0.0, f32(params.height - 1u));
+  return vec2<u32>(u32(floor(fx)), u32(floor(fy)));
+}
+
+// Tile empty-space skip for a RISING ray (dz >= 0). The caller has proven
+// step k = stepIndex lit because threshold(k) >= casterTileMax[tile], where
+// tile holds the step's base texel. Returns the last step j >= k such that
+// every step in [k, j] is proven lit by the same bound:
+//
+// - For dz >= 0, threshold(k) = (rz0 + dz * (f32(k) * stepSize)) + bias is
+//   monotone non-decreasing in k (each operation is a monotone f32
+//   function of k for a non-negative dz), so threshold(j) >= tile bound.
+// - The base texel is monotone per axis (casterBaseTexel), so if both k and
+//   j lie in the tile widened by one texel, every step between them does
+//   too, and its four bilinear taps lie within SHADOW_TILE_PAD = 2 texels
+//   of the tile, the region the bound covers (with the rounding slack).
+//   Hence sampleCasterHeight(i) <= bound <= threshold(i) for all i in
+//   [k, j]: the historical strict test (sample > threshold) fails there.
+//
+// The exit step is only ESTIMATED analytically (f32, any error is fine).
+// One step is subtracted for safety, and the candidate is accepted only
+// after its base texel, recomputed with the historical expressions, is
+// confirmed inside the widened tile; otherwise only step k is skipped.
+// stepLimit <= stepCount <= 2^24, so every step count below is exact in f32.
+fn tileSkipLastStep(
+  px: f32,
+  py: f32,
+  dx: f32,
+  dy: f32,
+  sx: f32,
+  sy: f32,
+  stepIndex: u32,
+  stepLimit: u32,
+  tile: vec2<u32>,
+) -> u32 {
+  if (stepIndex >= stepLimit) {
+    return stepIndex;
+  }
+  let origin = tile * SHADOW_TILE_SIZE;
+  let texelsPerStep = params.stepSize * params.dpr;
+  let fx = sx * params.dpr - 0.5;
+  let fy = sy * params.dpr - 0.5;
+  // Steps until the sample would leave the tile, per axis (the ray stays
+  // inside forever on an axis it does not move along).
+  var exitSteps = f32(stepLimit - stepIndex + 1u);
+  if (dx > 0.0) {
+    exitSteps = min(exitSteps, ceil((f32(origin.x + SHADOW_TILE_SIZE) - fx) / (dx * texelsPerStep)));
+  } else if (dx < 0.0) {
+    exitSteps = min(exitSteps, ceil((fx - f32(origin.x)) / (-dx * texelsPerStep)));
+  }
+  if (dy > 0.0) {
+    exitSteps = min(exitSteps, ceil((f32(origin.y + SHADOW_TILE_SIZE) - fy) / (dy * texelsPerStep)));
+  } else if (dy < 0.0) {
+    exitSteps = min(exitSteps, ceil((fy - f32(origin.y)) / (-dy * texelsPerStep)));
+  }
+  // At least two steps to the estimated exit, or nothing beyond k is
+  // claimed (this also rejects a NaN estimate).
+  if (!(exitSteps >= 2.0)) {
+    return stepIndex;
+  }
+  let candidate = min(stepIndex + u32(exitSteps) - 1u, stepLimit);
+  let candidateT = f32(candidate) * params.stepSize;
+  let probe = casterBaseTexel(px + dx * candidateT, py + dy * candidateT);
+  if (probe.x + 1u >= origin.x && probe.x <= origin.x + SHADOW_TILE_SIZE &&
+      probe.y + 1u >= origin.y && probe.y <= origin.y + SHADOW_TILE_SIZE) {
+    return candidate;
+  }
+  return stepIndex;
+}
+
 /**
  * One #17/#27/#41 height-field occlusion march along the explicit direction
  * (dx, dy, dz) from receiver P = (px, py, rz0). The single hard ray and
@@ -481,6 +700,7 @@ fn rayPrefixStepLimit(
     stepIndex = max(xInterval.x, yInterval.x);
     stepLimit = min(xInterval.y, yInterval.y);
   }
+  let tilesX = (params.width - 1u) / SHADOW_TILE_SIZE + 1u;
   while (stepIndex <= stepLimit) {
     // Explicit f32-multiple march series (shared with the CPU oracle):
     // t = f32(stepIndex) * stepSize is the correctly-rounded f32 of the
@@ -508,6 +728,19 @@ fn rayPrefixStepLimit(
         threshold >= 0.0) {
       stepIndex += 1u;
       continue;
+    }
+    // Tile empty-space skip (rising rays only; a falling ray's threshold
+    // is not monotone upward). When this step's threshold reaches the
+    // conservative bound of the tile holding its base texel, the sample
+    // cannot exceed the threshold, so the step is lit without any height
+    // read, and so is every later step tileSkipLastStep proves. A NaN
+    // threshold or bound fails the comparison and samples as before.
+    if (dz >= 0.0) {
+      let tile = casterBaseTexel(sx, sy) / SHADOW_TILE_SIZE;
+      if (threshold >= casterTileMax[tile.y * tilesX + tile.x]) {
+        stepIndex = tileSkipLastStep(px, py, dx, dy, sx, sy, stepIndex, stepLimit, tile) + 1u;
+        continue;
+      }
     }
     let sample = sampleCasterHeight(sx, sy);
     // Strict f32 comparison: blocks only when sample > f32(rayZ + bias);

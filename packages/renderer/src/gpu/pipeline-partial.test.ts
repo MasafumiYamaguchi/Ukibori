@@ -7,6 +7,7 @@ import type { FrameKey } from "./dirty";
 import { planPartialScene } from "./tiles";
 import { PARTIAL_DISPATCH_RATIO } from "./tiles";
 import { MASK_META_FULL_SENTINEL } from "./height-pass-wgsl";
+import { SHADOW_TILE_WORKGROUP_SIZE, shadowTileCount } from "./shadow-pass-wgsl";
 import { computeVisibility } from "../shadow";
 import { reconstructVisibility } from "../shadow-reconstruct";
 import { computeNormals, shadeHeightField } from "../lighting";
@@ -449,7 +450,11 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
       expect(entry).toBe(`dispatch(${bandWorkgroups})`);
     }
     expect(dispatchesOf(1)).toEqual([`dispatch(${haloWorkgroups})`]); // normal
-    expect(dispatchesOf(2)).toEqual([`dispatch(${bandWorkgroups})`]); // shadow
+    // shadow: the full-frame caster tile-bound build, then the band march
+    const tileWorkgroups = Math.ceil(
+      (shadowTileCount(RENDER_WIDTH) * shadowTileCount(RENDER_HEIGHT)) / SHADOW_TILE_WORKGROUP_SIZE,
+    );
+    expect(dispatchesOf(2)).toEqual([`dispatch(${tileWorkgroups})`, `dispatch(${bandWorkgroups})`]);
     expect(dispatchesOf(3)).toEqual([`dispatch(${haloWorkgroups})`]); // #53 recon
     expect(dispatchesOf(4)).toEqual([`dispatch(${haloWorkgroups})`]); // lighting
     // the band is threaded into every packed uniform

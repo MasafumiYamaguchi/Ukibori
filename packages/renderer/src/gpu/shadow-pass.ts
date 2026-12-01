@@ -26,6 +26,7 @@ import type {
   GpuBindGroupLayoutLike,
   GpuBindGroupLike,
   GpuComputeDeviceLike,
+  GpuComputePassEncoderLike,
   GpuComputePipelineLike,
   GpuLimitsLike,
   GpuPipelineLayoutLike,
@@ -46,7 +47,10 @@ import {
   SHADOW_OUTPUT_BYTES_PER_TEXEL,
   SHADOW_PARAMS_BYTE_LENGTH,
   SHADOW_PASS_WGSL,
+  SHADOW_TILE_MAX_WGSL,
+  SHADOW_TILE_WORKGROUP_SIZE,
   SHADOW_WORKGROUP_SIZE,
+  shadowTileCount,
 } from "./shadow-pass-wgsl";
 
 /**
@@ -145,8 +149,19 @@ import {
  * AABB of casting surface footprints (packed into the direction table's w
  * padding lanes) and skips empty-space bilinear reads when the zero base plane
  * cannot occlude. These are conservative hints only: the caster height field
- * remains the source of truth, no extra pass/buffer/upload is introduced, and
- * the retained/partial scheduling contract is unchanged.
+ * remains the source of truth and the retained/partial scheduling contract is
+ * unchanged.
+ *
+ * ## Tile empty-space skip
+ *
+ * Every dispatch (full frame, band and limit-split alike) first rebuilds a
+ * small pass-owned `casterTileMax` buffer — one conservative caster-height
+ * upper bound per `SHADOW_TILE_SIZE`-square tile — from the bound caster
+ * field, in the SAME compute pass right before the march dispatch (on a
+ * limit-split frame, inside the first chunk's pass, so it completes before
+ * any march chunk). Nothing is retained across dispatches, so a stale bound
+ * can never be read. The march binds it read-only and skips rising-ray steps
+ * the bound proves lit; see `shadow-pass-wgsl.ts` for the proof.
  *
  * ## Structural device interface
  *
@@ -381,13 +396,18 @@ export function shadowHeightBindingsFromHeightPass(snapshot: HeightPassSnapshot)
   };
 }
 
-type ShadowAllocationName = "uniform" | "outVisibility";
+type ShadowAllocationName = "uniform" | "outVisibility" | "casterTileMax";
 
 interface CachedShadowPipeline {
   layout: GpuBindGroupLayoutLike;
   pipelineLayout: GpuPipelineLayoutLike;
   pipeline: GpuComputePipelineLike;
   module: GpuShaderModuleLike;
+  /** caster tile-bound build (runs before the march in the same pass) */
+  tileLayout: GpuBindGroupLayoutLike;
+  tilePipelineLayout: GpuPipelineLayoutLike;
+  tilePipeline: GpuComputePipelineLike;
+  tileModule: GpuShaderModuleLike;
 }
 
 interface CasterInfo {
@@ -481,6 +501,10 @@ export class ShadowPass {
     );
     const outputBytes = texelCount * SHADOW_OUTPUT_BYTES_PER_TEXEL;
     const fieldBindingBytes = texelCount * 4;
+    const tileCount = shadowTileCount(header.renderWidth) * shadowTileCount(header.renderHeight);
+    const tileMaxBytes = tileCount * 4;
+    // Grid-stride build: never more workgroups than one dimension allows.
+    const tileWorkgroups = Math.min(Math.ceil(tileCount / SHADOW_TILE_WORKGROUP_SIZE), maxWorkgroups);
     const surfacesBindingBytes = Math.max(header.surfaceCount * SURFACE_STRIDE, SURFACE_STRIDE);
     this.assertStorageBindingsWithinLimit([
       ["height input", fieldBindingBytes],
@@ -488,15 +512,20 @@ export class ShadowPass {
       ["objectId input", fieldBindingBytes],
       ["surfaces input", surfacesBindingBytes],
       ["shadow output", outputBytes],
+      ["caster tile max", tileMaxBytes],
     ]);
     this.assertAllocationWithinLimits(SHADOW_PARAMS_BYTE_LENGTH, "params uniform");
     this.assertAllocationWithinLimits(outputBytes, "shadow output");
+    this.assertAllocationWithinLimits(tileMaxBytes, "caster tile max");
 
     const caster = this.readCasterInfo(scene.bytes, header);
 
     this.ensureAllocation("uniform", SHADOW_PARAMS_BYTE_LENGTH, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
     this.ensureAllocation("outVisibility", outputBytes, SHADOW_PASS_OUTPUT_USAGE);
+    // COPY_SRC only so tests can inspect the bounds; never mapped.
+    this.ensureAllocation("casterTileMax", tileMaxBytes, GPU_USAGE_STORAGE | GPU_USAGE_COPY_SRC);
     const uniform = this.allocation("uniform");
+    const tileMax = this.allocation("casterTileMax");
 
     const cached = this.ensurePipeline();
     const group = this.device.createBindGroup({
@@ -530,8 +559,38 @@ export class ShadowPass {
           binding: 5,
           resource: { buffer: this.allocation("outVisibility"), size: outputBytes },
         },
+        {
+          binding: 6,
+          resource: { buffer: tileMax, size: tileMaxBytes },
+        },
       ],
     });
+    const tileGroup = this.device.createBindGroup({
+      label: "ukibori-shadow-tile-max",
+      layout: cached.tileLayout,
+      entries: [
+        {
+          binding: 0,
+          resource: { buffer: uniform, size: SHADOW_PARAMS_BYTE_LENGTH },
+        },
+        {
+          binding: 1,
+          resource: { buffer: input.casterHeight.buffer, size: fieldBindingBytes },
+        },
+        {
+          binding: 2,
+          resource: { buffer: tileMax, size: tileMaxBytes },
+        },
+      ],
+    });
+    // The build reads only width/height from the uniform, which every chunk
+    // packs identically. A compute pass makes each dispatch its own usage
+    // scope, so the march dispatch that follows observes the build's writes.
+    const encodeTileBuild = (pass: GpuComputePassEncoderLike): void => {
+      pass.setPipeline(cached.tilePipeline);
+      pass.setBindGroup(0, tileGroup);
+      pass.dispatchWorkgroups(tileWorkgroups);
+    };
 
     let submissions = 0;
     // #41 area-light sampling state: the light's angular radius comes from
@@ -560,6 +619,7 @@ export class ShadowPass {
           ? undefined
           : { timestampWrites: input.timestampWrites },
       );
+      encodeTileBuild(pass);
       pass.setPipeline(cached.pipeline);
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(dispatchCountX);
@@ -595,6 +655,10 @@ export class ShadowPass {
         const pass = encoder.beginComputePass(
           chunkTimestampDescriptor(input.timestampWrites, chunkIndex === 0, chunkIndex === chunks.length - 1),
         );
+        if (chunkIndex === 0) {
+          // Rebuilt once per dispatch, ahead of every march chunk.
+          encodeTileBuild(pass);
+        }
         pass.setPipeline(cached.pipeline);
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(chunk.workgroups);
@@ -996,7 +1060,9 @@ export class ShadowPass {
       return this.cached;
     }
     // Explicit layouts only (never layout: "auto"). Storage count per
-    // stage: 5 read-only + 1 output = 6, below the spec-minimum 8.
+    // stage: the march binds 5 read-only (height, casterHeight, objectId,
+    // surfaces, casterTileMax) + 1 output = 6, the tile build 1 read-only +
+    // 1 read_write = 2; both are below the spec-minimum 8.
     const layout = this.device.createBindGroupLayout({
       label: "ukibori-shadow-pass",
       entries: [
@@ -1054,6 +1120,15 @@ export class ShadowPass {
             minBindingSize: SHADOW_OUTPUT_BYTES_PER_TEXEL, // one f32 scalar
           },
         },
+        {
+          binding: 6,
+          visibility: COMPUTE_STAGE_VISIBILITY,
+          buffer: {
+            type: "read-only-storage",
+            hasDynamicOffset: false,
+            minBindingSize: 4, // at least one f32 tile bound
+          },
+        },
       ],
     });
     const module = this.device.createShaderModule({
@@ -1069,7 +1144,61 @@ export class ShadowPass {
       layout: pipelineLayout,
       compute: { module, entryPoint: "main" },
     });
-    this.cached = { layout, pipelineLayout, pipeline, module };
+    const tileLayout = this.device.createBindGroupLayout({
+      label: "ukibori-shadow-tile-max",
+      entries: [
+        {
+          binding: 0,
+          visibility: COMPUTE_STAGE_VISIBILITY,
+          buffer: {
+            type: "uniform",
+            hasDynamicOffset: false,
+            minBindingSize: SHADOW_PARAMS_BYTE_LENGTH,
+          },
+        },
+        {
+          binding: 1,
+          visibility: COMPUTE_STAGE_VISIBILITY,
+          buffer: {
+            type: "read-only-storage",
+            hasDynamicOffset: false,
+            minBindingSize: 4, // at least one f32 caster texel
+          },
+        },
+        {
+          binding: 2,
+          visibility: COMPUTE_STAGE_VISIBILITY,
+          buffer: {
+            type: "storage",
+            hasDynamicOffset: false,
+            minBindingSize: 4, // at least one f32 tile bound
+          },
+        },
+      ],
+    });
+    const tileModule = this.device.createShaderModule({
+      code: SHADOW_TILE_MAX_WGSL,
+      label: "ukibori-shadow-tile-max",
+    });
+    const tilePipelineLayout = this.device.createPipelineLayout({
+      label: "ukibori-shadow-tile-max",
+      bindGroupLayouts: [tileLayout],
+    });
+    const tilePipeline = this.device.createComputePipeline({
+      label: "ukibori-shadow-tile-max",
+      layout: tilePipelineLayout,
+      compute: { module: tileModule, entryPoint: "main" },
+    });
+    this.cached = {
+      layout,
+      pipelineLayout,
+      pipeline,
+      module,
+      tileLayout,
+      tilePipelineLayout,
+      tilePipeline,
+      tileModule,
+    };
     return this.cached;
   }
 }

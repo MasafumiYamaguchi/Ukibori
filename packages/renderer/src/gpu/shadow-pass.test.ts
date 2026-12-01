@@ -26,7 +26,12 @@ import {
   SHADOW_OUTPUT_BYTES_PER_TEXEL,
   SHADOW_PARAMS_BYTE_LENGTH,
   SHADOW_PASS_WGSL,
+  SHADOW_TILE_MAX_WGSL,
+  SHADOW_TILE_PAD,
+  SHADOW_TILE_SIZE,
+  SHADOW_TILE_WORKGROUP_SIZE,
   SHADOW_WORKGROUP_SIZE,
+  shadowTileCount,
 } from "./shadow-pass-wgsl";
 import {
   SHADOW_PASS_OUTPUT_USAGE,
@@ -388,18 +393,20 @@ describe("ShadowPass — pipeline caching and explicit layouts", () => {
     const { input } = dispatchHeightAndInput(heightSetup(), shadowScene());
     const pass = new ShadowPass(mock);
     pass.dispatch(input);
-    expect(mock.shaderModules).toHaveLength(1);
+    // march + caster tile-bound build
+    expect(mock.shaderModules).toHaveLength(2);
     expect(mock.shaderModules[0]).toBe(SHADOW_PASS_WGSL);
-    expect(mock.bindGroupLayouts).toHaveLength(1);
-    expect(mock.pipelineLayouts).toHaveLength(1);
-    expect(mock.pipelines).toHaveLength(1);
+    expect(mock.shaderModules[1]).toBe(SHADOW_TILE_MAX_WGSL);
+    expect(mock.bindGroupLayouts).toHaveLength(2);
+    expect(mock.pipelineLayouts).toHaveLength(2);
+    expect(mock.pipelines).toHaveLength(2);
 
     pass.dispatch(input);
     pass.dispatch({ ...input, options: { bias: 1 } });
-    expect(mock.shaderModules).toHaveLength(1); // cached, no recompile
-    expect(mock.bindGroupLayouts).toHaveLength(1);
-    expect(mock.pipelineLayouts).toHaveLength(1);
-    expect(mock.pipelines).toHaveLength(1);
+    expect(mock.shaderModules).toHaveLength(2); // cached, no recompile
+    expect(mock.bindGroupLayouts).toHaveLength(2);
+    expect(mock.pipelineLayouts).toHaveLength(2);
+    expect(mock.pipelines).toHaveLength(2);
   });
 
   it("uses an explicit pipeline layout (never layout: 'auto')", () => {
@@ -409,6 +416,8 @@ describe("ShadowPass — pipeline caching and explicit layouts", () => {
     pass.dispatch(input);
     expect(mock.pipelines[0].layout).toBe(mock.pipelineLayouts[0].layout);
     expect(mock.pipelineLayouts[0].bindGroupLayouts[0]).toBe(mock.bindGroupLayouts[0].layout);
+    expect(mock.pipelines[1].layout).toBe(mock.pipelineLayouts[1].layout);
+    expect(mock.pipelineLayouts[1].bindGroupLayouts[0]).toBe(mock.bindGroupLayouts[1].layout);
   });
 
   it("pins the bind group layout entries with shader-derived minimum sizes", () => {
@@ -417,7 +426,7 @@ describe("ShadowPass — pipeline caching and explicit layouts", () => {
     const pass = new ShadowPass(mock);
     pass.dispatch(input);
     const entries = mock.bindGroupLayouts[0].entries;
-    expect(entries).toHaveLength(6);
+    expect(entries).toHaveLength(7);
     expect(entries[0]).toMatchObject({
       binding: 0,
       visibility: COMPUTE_STAGE_VISIBILITY,
@@ -436,9 +445,24 @@ describe("ShadowPass — pipeline caching and explicit layouts", () => {
       visibility: COMPUTE_STAGE_VISIBILITY,
       buffer: { type: "storage", hasDynamicOffset: false, minBindingSize: SHADOW_OUTPUT_BYTES_PER_TEXEL },
     });
+    expect(entries[6]).toMatchObject({
+      binding: 6,
+      visibility: COMPUTE_STAGE_VISIBILITY,
+      buffer: { type: "read-only-storage", hasDynamicOffset: false, minBindingSize: 4 },
+    });
     // storage budget: 5 read-only + 1 output = 6 stage bindings (the
     // uniform does not count toward the per-stage storage limit)
-    expect(COUNT_STORAGE(entries)).toBe(5);
+    expect(COUNT_STORAGE(entries)).toBe(6);
+    // the caster tile-bound build: uniform + caster field + tile bounds
+    const tileEntries = mock.bindGroupLayouts[1].entries;
+    expect(tileEntries).toHaveLength(3);
+    expect(tileEntries[0]).toMatchObject({
+      binding: 0,
+      buffer: { type: "uniform", minBindingSize: SHADOW_PARAMS_BYTE_LENGTH },
+    });
+    expect(tileEntries[1]).toMatchObject({ binding: 1, buffer: { type: "read-only-storage", minBindingSize: 4 } });
+    expect(tileEntries[2]).toMatchObject({ binding: 2, buffer: { type: "storage", minBindingSize: 4 } });
+    expect(COUNT_STORAGE(tileEntries)).toBe(2);
   });
 });
 
@@ -449,7 +473,7 @@ describe("ShadowPass — direct input-buffer identity and provenance", () => {
     const pass = new ShadowPass(mock);
     pass.dispatch(input);
     const group = mock.bindGroups[0];
-    expect(group.entries).toHaveLength(6);
+    expect(group.entries).toHaveLength(7);
     expect(group.entries[1].resource.buffer).toBe(input.height.buffer);
     expect(group.entries[2].resource.buffer).toBe(input.casterHeight.buffer);
     expect(group.entries[3].resource.buffer).toBe(input.objectId.buffer);
@@ -462,10 +486,23 @@ describe("ShadowPass — direct input-buffer identity and provenance", () => {
       100 * 80 * 4,
       2 * SURFACE_STRIDE,
       100 * 80 * 4,
+      shadowTileCount(100) * shadowTileCount(80) * 4,
     ]);
-    // the pass owns exactly two allocations (uniform + output); no copies of
-    // the input fields exist anywhere
+    // the pass owns exactly three allocations (uniform + output + caster tile
+    // bounds); no copies of the input fields exist anywhere
     expect(pass.getSnapshot().output.buffer).toBe(group.entries[5].resource.buffer);
+    // the tile build binds the same uniform, the exact caster field and the
+    // same tile-bound allocation the march reads
+    const tileGroup = mock.bindGroups[1];
+    expect(tileGroup.layout).toBe(mock.bindGroupLayouts[1].layout);
+    expect(tileGroup.entries[0].resource.buffer).toBe(group.entries[0].resource.buffer);
+    expect(tileGroup.entries[1].resource.buffer).toBe(input.casterHeight.buffer);
+    expect(tileGroup.entries[2].resource.buffer).toBe(group.entries[6].resource.buffer);
+    expect(tileGroup.entries.map((entry) => entry.resource.size)).toEqual([
+      SHADOW_PARAMS_BYTE_LENGTH,
+      100 * 80 * 4,
+      shadowTileCount(100) * shadowTileCount(80) * 4,
+    ]);
   });
 
   it("binds a one-record surfaces range for an empty logical scene section", () => {
@@ -820,14 +857,23 @@ describe("ShadowPass — command order and dispatch dims", () => {
     expect(encoder.passes).toHaveLength(1);
     const compute = encoder.passes[0];
     expect(compute.calls.pipeline).toBe(mock.pipelines[0].pipeline);
+    // the caster tile-bound build runs first in the SAME pass, then the march
+    const tileWorkgroups = Math.ceil((shadowTileCount(150) * shadowTileCount(120)) / SHADOW_TILE_WORKGROUP_SIZE);
+    expect(compute.calls.bindGroups.map((entry) => entry.bindGroup)).toEqual([
+      mock.bindGroups[1].bindGroup,
+      mock.bindGroups[0].bindGroup,
+    ]);
     expect(compute.log).toEqual([
+      "setPipeline",
+      "setBindGroup(0)",
+      `dispatch(${tileWorkgroups})`,
       "setPipeline",
       "setBindGroup(0)",
       `dispatch(${Math.ceil(18000 / SHADOW_WORKGROUP_SIZE)})`,
       "end",
     ]);
     // one invocation per render texel: ceil division of the texel count
-    expect(compute.calls.dispatch[0]).toEqual({
+    expect(compute.calls.dispatch[1]).toEqual({
       x: Math.ceil(18000 / SHADOW_WORKGROUP_SIZE),
       y: 1,
       z: 1,
@@ -843,7 +889,7 @@ describe("ShadowPass — command order and dispatch dims", () => {
     const { input } = dispatchHeightAndInput(heightSetup(), shadowScene());
     const pass = new ShadowPass(mock);
     const first = pass.dispatch(input);
-    expect(first.newAllocations).toBe(2); // uniform + output
+    expect(first.newAllocations).toBe(3); // uniform + output + caster tile bounds
     const second = pass.dispatch({ ...input, options: { stepSize: 1, bias: 0, maxDistance: 20 } });
     expect(second.newAllocations).toBe(0);
     expect(mock.writes).toHaveLength(2);
@@ -873,14 +919,14 @@ describe("ShadowPass — command order and dispatch dims", () => {
 });
 
 describe("ShadowPass — allocation reuse, snapshot and disposal", () => {
-  it("allocates uniform + output on the first dispatch and reuses them", () => {
+  it("allocates uniform + output + caster tile bounds on the first dispatch and reuses them", () => {
     const { mock } = setup();
     const { input } = dispatchHeightAndInput(heightSetup(), shadowScene());
     const pass = new ShadowPass(mock);
     const first = pass.dispatch(input);
-    expect(first.newAllocations).toBe(2);
-    expect(first.allocationCount).toBe(2);
-    expect(mock.created).toHaveLength(2); // uniform + output only
+    expect(first.newAllocations).toBe(3);
+    expect(first.allocationCount).toBe(3);
+    expect(mock.created).toHaveLength(3); // uniform + output + tile bounds only
     const shadowBuffers = mock.created.map((c) => c.buffer);
     const second = pass.dispatch(input);
     expect(second.newAllocations).toBe(0);
@@ -895,7 +941,7 @@ describe("ShadowPass — allocation reuse, snapshot and disposal", () => {
     const wide = createScene({ width: 300, height: 200, surfaces: [] });
     const wideInput = dispatchHeightAndInput(heightSetup(), wide).input;
     const grown = pass.dispatch(wideInput);
-    expect(grown.newAllocations).toBe(1); // only the output grows
+    expect(grown.newAllocations).toBe(2); // the output and the tile bounds grow
     expect(mock.created.some((c) => c.buffer.destroyed)).toBe(true);
     // back to a smaller extent: nothing shrinks
     const again = pass.dispatch(input);
@@ -910,6 +956,7 @@ describe("ShadowPass — allocation reuse, snapshot and disposal", () => {
     const byLabel = new Map(mock.created.map((c) => [c.desc.label ?? "", c.desc.usage]));
     expect(byLabel.get("ukibori-uniform")).toBe(0x40 | 0x8); // UNIFORM | COPY_DST
     expect(byLabel.get("ukibori-outVisibility")).toBe(SHADOW_PASS_OUTPUT_USAGE);
+    expect(byLabel.get("ukibori-casterTileMax")).toBe(GPU_USAGE_STORAGE | 0x4); // STORAGE | COPY_SRC
     expect(SHADOW_PASS_OUTPUT_USAGE).toBe(0x80 | 0x4 | 0x8); // STORAGE | COPY_SRC | COPY_DST
     for (const { buffer } of mock.created) {
       expect(buffer.usage & 0x1).toBe(0);
@@ -1052,11 +1099,58 @@ describe("ShadowPass — pre-device rejection", () => {
     const stats = pass.dispatch(input);
     expect(stats.submissions).toBe(4);
     expect(mock.encoders).toHaveLength(4);
-    for (const encoder of mock.encoders) {
+    mock.encoders.forEach((encoder, index) => {
       expect(encoder.passes).toHaveLength(1);
-      expect(encoder.passes[0].calls.dispatch[0]).toEqual({ x: 32, y: 1, z: 1 });
-    }
+      // the caster tile bounds are rebuilt once, in the FIRST chunk's pass,
+      // before any march chunk reads them
+      const dispatches = encoder.passes[0].calls.dispatch;
+      expect(dispatches).toHaveLength(index === 0 ? 2 : 1);
+      if (index === 0) {
+        expect(dispatches[0]).toEqual({
+          x: Math.ceil((shadowTileCount(100) * shadowTileCount(80)) / SHADOW_TILE_WORKGROUP_SIZE),
+          y: 1,
+          z: 1,
+        });
+      }
+      expect(dispatches.at(-1)).toEqual({ x: 32, y: 1, z: 1 });
+    });
     expect(pass.getSnapshot().lastDispatch.workgroupCountX).toBe(125); // unchanged total
+  });
+
+  it("caps the grid-stride tile-bound build at maxComputeWorkgroupsPerDimension", () => {
+    const mock = new MockDevice({ maxComputeWorkgroupsPerDimension: 8 });
+    // rows of 400 texels fit one 8-workgroup march chunk; 13 x 63 tiles do not
+    const tall = createScene({ ...shadowScene(), width: 400, height: 2000 });
+    const { input } = dispatchHeightAndInput(heightSetup(), tall);
+    const pass = new ShadowPass(mock);
+    pass.dispatch(input);
+    const tiles = shadowTileCount(400) * shadowTileCount(2000);
+    expect(Math.ceil(tiles / SHADOW_TILE_WORKGROUP_SIZE)).toBeGreaterThan(8);
+    // the first chunk's pass carries the single (capped) build dispatch; the
+    // shader strides over every tile with num_workgroups
+    expect(mock.encoders[0].passes[0].calls.dispatch[0]).toEqual({ x: 8, y: 1, z: 1 });
+    expect(mock.encoders.length).toBeGreaterThan(1); // the march itself is chunked
+    const withBuild = mock.encoders.filter((encoder) => encoder.passes[0].calls.dispatch.length === 2);
+    expect(withBuild).toEqual([mock.encoders[0]]);
+    expect(SHADOW_TILE_MAX_WGSL).toContain("let stride = workgroups.x * SHADOW_TILE_WORKGROUP_SIZE;");
+    expect(SHADOW_TILE_MAX_WGSL).toContain("for (var tile = gid.x; tile < tileCount; tile += stride) {");
+  });
+
+  it("rebuilds every tile bound on a band (region) dispatch", () => {
+    const { mock } = setup();
+    const { input } = dispatchHeightAndInput(heightSetup(), shadowScene()); // 100x80
+    const pass = new ShadowPass(mock);
+    pass.dispatch(input);
+    pass.dispatch({ ...input, region: { y0: 20, y1: 29 } });
+    const compute = mock.encoders[1].passes[0];
+    // full-frame tile build (never region-limited), then the band march
+    expect(compute.calls.dispatch).toEqual([
+      { x: Math.ceil((shadowTileCount(100) * shadowTileCount(80)) / SHADOW_TILE_WORKGROUP_SIZE), y: 1, z: 1 },
+      { x: Math.ceil((100 * 10) / SHADOW_WORKGROUP_SIZE), y: 1, z: 1 },
+    ]);
+    // the tile group of THIS dispatch binds the full tile range
+    const tileGroups = mock.bindGroups.filter((group) => group.layout === mock.bindGroupLayouts[1].layout);
+    expect(tileGroups.at(-1)!.entries[2].resource.size).toBe(shadowTileCount(100) * shadowTileCount(80) * 4);
   });
 
   it("rejects a scene so large even the stable defaults exceed the step cap", () => {
@@ -1184,6 +1278,33 @@ describe("ShadowPass shader — binding contract", () => {
     // comparison; descending rays still read it because zero may occlude.
     expect(SHADOW_PASS_WGSL).toContain("threshold >= 0.0");
     expect(SHADOW_PASS_WGSL).toContain("continue;");
+  });
+
+  it("pins the caster tile-bound build and the rising-ray tile skip", () => {
+    expect(SHADOW_TILE_SIZE).toBe(32);
+    expect(SHADOW_TILE_PAD).toBe(2);
+    expect(shadowTileCount(1)).toBe(1);
+    expect(shadowTileCount(SHADOW_TILE_SIZE)).toBe(1);
+    expect(shadowTileCount(SHADOW_TILE_SIZE + 1)).toBe(2);
+    expect(SHADOW_PASS_WGSL).toContain("@group(0) @binding(6) var<storage, read> casterTileMax: array<f32>;");
+    expect(SHADOW_TILE_MAX_WGSL).toContain("@group(0) @binding(0) var<uniform> params: ShadowPassParams;");
+    expect(SHADOW_TILE_MAX_WGSL).toContain("@group(0) @binding(1) var<storage, read> inCasterHeight: array<f32>;");
+    expect(SHADOW_TILE_MAX_WGSL).toContain("@group(0) @binding(2) var<storage, read_write> casterTileMax: array<f32>;");
+    // the same params struct layout as the march
+    expect(SHADOW_TILE_MAX_WGSL).toContain("width: u32,           // 48");
+    expect(SHADOW_TILE_MAX_WGSL).toContain("height: u32,          // 52");
+    // NaN-ignoring reductions and the documented upper-bound slack
+    expect(SHADOW_TILE_MAX_WGSL).toContain("if (value > highest) {");
+    expect(SHADOW_TILE_MAX_WGSL).toContain("let slack = magnitude * 0x1p-16f + 0x1p-100f;");
+    expect(SHADOW_TILE_MAX_WGSL).not.toMatch(/\bmax\(/);
+    // the skip is limited to rising rays, compares the historical threshold
+    // and re-verifies the accepted step with the historical expressions
+    expect(SHADOW_PASS_WGSL).toContain("if (dz >= 0.0) {\n      let tile = casterBaseTexel(sx, sy) / SHADOW_TILE_SIZE;");
+    expect(SHADOW_PASS_WGSL).toContain("if (threshold >= casterTileMax[tile.y * tilesX + tile.x]) {");
+    expect(SHADOW_PASS_WGSL).toContain("let probe = casterBaseTexel(px + dx * candidateT, py + dy * candidateT);");
+    // sampleCasterHeight keeps the historical bilinear expressions
+    expect(SHADOW_PASS_WGSL).toContain("let top = v00 + (v10 - v00) * tx;");
+    expect(SHADOW_PASS_WGSL).toContain("return top + (bottom - top) * ty;");
   });
 
   it("pins the #57 exact caster-interval and rising-ray early-out contract", () => {

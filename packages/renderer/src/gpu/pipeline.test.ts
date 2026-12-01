@@ -328,7 +328,7 @@ describe("GpuScenePipeline —full-chain orchestrator", () => {
     expect(stats.upload.allocationCount).toBe(5);
     expect(stats.height.composePasses).toBe(5);
     expect(stats.normal.allocationCount).toBe(2);
-    expect(stats.shadow.allocationCount).toBe(2);
+    expect(stats.shadow.allocationCount).toBe(3); // uniform, output, caster tile bounds
     expect(stats.lighting.allocationCount).toBe(4);
     expect(stats.presentation.allocationCount).toBe(1);
   });
