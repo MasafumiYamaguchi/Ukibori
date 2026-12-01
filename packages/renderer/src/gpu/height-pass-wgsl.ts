@@ -21,8 +21,10 @@ import { WGSL_SCENE_BASE, WGSL_SCENE_BINDINGS } from "./wgsl";
  *
  * ## Passes
  *
- * The mask-SDF pass writes the padded signed-distance workspace. The
- * composition stage is split into FIVE output-specific compute passes
+ * The mask-SDF stage (three compute passes of one module: seed rows, seed
+ * columns, bounded refine; see `MASK_SDF_WGSL`) writes the padded
+ * signed-distance workspace with 5 scene storage bindings + maskMeta +
+ * maskWorkspace + maskSeedScratch = 8. The composition stage is split into FIVE output-specific compute passes
  * (height, coverage, objectId, materialId, casterHeight) so each stage
  * stays within `maxStorageBuffersPerShaderStage` (spec minimum 8): 5 scene
  * storage bindings + maskMeta + maskWorkspace + exactly ONE output storage
@@ -41,9 +43,13 @@ import { WGSL_SCENE_BASE, WGSL_SCENE_BINDINGS } from "./wgsl";
  * | 1       | storage  | storage           | maskMeta: array<u32> workspace byte  |
  * |         |          |                   | offsets (one u32 per mask)           |
  * | 2       | storage  | storage           | maskWorkspace: array<f32> (padded    |
- * |         |          |                   | SDF grids, SDF pass writes, compose  |
- * |         |          |                   | reads)                               |
- * | 3       | —        | storage           | exactly ONE output (varies per pass) |
+ * |         |          |                   | SDF grids, SDF passes write, compose |
+ * |         |          |                   | reads; the SDF module views it as    |
+ * |         |          |                   | u32 bits)                            |
+ * | 3       | storage  | storage           | SDF: maskSeedScratch array<u32> (row |
+ * |         |          |                   | seed distances, workspace layout);   |
+ * |         |          |                   | compose: exactly ONE output (varies  |
+ * |         |          |                   | per pass)                            |
  *
  * ## HeightPassParams — 16 bytes, align 16, little-endian host packing
  *
@@ -168,14 +174,33 @@ fn composeSurfaceIndex(k: u32) -> u32 {
 }
 `;
 
+/**
+ * Largest padded mask extent (`width + 2` or `height + 2`) the GPU mask-SDF
+ * stage accepts. The seed passes keep squared distances on the 2x grid as
+ * u32: |dx2|, |dy2| < 2 * extent, so a squared distance is below
+ * 2 * (2 * 16384)^2 = 2^31, and the widened search bound of the refine pass
+ * stays below 2.2e9 — all strictly under the u32 "no contour" sentinel.
+ * `HeightPass` rejects larger masks before any device call.
+ */
+export const MASK_SDF_MAX_PADDED_EXTENT = 16384;
+
 const SDF_GROUP1 = /* wgsl */ `
-@group(1) @binding(2) var<storage, read_write> maskWorkspace: array<f32>;
+// The workspace is viewed as raw u32 bits here: the seed passes park 2x-grid
+// squared distances in it, and the refine pass overwrites every cell with
+// the f32 bit pattern of the signed distance the compose passes read.
+@group(1) @binding(2) var<storage, read_write> maskWorkspace: array<u32>;
+// Per-(block row, cell column) squared distance to the nearest contour block
+// of that row (seed rows pass); laid out like the workspace.
+@group(1) @binding(3) var<storage, read_write> maskSeedScratch: array<u32>;
 
 const PAD: u32 = 1u;                          // virtual one-cell transparent padding
 const ALPHA_FORMAT_F32: u32 = 0u;
 const ALPHA_FORMAT_U8: u32 = 1u;
 // Largest finite f32 (used as the "no segment" sentinel in the SDF scan).
 const F32_MAX: f32 = 3.4028234663852886e+38;
+// "No contour block" sentinel of the u32 seed distances. Every real squared
+// distance is < 2^31 (see MASK_SDF_MAX_PADDED_EXTENT on the host).
+const NO_SEED: u32 = 0xffffffffu;
 
 fn readAlphaByte(blobSectionOffset: u32, index: u32) -> u32 {
   let byteOffset = blobSectionOffset + index;
@@ -242,52 +267,91 @@ fn joinDistance2(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, center: vec2<f32>, ha
 fn isHard(a: f32) -> bool {
   return a == 0.0 || a == 1.0;
 }
-`;
 
-/**
- * Mask-SDF pass: generates the signed distance field of every mask from the
- * UPLOADED alpha (never from a CPU-built SDF). It mirrors the CPU oracle
- * `computeMaskSdf`:
- *
- * - the silhouette is the 0.5 iso-contour of coverage, recovered as a
- *   polyline by marching squares over the padded cell centers
- * - the raster is padded with one virtual transparent cell so ink touching
- *   the edge has a proper outer boundary (the padded grid is kept in the
- *   result)
- * - between neighboring centers on opposite sides of 0.5 the contour crosses
- *   where linear interpolation of coverage reaches 0.5, so an anti-aliased
- *   raster yields sub-pixel outline positions
- * - a block with no partial coverage keeps a square corner (crossings joined
- *   through the block center), so a binary raster keeps its exact
- *   pixel-staircase outline
- * - each cell takes the minimum distance over every block's segments by a
- *   full scan, signed negative inside (`distance < 0` is coverage)
- *
- * The scan is exhaustive rather than accelerated; the CPU oracle bounds its
- * search but reaches the same minimum.
- *
- * Reads sceneHeader (maskCount), the ABI MaskRecords (width/height/format/
- * pixelOffset), maskPixels (alpha) and maskMeta (workspace byte offsets);
- * the remaining scene bindings are declared and bound but only the SDF
- * inputs are read here. Storage bindings: 5 scene + maskMeta + workspace = 7.
- */
-export const MASK_SDF_WGSL = /* wgsl */ `
-${WGSL_SCENE_BASE}
-${WGSL_SCENE_BINDINGS}
-${PARAMS_STRUCT}
-${CANDIDATE_CORE}
-${SDF_GROUP1}
+// Marching-squares case of a block from its four corner coverages.
+fn blockCode(a00: f32, a10: f32, a11: f32, a01: f32) -> u32 {
+  var code = 0u;
+  if (a00 >= 0.5) { code |= 1u; }
+  if (a10 >= 0.5) { code |= 2u; }
+  if (a11 >= 0.5) { code |= 4u; }
+  if (a01 >= 0.5) { code |= 8u; }
+  return code;
+}
 
-@compute @workgroup_size(WORKGROUP_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let g = gid.x;
-  if (g >= params.totalMaskCells) {
-    return; // in-shader bounds guard
+// True when the block whose top-left center is (rr, cc) holds a contour
+// segment (exactly the blocks blockDistance2 measures).
+fn blockHasContour(maskIndex: u32, rr: u32, cc: u32) -> bool {
+  let code = blockCode(
+    coverageAt(maskIndex, rr, cc),
+    coverageAt(maskIndex, rr, cc + 1u),
+    coverageAt(maskIndex, rr + 1u, cc + 1u),
+    coverageAt(maskIndex, rr + 1u, cc),
+  );
+  return code != 0u && code != 15u;
+}
+
+// Squared distance from center to the contour segments of the block whose
+// top-left center is (rr, cc); F32_MAX when the block holds none.
+fn blockDistance2(maskIndex: u32, rr: u32, cc: u32, center: vec2<f32>) -> f32 {
+  let a00 = coverageAt(maskIndex, rr, cc);
+  let a10 = coverageAt(maskIndex, rr, cc + 1u);
+  let a01 = coverageAt(maskIndex, rr + 1u, cc);
+  let a11 = coverageAt(maskIndex, rr + 1u, cc + 1u);
+  let code = blockCode(a00, a10, a11, a01);
+  var best = F32_MAX;
+  if (code != 0u && code != 15u) {
+    let x0 = f32(cc);
+    let y0 = f32(rr);
+    // Crossings on the four sides; only those the case uses are read.
+    let top = vec2<f32>(x0 + contourCrossing(a00, a10), y0);
+    let bottom = vec2<f32>(x0 + contourCrossing(a01, a11), y0 + 1.0);
+    let left = vec2<f32>(x0, y0 + contourCrossing(a00, a01));
+    let right = vec2<f32>(x0 + 1.0, y0 + contourCrossing(a10, a11));
+    let mid = vec2<f32>(x0 + 0.5, y0 + 0.5);
+    let hard = isHard(a00) && isHard(a10) && isHard(a01) && isHard(a11);
+    if (code == 1u || code == 14u) {
+      best = min(best, joinDistance2(center, left, top, mid, hard));
+    } else if (code == 2u || code == 13u) {
+      best = min(best, joinDistance2(center, top, right, mid, hard));
+    } else if (code == 4u || code == 11u) {
+      best = min(best, joinDistance2(center, right, bottom, mid, hard));
+    } else if (code == 8u || code == 7u) {
+      best = min(best, joinDistance2(center, bottom, left, mid, hard));
+    } else if (code == 3u || code == 12u) {
+      best = min(best, segmentDistance2(center, left, right));
+    } else if (code == 6u || code == 9u) {
+      best = min(best, segmentDistance2(center, top, bottom));
+    } else {
+      // Two inked diagonal centers: connected ink cuts off the two empty
+      // corners, otherwise each inked corner is cut off on its own.
+      let connected = ((a00 + a10) + (a01 + a11)) * 0.25 >= 0.5;
+      if ((code == 5u) != connected) {
+        best = min(best, joinDistance2(center, left, top, mid, hard));
+        best = min(best, joinDistance2(center, right, bottom, mid, hard));
+      } else {
+        best = min(best, joinDistance2(center, top, right, mid, hard));
+        best = min(best, joinDistance2(center, bottom, left, mid, hard));
+      }
+    }
   }
-  // Global cell -> (mask index, cell inside the mask). Padded grids are laid
-  // out back-to-back in mask order, so the cumulative cell count locates the
-  // mask (maskCount is bounded and small; a linear scan is exact). Cell
-  // counts are derived from the ABI MaskRecords.
+  return best;
+}
+
+// One padded cell of one mask, resolved from the global cell index.
+struct MaskCell {
+  maskIndex: u32,
+  r: u32,
+  c: u32,
+  pw: u32,
+  ph: u32,
+  base: u32, // workspace element offset of the mask's padded grid
+}
+
+// Global cell -> (mask index, cell inside the mask). Padded grids are laid
+// out back-to-back in mask order, so the cumulative cell count locates the
+// mask (maskCount is bounded and small; a linear scan is exact). Cell
+// counts are derived from the ABI MaskRecords.
+fn locateCell(g: u32) -> MaskCell {
   var maskIndex = 0u;
   var cellBase = 0u;
   for (var m = 0u; m < sceneHeader.maskCount; m++) {
@@ -303,72 +367,228 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pw = mask.width + 2u;
   let ph = mask.height + 2u;
   let cell = g - cellBase;
-  let c = cell % pw;
-  let r = cell / pw;
-  let center = vec2<f32>(f32(c), f32(r)); // padded-cell center
+  return MaskCell(maskIndex, cell / pw, cell % pw, pw, ph, maskMetaOffset(maskIndex) >> 2u);
+}
 
-  var best = F32_MAX;
-  for (var rr = 0u; rr + 1u < ph; rr++) {
-    // Carry the left pair across the row: two coverage reads per block.
-    var a00 = coverageAt(maskIndex, rr, 0u);
-    var a01 = coverageAt(maskIndex, rr + 1u, 0u);
-    for (var cc = 0u; cc + 1u < pw; cc++) {
-      let a10 = coverageAt(maskIndex, rr, cc + 1u);
-      let a11 = coverageAt(maskIndex, rr + 1u, cc + 1u);
-      var code = 0u;
-      if (a00 >= 0.5) { code |= 1u; }
-      if (a10 >= 0.5) { code |= 2u; }
-      if (a11 >= 0.5) { code |= 4u; }
-      if (a01 >= 0.5) { code |= 8u; }
-      if (code != 0u && code != 15u) {
-        let x0 = f32(cc);
-        let y0 = f32(rr);
-        // Crossings on the four sides; only those the case uses are read.
-        let top = vec2<f32>(x0 + contourCrossing(a00, a10), y0);
-        let bottom = vec2<f32>(x0 + contourCrossing(a01, a11), y0 + 1.0);
-        let left = vec2<f32>(x0, y0 + contourCrossing(a00, a01));
-        let right = vec2<f32>(x0 + 1.0, y0 + contourCrossing(a10, a11));
-        let mid = vec2<f32>(x0 + 0.5, y0 + 0.5);
-        let hard = isHard(a00) && isHard(a10) && isHard(a01) && isHard(a11);
-        if (code == 1u || code == 14u) {
-          best = min(best, joinDistance2(center, left, top, mid, hard));
-        } else if (code == 2u || code == 13u) {
-          best = min(best, joinDistance2(center, top, right, mid, hard));
-        } else if (code == 4u || code == 11u) {
-          best = min(best, joinDistance2(center, right, bottom, mid, hard));
-        } else if (code == 8u || code == 7u) {
-          best = min(best, joinDistance2(center, bottom, left, mid, hard));
-        } else if (code == 3u || code == 12u) {
-          best = min(best, segmentDistance2(center, left, right));
-        } else if (code == 6u || code == 9u) {
-          best = min(best, segmentDistance2(center, top, bottom));
-        } else {
-          // Two inked diagonal centers: connected ink cuts off the two empty
-          // corners, otherwise each inked corner is cut off on its own.
-          let connected = ((a00 + a10) + (a01 + a11)) * 0.25 >= 0.5;
-          if ((code == 5u) != connected) {
-            best = min(best, joinDistance2(center, left, top, mid, hard));
-            best = min(best, joinDistance2(center, right, bottom, mid, hard));
-          } else {
-            best = min(best, joinDistance2(center, top, right, mid, hard));
-            best = min(best, joinDistance2(center, bottom, left, mid, hard));
-          }
-        }
-      }
-      a00 = a10;
-      a01 = a11;
-    }
-  }
-  // No contour at all: keep the historical far-positive sentinel.
-  var distance = sqrt(F32_MAX) * 0.5;
-  if (best < F32_MAX) {
-    distance = sqrt(best);
-  }
-  let inside = coverageAt(maskIndex, r, c) >= 0.5;
-  maskWorkspace[(maskMetaOffset(maskIndex) >> 2u) + r * pw + c] =
-    select(distance, -distance, inside);
+// Exact floor(sqrt(m)) for m < 2^32 - 2^17 (every caller stays below 2.2e9).
+fn isqrt(m: u32) -> u32 {
+  var s = u32(sqrt(f32(m)));
+  while (s * s > m) { s -= 1u; }
+  while ((s + 1u) * (s + 1u) <= m) { s += 1u; }
+  return s;
 }
 `;
+
+/**
+ * Mask-SDF stage: generates the signed distance field of every mask from
+ * the UPLOADED alpha (never from a CPU-built SDF). It mirrors the CPU oracle
+ * `computeMaskSdf`:
+ *
+ * - the silhouette is the 0.5 iso-contour of coverage, recovered as a
+ *   polyline by marching squares over the padded cell centers
+ * - the raster is padded with one virtual transparent cell so ink touching
+ *   the edge has a proper outer boundary (the padded grid is kept in the
+ *   result)
+ * - between neighboring centers on opposite sides of 0.5 the contour crosses
+ *   where linear interpolation of coverage reaches 0.5, so an anti-aliased
+ *   raster yields sub-pixel outline positions
+ * - a block with no partial coverage keeps a square corner (crossings joined
+ *   through the block center), so a binary raster keeps its exact
+ *   pixel-staircase outline
+ * - each cell takes the minimum distance over the segments of every block
+ *   that can hold the nearest one, signed negative inside (`distance < 0`
+ *   is coverage)
+ *
+ * The stage is THREE compute passes over the padded cells (entry points of
+ * this one module, dispatched back-to-back in one encoder):
+ *
+ * 1. `seedRows`: for each (block row br, cell column c) the squared 2x-grid
+ *    distance to the nearest contour-holding block of that row, into
+ *    `maskSeedScratch` (cell centers sit at odd, block centers at even 2x
+ *    coordinates, as in the CPU `seeds` grid)
+ * 2. `seedColumns`: for each cell the minimum over block rows of
+ *    dy2^2 + seedRows(br, c), i.e. the exact squared 2x-grid distance N to
+ *    the nearest contour block center, into the workspace as u32
+ * 3. `main`: each cell reads its own N and scans only the blocks whose
+ *    centers lie in the ring [sqrt(N), bound] (2x units). The nearest
+ *    segment lies within BLOCK_REACH of the nearest contour block's center,
+ *    and its own block center within BLOCK_REACH of it, so every block that
+ *    can hold the minimum is within sqrt(N) + 4 * BLOCK_REACH; blocks
+ *    closer than sqrt(N) hold no contour by definition (an exact integer
+ *    test). The bound is WIDENED on the safe side (relative 1/1024 plus
+ *    1/8 absolute, 2x units) to cover f32 rounding of the segment
+ *    endpoints and distances; scanning extra blocks cannot change the
+ *    minimum, so the result equals the exhaustive scan.
+ *
+ * Reads sceneHeader (maskCount), the ABI MaskRecords (width/height/format/
+ * pixelOffset), maskPixels (alpha) and maskMeta (workspace byte offsets);
+ * the remaining scene bindings are declared and bound but only the SDF
+ * inputs are read here. Storage bindings: 5 scene + maskMeta + workspace +
+ * seed scratch = 8.
+ */
+export const MASK_SDF_WGSL = /* wgsl */ `
+${WGSL_SCENE_BASE}
+${WGSL_SCENE_BINDINGS}
+${PARAMS_STRUCT}
+${CANDIDATE_CORE}
+${SDF_GROUP1}
+
+// Pass 1: nearest contour block within the same block row.
+@compute @workgroup_size(WORKGROUP_SIZE)
+fn seedRows(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let g = gid.x;
+  if (g >= params.totalMaskCells) {
+    return; // in-shader bounds guard
+  }
+  let cell = locateCell(g);
+  let br = cell.r;
+  if (br + 1u >= cell.ph) {
+    return; // the last padded row starts no block
+  }
+  let bw = cell.pw - 1u;
+  let c = cell.c;
+  // Block bc sits at dx2 = 2 * (bc - c) + 1: walk outward (right block
+  // c + j, left block c - 1 - j, both at |dx2| = 2j + 1) to the first hit.
+  var found = NO_SEED;
+  for (var j = 0u; j < cell.pw; j++) {
+    let hasRight = c + j < bw;
+    let hasLeft = j < c;
+    if (!hasRight && !hasLeft) {
+      break;
+    }
+    if ((hasRight && blockHasContour(cell.maskIndex, br, c + j)) ||
+        (hasLeft && blockHasContour(cell.maskIndex, br, c - 1u - j))) {
+      let dx2 = 2u * j + 1u;
+      found = dx2 * dx2;
+      break;
+    }
+  }
+  maskSeedScratch[cell.base + br * cell.pw + c] = found;
+}
+
+// Pass 2: exact squared 2x-grid distance to the nearest contour block.
+@compute @workgroup_size(WORKGROUP_SIZE)
+fn seedColumns(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let g = gid.x;
+  if (g >= params.totalMaskCells) {
+    return; // in-shader bounds guard
+  }
+  let cell = locateCell(g);
+  let r = cell.r;
+  let c = cell.c;
+  let bh = cell.ph - 1u;
+  // Block row br sits at dy2 = 2 * (br - r) + 1: walk outward (below
+  // r + j, above r - 1 - j, both at |dy2| = 2j + 1) until no farther row
+  // can improve the minimum.
+  var best = NO_SEED;
+  for (var j = 0u; j < cell.ph; j++) {
+    let dy = 2u * j + 1u;
+    let dy2 = dy * dy;
+    if (dy2 >= best) {
+      break;
+    }
+    let hasBelow = r + j < bh;
+    let hasAbove = j < r;
+    if (!hasBelow && !hasAbove) {
+      break;
+    }
+    if (hasBelow) {
+      let dx2 = maskSeedScratch[cell.base + (r + j) * cell.pw + c];
+      if (dx2 != NO_SEED) { best = min(best, dy2 + dx2); }
+    }
+    if (hasAbove) {
+      let dx2 = maskSeedScratch[cell.base + (r - 1u - j) * cell.pw + c];
+      if (dx2 != NO_SEED) { best = min(best, dy2 + dx2); }
+    }
+  }
+  maskWorkspace[cell.base + r * cell.pw + c] = best;
+}
+
+// Minimum over the blocks of block row br at |dx2| in [xMin, xMax].
+fn scanBlockRow(maskIndex: u32, br: u32, c: u32, bw: u32, xMin: u32, xMax: u32, center: vec2<f32>) -> f32 {
+  var best = F32_MAX;
+  if (xMax == 0u) {
+    return best;
+  }
+  // |dx2| = 2j + 1 for the right block c + j and the left block c - 1 - j.
+  for (var j = xMin / 2u; j <= (xMax - 1u) / 2u; j++) {
+    let hasRight = c + j < bw;
+    let hasLeft = j < c;
+    if (!hasRight && !hasLeft) {
+      break;
+    }
+    if (hasRight) {
+      best = min(best, blockDistance2(maskIndex, br, c + j, center));
+    }
+    if (hasLeft) {
+      best = min(best, blockDistance2(maskIndex, br, c - 1u - j, center));
+    }
+  }
+  return best;
+}
+
+// Pass 3: signed distance from the ring of blocks that can hold the nearest
+// segment (reads and overwrites only its own workspace cell).
+@compute @workgroup_size(WORKGROUP_SIZE)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let g = gid.x;
+  if (g >= params.totalMaskCells) {
+    return; // in-shader bounds guard
+  }
+  let cell = locateCell(g);
+  let maskIndex = cell.maskIndex;
+  let r = cell.r;
+  let c = cell.c;
+  let index = cell.base + r * cell.pw + c;
+  let nearest2 = maskWorkspace[index];
+
+  // No contour at all: keep the historical far-positive sentinel.
+  var distance = sqrt(F32_MAX) * 0.5;
+  if (nearest2 != NO_SEED) {
+    let center = vec2<f32>(f32(c), f32(r)); // padded-cell center
+    // Outer radius sqrt(N) + 4 * BLOCK_REACH (= 2 * sqrt(2) in 2x units),
+    // widened by 1/1024 relative + 1/8 absolute; u32 because N < 2^31.
+    let outer = sqrt(f32(nearest2)) * (1.0 + 1.0 / 1024.0) + 2.0 * sqrt(2.0) + 0.125;
+    let bound = u32(ceil(outer * outer));
+    let bw = cell.pw - 1u;
+    let bh = cell.ph - 1u;
+    var best = F32_MAX;
+    for (var j = 0u; j < cell.ph; j++) {
+      let dy = 2u * j + 1u;
+      let dy2 = dy * dy;
+      if (dy2 > bound) {
+        break;
+      }
+      let hasBelow = r + j < bh;
+      let hasAbove = j < r;
+      if (!hasBelow && !hasAbove) {
+        break;
+      }
+      let xMax = isqrt(bound - dy2);
+      // Blocks with dx2^2 + dy2^2 < N hold no contour: skip |dx2| < xMin.
+      var xMin = 0u;
+      if (nearest2 > dy2) {
+        xMin = isqrt(nearest2 - dy2 - 1u) + 1u;
+      }
+      if (hasBelow) {
+        best = min(best, scanBlockRow(maskIndex, r + j, c, bw, xMin, xMax, center));
+      }
+      if (hasAbove) {
+        best = min(best, scanBlockRow(maskIndex, r - 1u - j, c, bw, xMin, xMax, center));
+      }
+    }
+    if (best < F32_MAX) {
+      distance = sqrt(best);
+    }
+  }
+  let inside = coverageAt(maskIndex, r, c) >= 0.5;
+  let signedDistance = select(distance, -distance, inside);
+  maskWorkspace[index] = bitcast<u32>(signedDistance);
+}
+`;
+
+/** Entry points of `MASK_SDF_WGSL`, in dispatch order (one compute pass each). */
+export const MASK_SDF_ENTRY_POINTS = ["seedRows", "seedColumns", "main"] as const;
 
 // ---------------------------------------------------------------------------
 // Composition: five output-specific passes sharing one core. Each stage has

@@ -30,6 +30,8 @@ import {
   MASK_META_CANDIDATE_BASE,
   MASK_META_FULL_SENTINEL,
   MASK_META_STRIDE,
+  MASK_SDF_ENTRY_POINTS,
+  MASK_SDF_MAX_PADDED_EXTENT,
   MASK_SDF_WGSL,
   WORKGROUP_SIZE,
 } from "./height-pass-wgsl";
@@ -58,8 +60,11 @@ import {
  * `maxStorageBuffersPerShaderStage` has a SPEC MINIMUM of 8, so the
  * composition stage is split into FIVE output-specific compute passes:
  *
- * - mask-SDF pass (only when the scene has masks): 5 scene storage +
- *   maskMeta + maskWorkspace = 7
+ * - mask-SDF stage (only when the scene has masks): THREE compute passes
+ *   (seed rows, seed columns, bounded refine; see `MASK_SDF_WGSL`) sharing
+ *   one layout: 5 scene storage + maskMeta + maskWorkspace +
+ *   maskSeedScratch = 8. They run back-to-back in one encoder and count as
+ *   ONE `maskSdfPasses` (the SDF was regenerated this frame)
  * - compose passes x5 (height f32, coverage u32, objectId u32,
  *   materialId u32, casterHeight f32), one per output allocation: 5 scene
  *   storage + maskMeta + maskWorkspace + exactly ONE output storage = 8,
@@ -92,12 +97,15 @@ import {
  *    `maxComputeWorkgroupsPerDimension` (default 65535): an oversized
  *    1D compose dispatch is SPLIT into sequential row-band chunks (the #32
  *    region machinery, one params write + submission per chunk); only an
- *    oversized mask-SDF workspace remains fatal
+ *    oversized mask-SDF workspace remains fatal (all three SDF passes
+ *    dispatch the same per-cell count)
  * 5. u32-bounded host arithmetic: render texel counts, per-mask padded cell
  *    counts, workspace byte offsets, totalMaskCells and maskMeta allocation
- *    bytes are all checked against U32_MAX and safe integers
- * 6. every allocation (uniform, mask meta, workspace, outputs) bounded by
- *    device limits
+ *    bytes are all checked against U32_MAX and safe integers; each padded
+ *    mask extent is at most `MASK_SDF_MAX_PADDED_EXTENT`, so the SDF
+ *    stage's u32 squared seed distances cannot overflow
+ * 6. every allocation (uniform, mask meta, workspace, seed scratch,
+ *    outputs) bounded by device limits
  *
  * ## Structural device interface
  *
@@ -130,8 +138,8 @@ const U32_MAX = 0xffffffff;
 
 /**
  * Storage buffers per shader stage required by this pass: the spec minimum
- * of `maxStorageBuffersPerShaderStage` (8). The SDF stage uses 7, every
- * compose stage exactly 8.
+ * of `maxStorageBuffersPerShaderStage` (8). The SDF stage (seed scratch
+ * included) and every compose stage use exactly 8.
  */
 const REQUIRED_STORAGE_BUFFERS_PER_STAGE = 8;
 
@@ -353,7 +361,7 @@ export interface HeightPassDispatchStats {
   /**
    * queue.submit calls performed by this dispatch: 1 on the historical
    * single-submission path, `1 + composeChunks` when the compose stage was
-   * limit-split into sequential band chunks (the SDF pass then owns its
+   * limit-split into sequential band chunks (the SDF stage then owns its
    * own submission).
    */
   readonly submissions: number;
@@ -370,8 +378,8 @@ export interface MaskWorkspaceLayout {
 /**
  * #46 benchmark-only substage timing seam for HeightPass: the caller owns
  * a timestamp query set with FOUR consecutive queries
- * `[sdfBegin, sdfEnd, composeBegin, composeEnd]`; the SDF pass writes the
- * sdf pair and the first/last compose pass write the compose pair, so the
+ * `[sdfBegin, sdfEnd, composeBegin, composeEnd]`; the first/last SDF
+ * passes write the sdf pair and the first/last compose pass write the compose pair, so the
  * benchmark can separate mask-SDF GPU time from total compose GPU time
  * without touching the pipeline's stage-level profiling. Production frames
  * never set this. A retained SDF writes no SDF queries: consult maskSdfPasses
@@ -379,7 +387,7 @@ export interface MaskWorkspaceLayout {
  */
 export interface HeightPassSubstageTimestamps {
   readonly querySet: GpuTimestampQuerySetLike;
-  /** query index of the SDF pass's beginning (end at +1) */
+  /** query index of the SDF stage's beginning (end at +1) */
   readonly sdfBeginIndex: number;
   /** query index of the compose stage's beginning (end at +1) */
   readonly composeBeginIndex: number;
@@ -426,6 +434,7 @@ type AllocationName =
   | "uniform"
   | "maskMeta"
   | "maskWorkspace"
+  | "maskSeedScratch"
   | "outHeight"
   | "outCoverage"
   | "outObjectId"
@@ -457,7 +466,8 @@ interface CachedPipelines {
   sceneLayout: GpuBindGroupLayoutLike;
   sdfLayout: GpuBindGroupLayoutLike;
   composeLayout: GpuBindGroupLayoutLike;
-  sdfPipeline: GpuComputePipelineLike;
+  /** seed rows, seed columns, bounded refine (`MASK_SDF_ENTRY_POINTS` order) */
+  sdfPipelines: readonly GpuComputePipelineLike[];
   composePipelines: readonly GpuComputePipelineLike[];
 }
 
@@ -631,20 +641,11 @@ export class HeightPass {
     let submissions = 0;
     const substage = options?.substageTimestamps;
     if (composeChunks === null) {
-      // Historical frame: the SDF pass and all five compose passes share
+      // Historical frame: the SDF passes and all five compose passes share
       // exactly one encoder and one queue submission.
       const encoder = this.device.createCommandEncoder({ label: "ukibori-height-pass" });
       if (runMaskSdf) {
-        const pass = encoder.beginComputePass(
-          substage !== undefined
-            ? substageTimestampDescriptor(substage, substage.sdfBeginIndex, true, true)
-            : timestampDescriptor(options?.timestampWrites, true, false),
-        );
-        pass.setPipeline(cached.sdfPipeline);
-        pass.setBindGroup(0, sceneGroup);
-        pass.setBindGroup(1, sdfGroup);
-        pass.dispatchWorkgroups(sdfWorkgroups);
-        pass.end();
+        encodeMaskSdf(encoder, cached.sdfPipelines, sceneGroup, sdfGroup, sdfWorkgroups, substage, options?.timestampWrites);
         maskSdfPasses = 1;
       }
       for (let i = 0; i < COMPOSE_PASSES.length; i++) {
@@ -671,7 +672,7 @@ export class HeightPass {
       this.device.queue.submit([encoder.finish()]);
       submissions = 1;
     } else {
-      // Limit-split frame: the SDF pass runs ONCE in full (its own
+      // Limit-split frame: the SDF stage runs ONCE in full (its own
       // submission; it ignores yOffset/regionEnd), then each row chunk
       // re-packs ONLY its yOffset/regionEnd params, writes them and
       // submits the five compose passes. Queue operations execute in issue
@@ -682,21 +683,12 @@ export class HeightPass {
       //
       // Timestamps span the WHOLE stage across submissions exactly like the
       // single-encoder path: the stage's beginning query lands on the first
-      // executed pass (the SDF pass when masks exist, else the first chunk's
+      // executed pass (the first SDF pass when masks exist, else the first chunk's
       // first compose pass) and the end query on the last compose pass of
       // the LAST chunk.
       if (runMaskSdf) {
         const encoder = this.device.createCommandEncoder({ label: "ukibori-height-pass" });
-        const pass = encoder.beginComputePass(
-          substage !== undefined
-            ? substageTimestampDescriptor(substage, substage.sdfBeginIndex, true, true)
-            : timestampDescriptor(options?.timestampWrites, true, false),
-        );
-        pass.setPipeline(cached.sdfPipeline);
-        pass.setBindGroup(0, sceneGroup);
-        pass.setBindGroup(1, sdfGroup);
-        pass.dispatchWorkgroups(sdfWorkgroups);
-        pass.end();
+        encodeMaskSdf(encoder, cached.sdfPipelines, sceneGroup, sdfGroup, sdfWorkgroups, substage, options?.timestampWrites);
         this.device.queue.submit([encoder.finish()]);
         maskSdfPasses = 1;
         submissions += 1;
@@ -908,7 +900,7 @@ export class HeightPass {
       throw new Error(
         `maxStorageBuffersPerShaderStage ${maxStorage} < ${REQUIRED_STORAGE_BUFFERS_PER_STAGE}: ` +
           `the height pass needs ${REQUIRED_STORAGE_BUFFERS_PER_STAGE} storage bindings ` +
-          `per compose stage and 7 per SDF stage`,
+          `per compose stage and per SDF stage`,
       );
     }
     const maxWorkgroups = positiveLimit(limits.maxComputeWorkgroupsPerDimension, DEFAULT_MAX_WORKGROUPS);
@@ -952,6 +944,15 @@ export class HeightPass {
       const record = layout.masksOffset + i * MASK_STRIDE;
       const width = view.getUint32(record + MASK_OFFSET_WIDTH, true);
       const height = view.getUint32(record + MASK_OFFSET_HEIGHT, true);
+      // The SDF stage keeps squared 2x-grid distances in u32; this extent
+      // bound keeps every one of them (and the widened search bound) below
+      // its "no contour" sentinel.
+      if (width + 2 > MASK_SDF_MAX_PADDED_EXTENT || height + 2 > MASK_SDF_MAX_PADDED_EXTENT) {
+        throw new Error(
+          `mask[${i}] padded extent ${width + 2}x${height + 2} exceeds the mask SDF ` +
+            `limit of ${MASK_SDF_MAX_PADDED_EXTENT} per side`,
+        );
+      }
       cellCounts.push((width + 2) * (height + 2));
     }
     return computeMaskWorkspaceLayout(cellCounts);
@@ -988,6 +989,11 @@ export class HeightPass {
       GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
     );
     this.ensureAllocation("maskWorkspace", workspaceBytes, GPU_USAGE_STORAGE | GPU_USAGE_COPY_SRC);
+    // Transient per-frame seed distances (workspace layout, so the per-mask
+    // workspace offsets index it too). Only the SDF stage touches it, and it
+    // is fully rewritten before being read, so its identity plays no part
+    // in the retained-SDF decision.
+    this.ensureAllocation("maskSeedScratch", workspaceBytes, GPU_USAGE_STORAGE);
     for (const { name } of COMPOSE_PASSES) {
       this.ensureAllocation(name, texelBytes, HEIGHT_PASS_OUTPUT_USAGE);
     }
@@ -1129,8 +1135,9 @@ export class HeightPass {
     // The full scene layout binds ALL five #24 buffers with their
     // shader-derived minimum sizes; every pipeline shares it, so every
     // compute pass consumes the five SceneUploader bindings directly.
-    // Storage totals: SDF = 5 + 2 = 7; each compose pass = 5 + 3 = 8 —
-    // within the spec-minimum maxStorageBuffersPerShaderStage of 8.
+    // Storage totals: SDF = 5 + 3 = 8 (maskMeta, workspace, seed scratch);
+    // each compose pass = 5 + 3 = 8 — within the spec-minimum
+    // maxStorageBuffersPerShaderStage of 8.
     const sceneLayout = this.device.createBindGroupLayout({
       label: "ukibori-height-pass-scene",
       entries: SCENE_BINDING_MIN_SIZES.map(([binding, minBindingSize]) => ({
@@ -1145,6 +1152,7 @@ export class HeightPass {
         uniformEntry(0),
         storageEntry(1, "read-only-storage", MASK_META_STRIDE),
         storageEntry(2, "storage"),
+        storageEntry(3, "storage"),
       ],
     });
     const composeLayout = this.device.createBindGroupLayout({
@@ -1163,14 +1171,17 @@ export class HeightPass {
     const composeModules = COMPOSE_PASSES.map(({ name, module }) =>
       this.device.createShaderModule({ code: module, label: `ukibori-compose-${name}` }),
     );
-    const sdfPipeline = this.device.createComputePipeline({
-      label: "ukibori-mask-sdf",
-      layout: this.device.createPipelineLayout({
-        label: "ukibori-height-pass-sdf",
-        bindGroupLayouts: [sceneLayout, sdfLayout],
-      }),
-      compute: { module: sdfModule, entryPoint: "main" },
+    const sdfPipelineLayout = this.device.createPipelineLayout({
+      label: "ukibori-height-pass-sdf",
+      bindGroupLayouts: [sceneLayout, sdfLayout],
     });
+    const sdfPipelines = MASK_SDF_ENTRY_POINTS.map((entryPoint) =>
+      this.device.createComputePipeline({
+        label: `ukibori-mask-sdf-${entryPoint}`,
+        layout: sdfPipelineLayout,
+        compute: { module: sdfModule, entryPoint },
+      }),
+    );
     const composePipelineLayout = this.device.createPipelineLayout({
       label: "ukibori-height-pass-compose",
       bindGroupLayouts: [sceneLayout, composeLayout],
@@ -1186,7 +1197,7 @@ export class HeightPass {
       sceneLayout,
       sdfLayout,
       composeLayout,
-      sdfPipeline,
+      sdfPipelines,
       composePipelines,
     };
     return this.pipelines;
@@ -1220,6 +1231,7 @@ export class HeightPass {
         { binding: 0, resource: { buffer: this.allocation("uniform") } },
         { binding: 1, resource: { buffer: this.allocation("maskMeta") } },
         { binding: 2, resource: { buffer: this.allocation("maskWorkspace") } },
+        { binding: 3, resource: { buffer: this.allocation("maskSeedScratch") } },
       ],
     });
   }
@@ -1238,6 +1250,37 @@ export class HeightPass {
         ],
       }),
     );
+  }
+}
+
+/**
+ * Record the three mask-SDF passes (seed rows, seed columns, bounded
+ * refine) into one encoder. The stage's timestamps bracket all three: the
+ * beginning query lands on the first pass and the end query on the last,
+ * so each pass still carries at most one timestampWrites descriptor.
+ */
+function encodeMaskSdf(
+  encoder: GpuCommandEncoderLike,
+  pipelines: readonly GpuComputePipelineLike[],
+  sceneGroup: GpuBindGroupLike,
+  sdfGroup: GpuBindGroupLike,
+  workgroups: number,
+  substage: HeightPassSubstageTimestamps | undefined,
+  writes: GpuTimestampWritesLike | undefined,
+): void {
+  for (let i = 0; i < pipelines.length; i++) {
+    const first = i === 0;
+    const last = i === pipelines.length - 1;
+    const pass = encoder.beginComputePass(
+      substage !== undefined
+        ? substageTimestampDescriptor(substage, substage.sdfBeginIndex, first, last)
+        : timestampDescriptor(writes, first, false),
+    );
+    pass.setPipeline(pipelines[i]);
+    pass.setBindGroup(0, sceneGroup);
+    pass.setBindGroup(1, sdfGroup);
+    pass.dispatchWorkgroups(workgroups);
+    pass.end();
   }
 }
 
@@ -1262,7 +1305,8 @@ function timestampDescriptor(
 
 /**
  * #46 benchmark-only substage timestamp descriptor: a caller-owned
- * `substageTimestamps` object writes the SDF pair on the SDF pass and the
+ * `substageTimestamps` object writes the SDF pair on the first/last SDF
+ * pass and the
  * compose pair on the first/last compose pass. `undefined` when the pass
  * contributes neither boundary (mirrors `timestampDescriptor`).
  */

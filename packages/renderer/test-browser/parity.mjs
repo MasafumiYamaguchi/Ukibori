@@ -48,6 +48,7 @@ import {
 import { runRetainedMaskParity } from "./retained-mask-parity.mjs";
 import { runDynamicMaterialParity } from "./dynamic-material-parity.mjs";
 import { runBasePlaneParity } from "./base-plane-parity.mjs";
+import { runLargeMaskSdfParity } from "./large-mask-sdf-parity.mjs";
 import { createOracle } from "./oracle.mjs";
 
 const RESULT_EL = document.getElementById("result");
@@ -3888,6 +3889,8 @@ async function main() {
     // drain async device errors before destroying the device
     await device.queue.onSubmittedWorkDone().catch(() => undefined);
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+    summaryData.largeMaskSdf = await runLargeMaskSdfParity(api, device);
+    detail.push(`large-mask SDF parity: ${JSON.stringify(summaryData.largeMaskSdf)}`);
     summaryData.retainedMasks = await runRetainedMaskParity(api, device);
     summaryData.dynamicMaterial = await runDynamicMaterialParity(api, device);
     detail.push(`#75 base-plane parity: ${JSON.stringify(await runBasePlaneParity(api, device))}`);
