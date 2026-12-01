@@ -1,0 +1,65 @@
+@import url("https://fonts.googleapis.com/css2?family=Shippori+Mincho:wght@600;800&family=Inter:wght@400;500;600;800&display=swap");
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { font-family: Inter, system-ui, sans-serif; }
+
+.rough { min-height: 100vh; display: flex; flex-direction: column; align-items: center; gap: 20px; padding: 20px 16px 28px; }
+.rough nav { display: flex; gap: 6px; font-size: 13px; }
+.rough nav a { padding: 6px 14px; border-radius: 999px; text-decoration: none; color: inherit; opacity: 0.6; }
+.rough nav a[aria-current] { opacity: 1; outline: 1px solid currentColor; }
+.rough footer { max-width: 760px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.6; text-align: center; opacity: 0.75; }
+.stage-wrap { width: min(1120px, 100%); }
+.stage { position: relative; width: 100%; height: 600px; border-radius: 6px; overflow: hidden; }
+.kicker { position: absolute; left: 44px; top: 34px; margin: 0; font-size: 11px; letter-spacing: 0.22em; font-weight: 600; }
+
+/* A */
+.rough-a { background: #d9d2c6; color: #3a342c; }
+.rough-a .wordmark { position: absolute; left: 50%; top: 96px; transform: none; margin-left: -270px; width: 540px; text-align: center;
+  font: 800 270px/1 "Shippori Mincho", "Hiragino Mincho ProN", "Yu Mincho", serif; color: #efeae2; white-space: nowrap; }
+.rough-a .lede { position: absolute; left: 0; right: 0; top: 408px; margin: 0; text-align: center;
+  font: 600 22px/1.4 "Shippori Mincho", "Hiragino Mincho ProN", serif; letter-spacing: 0.12em; }
+.rough-a .pegs { position: absolute; left: 60px; bottom: 56px; display: flex; gap: 26px; align-items: center; }
+.rough-a .peg { width: 26px; height: 26px; }
+.rough-a .cta { position: absolute; right: 56px; bottom: 50px; padding: 14px 28px; font-size: 14px; font-weight: 600; color: #3a342c; text-decoration: none; }
+
+/* B */
+.rough-b { background: #0b0e12; color: #c9d3de; }
+.rough-b .kicker { color: #6f7e8e; }
+.rough-b .lede { position: absolute; left: 44px; top: 86px; margin: 0; font-size: 54px; line-height: 1.02; font-weight: 800; letter-spacing: -0.03em; color: #eef3f8; }
+.rough-b .chassis { position: absolute; left: 50%; margin-left: -400px; bottom: 60px; width: 800px; height: 250px; padding: 26px 34px; }
+.rough-b .badge { display: inline-block; font: 800 26px/1 Inter, system-ui, sans-serif; letter-spacing: 0.3em; color: #d9b36a; white-space: nowrap; }
+.rough-b .keys { position: absolute; left: 34px; right: 34px; bottom: 30px; display: grid; grid-template-columns: repeat(8, 1fr); gap: 16px; }
+.rough-b .key-cell { display: flex; flex-direction: column; align-items: center; gap: 14px; }
+.rough-b .led { width: 44px; height: 9px; }
+.rough-b .key { width: 100%; height: 104px; border: 0; padding: 0; cursor: pointer; }
+.rough-b .key:focus-visible { outline: 2px solid #7fe3ff; outline-offset: 3px; }
+
+/* C */
+.rough-c { background: #cfd5dd; color: #2b3440; }
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.split figure { margin: 0; }
+.split figcaption { margin-top: 12px; text-align: center; font-size: 13px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; }
+.half { position: relative; height: 520px; border-radius: 6px; overflow: hidden; display: grid; place-items: center; }
+.rough-c .card { width: 380px; height: 380px; padding: 40px 36px; display: flex; flex-direction: column; }
+.rough-c .track { font: 800 40px/1.1 Inter, system-ui, sans-serif; letter-spacing: -0.02em; color: #5d6875; white-space: nowrap; align-self: flex-start; }
+.rough-c .artist { margin: 12px 0 0; font-size: 14px; color: #5d6875; }
+.rough-c .transport { margin-top: auto; display: flex; align-items: center; justify-content: center; gap: 26px; }
+.rough-c .round { width: 60px; height: 60px; border: 0; font-size: 24px; color: #46505c; cursor: pointer; }
+.rough-c .round.big { width: 96px; height: 96px; font-size: 26px; color: #fff4ee; }
+
+@media (max-width: 760px) {
+  .split { grid-template-columns: 1fr; }
+}
+
+/* The physical path measures corner radius from CSS. */
+.rough-a .peg, .rough-a .cta, .rough-c .round { border-radius: 999px; }
+.rough-b .chassis { border-radius: 22px; }
+.rough-b .key { border-radius: 10px; background: #15181d; }
+.rough-b .led { border-radius: 4px; }
+.rough-c .card { border-radius: 28px; }
+
+/* Hand-set fills for the CSS half; the physical half suppresses them. */
+.rough-c .card { background: #e6eaf0; }
+.rough-c .round { background: #e6eaf0; }
+.rough-c .round.big { background: #e2613f; }

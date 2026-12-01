@@ -26,6 +26,7 @@ export default defineConfig({
         "profile-debug": resolve("./profile-debug.html"),
         "emissive-debug": resolve("./emissive-debug.html"),
         "base-plane-debug": resolve("./base-plane-debug.html"),
+        roughs: resolve("./roughs.html"),
       },
     },
   },
