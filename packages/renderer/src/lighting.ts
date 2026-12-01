@@ -1,4 +1,6 @@
 import { sanitizeBasePlane, basePlaneMaterial } from "./base-plane";
+import { samplePointLight, sanitizePointLight } from "./point-light";
+import type { PointLightOptions } from "./point-light";
 import type { BasePlaneOptions } from "./base-plane";
 import { grainRoughness, sanitizeGrain } from "./grain";
 import { HostBuffer } from "./buffer";
@@ -54,6 +56,8 @@ export interface LightingOptions {
   dpr?: number;
   /** Explicit physical receiver for unowned pixels; omitted preserves legacy output. */
   basePlane?: BasePlaneOptions;
+  /** Finite-position light for the direct terms; omitted keeps the directional light. */
+  pointLight?: PointLightOptions;
   normal?: NormalOptions;
   /** ambient fill strength (default 0.08); scales baseColor, unaffected by light intensity */
   ambient?: number;
@@ -266,13 +270,15 @@ export function shadePreparedFields(
   const specular = new HostBuffer({ width, height: h, channels: 1, format: "f32" });
   const color = new HostBuffer(COLOR_SPEC(width, h));
 
-  const lx = scene.light.direction.x;
-  const ly = scene.light.direction.y;
-  const lz = scene.light.direction.z;
-  const hLen = Math.hypot(lx, ly, lz + 1);
-  const hx = lx / hLen;
-  const hy = ly / hLen;
-  const hz = (lz + 1) / hLen;
+  let lx = scene.light.direction.x;
+  let ly = scene.light.direction.y;
+  let lz = scene.light.direction.z;
+  let hLen = Math.hypot(lx, ly, lz + 1);
+  let hx = lx / hLen;
+  let hy = ly / hLen;
+  let hz = (lz + 1) / hLen;
+  const pointLight = sanitizePointLight(options.pointLight);
+  let attenuation = 1;
 
   // Uniform environment response depends only on material and this call's
   // environment settings, not on pixel normals, ownership or visibility.
@@ -302,6 +308,12 @@ export function shadePreparedFields(
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < width; x++) {
       const floor = plane !== undefined && objectId.get(x, y, 0) === NO_OWNER;
+      if (pointLight) {
+        const sample = samplePointLight(pointLight, Math.fround(Math.fround(x + 0.5) / sampleDpr), Math.fround(Math.fround(y + 0.5) / sampleDpr));
+        lx = sample.lx; ly = sample.ly; lz = sample.lz; attenuation = sample.attenuation;
+        hLen = Math.hypot(lx, ly, lz + 1);
+        hx = lx / hLen; hy = ly / hLen; hz = (lz + 1) / hLen;
+      }
       const nx = floor ? 0 : normal.get(x, y, 0);
       const ny = floor ? 0 : normal.get(x, y, 1);
       const nz = floor ? 1 : normal.get(x, y, 2);
@@ -337,7 +349,7 @@ export function shadePreparedFields(
       // visibility. Ambient and environment are never multiplied by the
       // light color. White light reproduces the historical scalar formula
       // byte-for-byte (1 * intensity * cosine * vis).
-      const direct = directLightContribution(lightColor, intensity, cosine, vis, brdf);
+      const direct = directLightContribution(lightColor, pointLight ? intensity * attenuation : intensity, cosine, vis, brdf);
       const env = grain ? evaluateEnvironment(material, environment) : prepared.environment;
       // #22 linear accumulation: saturated arithmetic keeps every finite
       // input (including Number.MAX_VALUE-scale intensity/environment)

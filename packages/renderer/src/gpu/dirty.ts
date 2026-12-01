@@ -1,3 +1,4 @@
+import { sanitizePointLight } from "../point-light";
 import { sanitizeBasePlane } from "../base-plane";
 import { parseHeader } from "./encode";
 import type { EncodedScene } from "./encode";
@@ -332,7 +333,7 @@ export function computeFrameKey(
     reconstruction: JSON.stringify(
       sanitizeReconstructionOptions(input.shadowOptions?.reconstruction, header.dpr),
     ),
-    lighting: JSON.stringify({ ambient: sanitizeAmbient(input.lightingOptions?.ambient), basePlane: sanitizeBasePlane(input.compositeOptions?.basePlane) }),
+    lighting: JSON.stringify({ ambient: sanitizeAmbient(input.lightingOptions?.ambient), basePlane: sanitizeBasePlane(input.compositeOptions?.basePlane), pointLight: sanitizePointLight(input.lightingOptions?.pointLight) }),
     composite: JSON.stringify(sanitizeCompositeOptions(input.compositeOptions)),
     debugTarget: input.debugReadback === true ? "debug" : "prod",
   };

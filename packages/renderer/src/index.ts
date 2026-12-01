@@ -1,4 +1,6 @@
 export { sanitizeBasePlane, basePlaneMaterial } from "./base-plane";
+export { sanitizePointLight, samplePointLight } from "./point-light";
+export type { PointLightOptions, EffectivePointLight } from "./point-light";
 export type { BasePlaneOptions } from "./base-plane";
 
 export type {

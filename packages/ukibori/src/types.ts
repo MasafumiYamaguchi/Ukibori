@@ -151,6 +151,15 @@ export interface UkiboriProps {
   shadow?: DomShadowOptions;
   /** Compositor mapping for the overlay. */
   compositing?: CompositeOptions;
+  /**
+   * Places the light at a finite position: CSS px from the stage's
+   * padding-box origin, `z` above the base plane (> 0). Direct lighting then
+   * varies per pixel, so nearby surfaces are brighter and a glossy floor shows
+   * a highlight under the light. Cast shadows keep the `light` direction, so
+   * aim `light` from the stage toward this position. Omitted keeps the purely
+   * directional light. Physical layer only.
+   */
+  lightPosition?: { x: number; y: number; z: number };
   /** Explicit opaque sRGB stage albedo (#rgb/#rrggbb/rgb()/rgba()). Enables a matte physical floor over the stage padding box. */
   basePlaneColor?: string;
   /**

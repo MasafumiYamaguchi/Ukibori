@@ -74,3 +74,5 @@ body { font-family: Inter, system-ui, sans-serif; }
 .rough-c .card { background: #e6eaf0; }
 .rough-c .round { background: #e6eaf0; }
 .rough-c .round.big { background: #e2613f; }
+
+.rough-b .floor { position: absolute; inset: 0; }

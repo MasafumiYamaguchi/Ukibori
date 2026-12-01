@@ -85,6 +85,7 @@ export function Ukibori({
   shadow,
   compositing,
   basePlaneColor,
+  lightPosition,
   highContrast = "auto",
   className,
   style,
@@ -272,6 +273,7 @@ export function Ukibori({
           shadow,
           compositing,
           basePlaneColor,
+          lightPosition,
           dpr: dpr ?? (() => (window.devicePixelRatio ?? 1) * QUALITY_DPR[quality]),
           schedule: scheduleRef.current,
           overlay: { stage: stage ?? stageRef.current ?? undefined },
@@ -323,6 +325,7 @@ export function Ukibori({
     JSON.stringify(shadow),
     JSON.stringify(compositing),
     basePlaneColor ?? "",
+    lightPosition ? `${lightPosition.x},${lightPosition.y},${lightPosition.z}` : "",
     margin ?? "",
     quality,
   ].join("|");
@@ -353,6 +356,7 @@ export function Ukibori({
     current.setMargin(margin);
     current.setCompositing(compositing ?? {});
     current.setBasePlaneColor(basePlaneColor);
+    current.setLightPosition(lightPosition);
     current.setDpr(dpr ?? (() => (window.devicePixelRatio ?? 1) * QUALITY_DPR[quality]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer, updateDataKey, dpr]);

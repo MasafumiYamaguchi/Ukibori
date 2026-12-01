@@ -213,6 +213,18 @@ See the [implementation and validation report](issue-75/README.md) and the
 `/base-plane-debug.html` demo for short/long shadows, independent illumination,
 bloom, and owned-receiver continuity.
 
+### 光源に位置を持たせる
+
+`light`だけを指定した光源は無限遠にあり、平らな面は一様に照らされます。`lightPosition={{ x, y, z }}`を加えると、光源がその位置にあるものとして直接光を画素ごとに計算します。座標はステージのpadding box左上からのCSS px、`z`は床面からの高さ（正の値）です。光源の真下が最も明るく、距離の2乗で暗くなります。光沢のある面には光源の下にハイライトが出ます。
+
+```tsx
+<Ukibori light={{ x: -320, y: -150, z: 420 }} lightPosition={{ x: 240, y: 150, z: 420 }} intensity={5}>
+```
+
+影は引き続き`light`の方向へ平行に落ちます。ステージ中央から`lightPosition`へ向かう方向を`light`に渡すと、陰影と影の向きが揃います。受光点は床面上にあるものとして扱うため、光源は浮き彫りの高さより十分高く置いてください。`intensity`は光源の真下での明るさを表します。CSS fallbackでは無視されます。
+
+床に光沢を持たせるには、`elevation={0} thickness={0} profile={{ kind: "flat" }}`のSurfaceをステージ全面に置き、任意の材質を割り当てます。
+
 ## 操作に高さを追従させる
 
 `useSurfaceProgress(target, { durationMs, reducedMotion })` は0〜1の値を補間します。既定のdurationは120msです。押下・選択状態はnative DOMまたはheadless UIが所有し、その目標値だけを渡します。得られた進捗を`elevation`・`thickness`などの数値へ写像します。終了・unmountでRAFを止め、`reducedMotion: "auto"`ではOS設定を監視します。

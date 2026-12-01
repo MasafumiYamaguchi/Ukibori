@@ -1,5 +1,5 @@
 import { parseBasePlaneColor, measureBasePlaneRegion } from "./base-plane";
-import type { BasePlaneOptions } from "ukibori-renderer";
+import type { BasePlaneOptions, PointLightOptions } from "ukibori-renderer";
 import {
   DEFAULT_ENVIRONMENT_INTENSITY,
   DEFAULT_ENVIRONMENT_SHARE,
@@ -150,6 +150,13 @@ export interface UkiboriDomOptions {
   shadow?: DomShadowOptions;
   /** Opaque sRGB #rgb/#rrggbb/rgb()/rgba() stage albedo. Opts into a physical matte floor. */
   basePlaneColor?: string;
+  /**
+   * Places the light at a finite position: CSS px from the stage's padding-box
+   * origin, `z` above the base plane. Direct lighting then varies per pixel
+   * (falloff and a highlight under the light). Cast shadows keep
+   * `light.direction`; aim it from the stage toward this position.
+   */
+  lightPosition?: DomLightPosition;
   /** compositor mapping (translucent shadows unless a physical floor is enabled) */
   compositing?: CompositeOptions;
   /** scene-region margin reserved for cast shadows (CSS px, default 64) */
@@ -200,6 +207,15 @@ const DEFAULT_INTENSITY = 1;
 const SCENE_IS_DEVICE_SPACE_DPR = 1;
 /** Bounded diagnostic history for silent WebGPU failures (`uncapturederror`). */
 const MAX_GPU_DIAGNOSTICS = 16;
+/** Finite light position in CSS px relative to the stage padding box. */
+export interface DomLightPosition { x: number; y: number; z: number }
+
+function sanitizeLightPosition(position: DomLightPosition | undefined): DomLightPosition | undefined {
+  if (!position) return undefined;
+  const { x, y, z } = position;
+  return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && z > 0 ? { x, y, z } : undefined;
+}
+
 /**
  * Document-level observer config: ANY DOM mutation (attributes, child lists,
  * text) anywhere can move or resize a registered element through ancestors
@@ -233,6 +249,9 @@ export class UkiboriDom {
   private dprSource: number | (() => number) | undefined;
   private compositeOptions: CompositeOptions;
   private basePlane: BasePlaneOptions | undefined;
+  private lightPosition: DomLightPosition | undefined;
+  /** Scene-space point light of the frame being rendered. */
+  private framePointLight: PointLightOptions | undefined;
   private readonly stage: Element | null;
   private shadowOptions: DomShadowOptions;
   /** Per-layer SVG mask ownership prevents cache retention after dispose. */
@@ -316,6 +335,7 @@ export class UkiboriDom {
     this.dprSource = options.dpr;
     this.compositeOptions = options.compositing ?? {};
     this.basePlane = parseBasePlaneColor(options.basePlaneColor);
+    this.lightPosition = sanitizeLightPosition(options.lightPosition);
     this.stage = options.overlay?.stage ?? (typeof document === "undefined" ? null : document.body);
     this.shadowOptions = options.shadow ?? {};
     this.light = {
@@ -862,6 +882,17 @@ export class UkiboriDom {
     this.scheduleRender();
   }
 
+  /** Move the finite-position light; undefined restores the purely directional light. */
+  setLightPosition(position: DomLightPosition | undefined): void {
+    this.throwIfDisposed();
+    const next = sanitizeLightPosition(position);
+    const current = this.lightPosition;
+    if (next?.x === current?.x && next?.y === current?.y && next?.z === current?.z) return;
+    this.lightPosition = next;
+    this.sceneDirty = true;
+    this.scheduleRender();
+  }
+
   /** Replace the physical floor albedo; undefined restores transparent legacy compositing. */
   setBasePlaneColor(color: string | undefined): void {
     this.throwIfDisposed();
@@ -1051,6 +1082,15 @@ export class UkiboriDom {
     }
 
     const dpr = this.currentDpr();
+    // Stage-relative CSS px -> the device-pixel scene space of this frame.
+    const stageOrigin = this.lightPosition && this.stage ? measureBasePlaneRegion(this.stage) : null;
+    this.framePointLight = this.lightPosition && stageOrigin
+      ? { position: {
+          x: (stageOrigin.x + this.lightPosition.x - region.x) * dpr,
+          y: (stageOrigin.y + this.lightPosition.y - region.y) * dpr,
+          z: this.lightPosition.z * dpr,
+        } }
+      : undefined;
     const sceneBuildStartedAt = performance.now();
     let scene: ReturnType<typeof buildScene>;
     try {
@@ -1139,7 +1179,7 @@ export class UkiboriDom {
         // contract above. NEVER pass the display dpr here.
         dpr: SCENE_IS_DEVICE_SPACE_DPR,
         shadowOptions: scaleShadowOptions(this.shadowOptions, dpr),
-        lightingOptions: undefined,
+        lightingOptions: this.framePointLight ? { pointLight: this.framePointLight } : undefined,
         compositeOptions: { ...this.compositeOptions, basePlane: this.basePlane, emissive: scaleEmissiveEffects(this.compositeOptions.emissive, dpr) },
       });
       this.overlay.setBackend("webgpu");
@@ -1220,10 +1260,10 @@ export class UkiboriDom {
         const retained = this.lastBuffers!;
         buffers = { ...retained, ...shadePreparedFields(scene, {
           normal: retained.normal, objectId: this.lastObjectId!, visibility: retained.visibility,
-        }, { basePlane: this.basePlane }) };
+        }, { basePlane: this.basePlane, pointLight: this.framePointLight }) };
       } else {
         const composed = composeSdfHeightField(scene);
-        buffers = lightScene(scene, { basePlane: this.basePlane, shadow });
+        buffers = lightScene(scene, { basePlane: this.basePlane, pointLight: this.framePointLight, shadow });
         this.lastObjectId = composed.objectId;
       }
     } catch (error) {

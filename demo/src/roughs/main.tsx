@@ -53,6 +53,45 @@ function usePointerLight(z: number): { light: LightVector; ref: React.RefObject<
   return { light, ref };
 }
 
+/**
+ * The pointer is a lamp held above the stage: a finite-position light whose
+ * pool follows the cursor. The shadow direction is aimed from the stage
+ * centre toward the lamp so shading and shadows agree.
+ */
+function usePointerLamp(height: number): { light: LightVector; position: { x: number; y: number; z: number }; ref: React.RefObject<HTMLDivElement | null> } {
+  const ref = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState({ x: 240, y: 150, z: height });
+  const [size, setSize] = useState({ w: 1120, h: 600 });
+  useEffect(() => {
+    let frame = 0;
+    let orbiting = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let pending: { x: number; y: number } | null = null;
+    const start = performance.now();
+    const rect = () => ref.current?.getBoundingClientRect();
+    const tick = (now: number) => {
+      const r = rect();
+      if (r) setSize(current => current.w === r.width && current.h === r.height ? current : { w: r.width, h: r.height });
+      if (orbiting && r) {
+        const t = (now - start) / 1000 * 0.45 - 2.4;
+        pending = { x: r.width / 2 + Math.cos(t) * r.width * 0.36, y: r.height / 2 + Math.sin(t) * r.height * 0.36 };
+      }
+      if (pending) { const next = pending; pending = null; setPosition({ ...next, z: height }); }
+      frame = orbiting ? requestAnimationFrame(tick) : 0;
+    };
+    const move = (event: PointerEvent) => {
+      const r = rect();
+      if (!r) return;
+      orbiting = false;
+      pending = { x: event.clientX - r.left, y: event.clientY - r.top };
+      if (!frame) frame = requestAnimationFrame(now => { frame = 0; tick(now); });
+    };
+    frame = requestAnimationFrame(tick);
+    window.addEventListener("pointermove", move);
+    return () => { cancelAnimationFrame(frame); window.removeEventListener("pointermove", move); };
+  }, [height]);
+  return { ref, position, light: { x: position.x - size.w / 2, y: position.y - size.h / 2, z: position.z } };
+}
+
 function Shell({ id, title, note, children }: { id: string; title: string; note: string; children: ReactNode }) {
   return <main className={`rough rough-${id}`}>
     <nav aria-label="Rough directions">
@@ -138,11 +177,12 @@ function Knob({ id, label, angle }: { id: string; label: string; angle: number }
 }
 
 function Night() {
-  const { light, ref } = usePointerLight(0.55);
+  const { light, position, ref } = usePointerLamp(420);
   const [steps, setSteps] = useState(() => [true, false, false, true, false, true, false, true]);
   const dark = { r: 0.02, g: 0.02, b: 0.02 };
   const materials: Record<string, Material> = {
     chassis: { baseColor: { r: 0.42, g: 0.44, b: 0.47 }, roughness: 0.44, metallic: 1, grain: { scale: 1.4, strength: 0.7, seed: 7, stretch: 48 } },
+    floor: { baseColor: { r: 0.022, g: 0.021, b: 0.02 }, roughness: 0.5, metallic: 0, grain: { scale: 3, strength: 0.1, seed: 11 } },
     well: { baseColor: { r: 0.012, g: 0.014, b: 0.018 }, roughness: 0.85, metallic: 0 },
     alu: { baseColor: { r: 0.9, g: 0.91, b: 0.92 }, roughness: 0.3, metallic: 1, grain: { scale: 1.2, strength: 0.4, seed: 3, stretch: 24, axis: "y" } },
     cap: { baseColor: { r: 0.62, g: 0.6, b: 0.55 }, roughness: 0.42, metallic: 0 },
@@ -156,11 +196,12 @@ function Night() {
   };
   return <Shell id="b" title="B — 夜の機材" note="アルマイトの筐体、削り出しのノブ、沈むキー。光を動かすとハイライトが金属の上を走る。">
     <div ref={ref} className="stage-wrap">
-      <Ukibori backend={backend} materials={materials} light={light} intensity={2.6}
-        lightColor={{ r: 1, g: 0.96, b: 0.9 }} environment={{ intensity: 0.28, diffuseIntensity: 0.3, specularIntensity: 1 }} angularRadius={0.04}
+      <Ukibori backend={backend} materials={materials} light={light} lightPosition={position} intensity={5}
+        lightColor={{ r: 1, g: 0.9, b: 0.74 }} environment={{ intensity: 0.1, diffuseIntensity: 0.3, specularIntensity: 1 }} angularRadius={0.04}
         shadow={{ samples: 8, reconstruction: { enabled: true } }}
         compositing={{ emissive: { illumination: { intensity: 2.2, radius: 120 }, bloom: { intensity: 0.9, radius: 30, threshold: 1 }, quality: 4 } }}
-        basePlaneColor="#0c0e12" margin={0} className="stage" style={{ background: "#0c0e12" }}>
+        basePlaneColor="#0c0c0d" margin={0} className="stage" style={{ background: "#0c0c0d" }}>
+        <Surface sceneId="floor" className="floor" material="floor" elevation={0} thickness={0} profile={{ kind: "flat" }} aria-hidden="true" />
         <p className="kicker">UKIBORI — 2.5D PHYSICAL UI FOR REACT</p>
         <p className="lede">Real buttons.<br />Real light.</p>
         {/* Scene order matters: the chassis registers first, insets carve it, raised parts follow. */}

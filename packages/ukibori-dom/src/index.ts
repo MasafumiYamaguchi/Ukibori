@@ -1,5 +1,5 @@
 export { UkiboriDom } from "./dom-layer";
-export type { DomGpuAdapterLike, DomGpuSource, UkiboriDomOptions } from "./dom-layer";
+export type { DomGpuAdapterLike, DomGpuSource, DomLightPosition, UkiboriDomOptions } from "./dom-layer";
 export { SurfaceRegistry } from "./registry";
 export type { SurfaceEntry } from "./registry";
 export { assertValidId } from "./registry";

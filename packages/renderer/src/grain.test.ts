@@ -79,3 +79,28 @@ describe("surface-local resin grain", () => {
     }
   });
 });
+
+describe("finite-position light", () => {
+  const flat = (pointLight?: { position: { x: number; y: number; z: number } }) => {
+    const s = createScene({ width: 32, height: 8, light: { direction: { x: 0, y: 0, z: 1 }, intensity: 2 }, surfaces: [],
+      materials: {} });
+    return lightScene(s, { basePlane: { baseColor: { r: 0.5, g: 0.5, b: 0.5 } }, pointLight }).color.data;
+  };
+  it("is ignored when absent or unusable", () => {
+    const base = flat();
+    for (const position of [{ x: 4, y: 4, z: 0 }, { x: NaN, y: 4, z: 10 }, { x: 4, y: 4, z: -3 }]) expect(flat({ position })).toEqual(base);
+  });
+  it("matches the overhead directional light under it and falls off with distance", () => {
+    const base = flat(), lit = flat({ position: { x: 4.5, y: 4.5, z: 6 } });
+    const at = (data: ArrayLike<number>, x: number) => data[(4 * 32 + x) * 4];
+    expect(Math.abs(at(lit, 4) - at(base, 4))).toBeLessThanOrEqual(1);
+    for (let x = 5; x < 31; x++) expect(at(lit, x + 1)).toBeLessThanOrEqual(at(lit, x));
+    expect(at(lit, 30)).toBeLessThan(at(lit, 4) - 40);
+  });
+  it("follows the sampling formula", async () => {
+    const { samplePointLight, sanitizePointLight } = await import("./point-light");
+    const s = samplePointLight(sanitizePointLight({ position: { x: 3, y: 0, z: 4 } })!, 0, 0);
+    expect(s.lx).toBeCloseTo(0.6); expect(s.ly).toBeCloseTo(0); expect(s.lz).toBeCloseTo(0.8);
+    expect(s.attenuation).toBeCloseTo(16 / 25);
+  });
+});
