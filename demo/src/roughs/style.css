@@ -54,31 +54,7 @@ body { font-family: Inter, system-ui, sans-serif; }
 .rough-b .key { position: absolute; left: 0; bottom: 0; width: 100%; height: 48px; border: 0; padding: 0; border-radius: 4px; background: #1b1c1e; cursor: pointer; }
 .rough-b .key:focus-visible { outline: 2px solid #e2470f; outline-offset: 2px; }
 
-/* C */
-.rough-c { background: #cfd5dd; color: #2b3440; }
-.split { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-.split figure { margin: 0; }
-.split figcaption { margin-top: 12px; text-align: center; font-size: 13px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; }
-.half { position: relative; height: 520px; border-radius: 6px; overflow: hidden; display: grid; place-items: center; }
-.rough-c .card { width: 380px; height: 380px; padding: 40px 36px; display: flex; flex-direction: column; }
-.rough-c .track { font: 800 40px/1.1 Inter, system-ui, sans-serif; letter-spacing: -0.02em; color: #5d6875; white-space: nowrap; align-self: flex-start; }
-.rough-c .artist { margin: 12px 0 0; font-size: 14px; color: #5d6875; }
-.rough-c .transport { margin-top: auto; display: flex; align-items: center; justify-content: center; gap: 26px; }
-.rough-c .round { width: 60px; height: 60px; border: 0; font-size: 24px; color: #46505c; cursor: pointer; }
-.rough-c .round.big { width: 96px; height: 96px; font-size: 26px; color: #fff4ee; }
-
-@media (max-width: 760px) {
-  .split { grid-template-columns: 1fr; }
-}
-
 /* The physical path measures corner radius from CSS. */
-.rough-a .peg, .rough-a .cta, .rough-c .round { border-radius: 999px; }
-.rough-c .card { border-radius: 28px; }
-
-/* Hand-set fills for the CSS half; the physical half suppresses them. */
-.rough-c .card { background: #e6eaf0; }
-.rough-c .round { background: #e6eaf0; }
-.rough-c .round.big { background: #e2613f; }
-
+.rough-a .peg, .rough-a .cta { border-radius: 999px; }
 
 .profile { margin: 0 0 8px; padding: 6px 10px; border-radius: 4px; background: rgba(0, 0, 0, 0.72); color: #d7f5d0; font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; }

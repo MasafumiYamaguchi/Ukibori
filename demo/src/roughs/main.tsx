@@ -1,6 +1,6 @@
 /**
- * Hero roughs: three candidate directions for the public landing page.
- * Select one with ?v=a | b | c. These are sketches for comparison, not the
+ * Hero roughs: two candidate directions for the public landing page.
+ * Select one with ?v=a | b. These are sketches for comparison, not the
  * final showcase.
  */
 import { useEffect, useRef, useState } from "react";
@@ -130,7 +130,7 @@ function usePointerLamp(height: number, shadowHeight = height): { light: LightVe
 function Shell({ id, title, note, children }: { id: string; title: string; note: string; children: ReactNode }) {
   return <main className={`rough rough-${id}`}>
     <nav aria-label="Rough directions">
-      {[["a", "A 日時計"], ["b", "B ポケット機材"], ["c", "C 見比べる"]].map(([key, label]) =>
+      {[["a", "A 日時計"], ["b", "B ポケット機材"]].map(([key, label]) =>
         <a key={key} href={`?v=${key}`} aria-current={key === id ? "page" : undefined}>{label}</a>)}
     </nav>
     {children}
@@ -323,37 +323,4 @@ function Night() {
   </Shell>;
 }
 
-/* ── C: Side by side ────────────────────────────────────────────────────── */
-
-function Player({ mode, light }: { mode: UkiboriBackend; light: LightVector }) {
-  const materials: Record<string, Material> = {
-    shell: { baseColor: { r: 0.62, g: 0.66, b: 0.72 }, roughness: 0.6, metallic: 0 },
-    accent: { baseColor: { r: 0.85, g: 0.25, b: 0.12 }, roughness: 0.4, metallic: 0 },
-  };
-  return <Ukibori backend={mode} materials={materials} light={light} intensity={1.6} color="#dfe4ea"
-    environment={{ intensity: 0.45 }} angularRadius={0.035} shadow={{ samples: 8, reconstruction: { enabled: true } }}
-    compositing={{ finish: finish({ radius: 8, intensity: 0.8 }) }}
-    basePlaneColor={mode === "css" ? undefined : "#dfe4ea"} margin={0} className="half" style={{ background: "#dfe4ea" }}>
-    <Surface sceneId="card" className="card" material="shell" elevation={0} thickness={6} bevelWidth={6} radius={28}>
-      <UkiboriText text="Kyoto, 6am" className="track" material="shell" elevation={6} thickness={2} />
-      <p className="artist">Field recordings · 04</p>
-      <div className="transport">
-        <Surface as="button" type="button" sceneId="prev" className="round" material="shell" elevation={6} thickness={6} bevelWidth={5} radius={999} aria-label="Previous">‹</Surface>
-        <Surface as="button" type="button" sceneId="play" className="round big" material="accent" elevation={6} thickness={14} bevelWidth={7} radius={999} aria-label="Play">▶</Surface>
-        <Surface as="button" type="button" sceneId="next" className="round" material="shell" elevation={6} thickness={6} bevelWidth={5} radius={999} aria-label="Next">›</Surface>
-      </div>
-    </Surface>
-  </Ukibori>;
-}
-
-function Compare() {
-  const { light, ref } = usePointerLight(0.45);
-  return <Shell id="c" title="C — 見比べる" note="同じコンポーネントを CSS 近似と物理描画で並べる。光を動かすと、影が隣の要素に落ちるのは右だけ。理屈で納得させる。">
-    <div ref={ref} className="stage-wrap split">
-      <figure><Player mode="css" light={light} /><figcaption>CSS box-shadow</figcaption></figure>
-      <figure><Player mode={backend} light={light} /><figcaption>Ukibori</figcaption></figure>
-    </div>
-  </Shell>;
-}
-
-createRoot(document.getElementById("root")!).render(variant === "b" ? <Night /> : variant === "c" ? <Compare /> : <Sundial />);
+createRoot(document.getElementById("root")!).render(variant === "b" ? <Night /> : <Sundial />);
