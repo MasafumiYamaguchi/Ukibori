@@ -11,6 +11,7 @@ import {
   lightScene,
   normalizeVec3,
   sanitizeEmissiveEffects, emissiveEffectsActive, scaleEmissiveEffects, renderEmissiveEffects,
+  applyFinish, sanitizeFinish, scaleFinish, finishActive,
   sanitizeCompositeOptions,
 } from "ukibori-renderer";
 import type {
@@ -1180,7 +1181,7 @@ export class UkiboriDom {
         dpr: SCENE_IS_DEVICE_SPACE_DPR,
         shadowOptions: scaleShadowOptions(this.shadowOptions, dpr),
         lightingOptions: this.framePointLight ? { pointLight: this.framePointLight } : undefined,
-        compositeOptions: { ...this.compositeOptions, basePlane: this.basePlane, emissive: scaleEmissiveEffects(this.compositeOptions.emissive, dpr) },
+        compositeOptions: { ...this.compositeOptions, basePlane: this.basePlane, emissive: scaleEmissiveEffects(this.compositeOptions.emissive, dpr), finish: scaleFinish(this.compositeOptions.finish, dpr) },
       });
       this.overlay.setBackend("webgpu");
       // CSS placement only — the backing store was sized by the pipeline
@@ -1272,6 +1273,12 @@ export class UkiboriDom {
       return false;
     }
 
+    // Finishing passes replace the displayed color only; the retained
+    // lighting buffers stay raw so a later relight starts from them.
+    const finish = sanitizeFinish(scaleFinish(this.compositeOptions.finish, dpr));
+    const lit = buffers;
+    if (finishActive(finish)) buffers = { ...buffers, color: applyFinish(buffers.color, buffers.height, finish, 1) };
+
     let image = compositeSurfaceImage(
       {
         color: buffers.color,
@@ -1303,7 +1310,7 @@ export class UkiboriDom {
     this.overlay.paint(image);
 
     this.lastRenderSize = { width: image.width, height: image.height };
-    this.lastBuffers = buffers;
+    this.lastBuffers = lit;
     this.cpuPreviousScene = scene;
     this.cpuPreviousShadowKey = JSON.stringify(scaleShadowOptions(this.shadowOptions, dpr));
     this.lastGpuFrame = null;

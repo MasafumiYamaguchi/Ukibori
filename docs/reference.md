@@ -225,6 +225,19 @@ bloom, and owned-receiver continuity.
 
 床に光沢を持たせるには、`elevation={0} thickness={0} profile={{ kind: "flat" }}`のSurfaceをステージ全面に置き、任意の材質を割り当てます。
 
+### 仕上げ（凹みの陰りとエッジの平滑化）
+
+`compositing.finish`で、照明後の画像に2つの仕上げ処理を加えられます。どちらも既定では無効です。
+
+```tsx
+<Ukibori compositing={{ finish: { ambientOcclusion: { radius: 10, intensity: 0.9 }, antialias: true } }}>
+```
+
+- `ambientOcclusion`は、周囲の浮き彫りに囲まれた場所（壁の根元、凹みの隅）を暗くします。`radius`は調べる範囲（CSS px、既定12）、`intensity`は強さ（0〜4、既定1）です。高さマップを12方向×8歩で調べ、距離に応じて弱めます。直接光や発光も含めた色全体に掛かる近似です。床に効かせるには`basePlaneColor`が必要です。
+- `antialias: true`は、切り立った段差や輪郭のジャギーを、輝度差の方向に沿ってぼかします。1画素に高さを1つしか持てない方式では段差の途中を表現できないため、照明後に補正します。
+
+CPUとWebGPUは同じ計算をします。CSS fallbackでは無視されます。
+
 ## 操作に高さを追従させる
 
 `useSurfaceProgress(target, { durationMs, reducedMotion })` は0〜1の値を補間します。既定のdurationは120msです。押下・選択状態はnative DOMまたはheadless UIが所有し、その目標値だけを渡します。得られた進捗を`elevation`・`thickness`などの数値へ写像します。終了・unmountでRAFを止め、`reducedMotion: "auto"`ではOS設定を監視します。

@@ -251,7 +251,8 @@ function Night() {
       <Ukibori backend={backend} materials={materials} light={light} lightPosition={position} intensity={1.9}
         environment={{ intensity: 0.6, specularIntensity: 0.12 }} angularRadius={0.018}
         shadow={{ samples: 8, maxDistance: 320, reconstruction: { enabled: true } }}
-        compositing={{ emissive: { illumination: { intensity: 0.12, radius: 20 }, bloom: { intensity: 0.25, radius: 8, threshold: 1 }, quality: 4 } }}
+        compositing={{ finish: { ambientOcclusion: { radius: 10, intensity: 0.9 }, antialias: true },
+          emissive: { illumination: { intensity: 0.12, radius: 20 }, bloom: { intensity: 0.25, radius: 8, threshold: 1 }, quality: 4 } }}
         basePlaneColor="#bcc0c6" margin={0} className="stage" style={{ background: "#bcc0c6" }}>
         <p className="kicker">UKIBORI — 2.5D PHYSICAL UI FOR REACT</p>
         <p className="lede">Real buttons. Real light.</p>

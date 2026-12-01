@@ -194,6 +194,14 @@ export interface DomEnvironmentState {
  */
 export interface CompositeOptions {
   emissive?: import("ukibori-renderer").EmissiveEffectsOptions;
+  /**
+   * Finishing passes over the lit image, off by default.
+   * `ambientOcclusion: { radius, intensity }` darkens the foot of walls and
+   * the corners of recesses (`radius` in CSS px, default 12; `intensity`
+   * default 1). `antialias: true` smooths steep steps and outline edges.
+   * Occlusion on the floor needs a physical base plane. CSS fallback ignores both.
+   */
+  finish?: import("ukibori-renderer").FinishOptions;
   /** RGB 0..255 tint for cast shadows on the base plane (default near-black) */
   shadowColor?: readonly [number, number, number];
   /** 0..1 opacity of cast shadows on the base plane (default 0.3) */

@@ -36,6 +36,7 @@ import type { UploadStats } from "./uploader";
 import { sanitizeCompositeOptions, type CompositeOptions } from "./composite";
 import { emissiveEffectsActive } from "../emissive-effects";
 import { EmissiveEffectsPass } from "./emissive-effects-pass";
+import { FinishPass } from "./finish-pass";
 import {
   lightingMaterialIdBindingFromHeightPass,
   lightingNormalBindingFromNormalPass,
@@ -350,6 +351,7 @@ export class GpuScenePipeline {
   private readonly lightingPass: LightingPass;
   private readonly presentationPass: PresentationPass;
   private readonly effectsPass: EmissiveEffectsPass;
+  private readonly finishPass: FinishPass;
   private effectsColor: ReturnType<typeof presentationColorBindingFromLightingPass> | null = null;
   private readonly profiler = new GpuPipelineProfiler();
   private readonly timestampProfiler: GpuTimestampProfiler;
@@ -408,6 +410,7 @@ export class GpuScenePipeline {
     this.lightingPass = new LightingPass(this.device);
     this.presentationPass = new PresentationPass(this.device);
     this.effectsPass = new EmissiveEffectsPass(this.device);
+    this.finishPass = new FinishPass(this.device);
     this.timestampProfiler = new GpuTimestampProfiler(
       this.device as unknown as GpuTimestampDeviceLike,
     );
@@ -785,7 +788,17 @@ export class GpuScenePipeline {
       const composite = sanitizeCompositeOptions(input.compositeOptions);
       const effects = composite.emissive;
       const active = effects !== undefined && emissiveEffectsActive(effects);
-      const rawColor = presentationColorBindingFromLightingPass(lightingSnapshot);
+      let rawColor = presentationColorBindingFromLightingPass(lightingSnapshot);
+      // Optional finishing passes replace the lit color before effects and
+      // presentation; the default path binds the lighting output directly.
+      let finishAllocations = 0, finishDispatches = 0;
+      if (composite.finish !== undefined) {
+        const finished = this.finishPass.dispatch(rawColor.buffer, normalHeightBindingFromHeightPass(heightSnapshot).buffer,
+          heightSnapshot.width, heightSnapshot.height, heightSnapshot.dpr, composite.finish);
+        rawColor = { ...rawColor, buffer: finished.buffer, byteLength: finished.byteLength };
+        finishAllocations = finished.newAllocations;
+        finishDispatches = finished.dispatches;
+      }
       const visibility = reconstructionSnapshot !== null
         ? presentationVisibilityBindingFromReconstructionPass(reconstructionSnapshot)
         : presentationVisibilityBindingFromShadowPass(shadowSnapshot);
@@ -822,10 +835,10 @@ export class GpuScenePipeline {
       records.push({
         stage: "presentation",
         hostMs,
-        newAllocations: presentation.newAllocations + effectsAllocations,
-        bytesUploaded: active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 160 : 80) : 0,
-        dispatches: active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 3 : 1) : 0,
-        submissions: active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 3 : 2) : 1,
+        newAllocations: presentation.newAllocations + effectsAllocations + finishAllocations,
+        bytesUploaded: (active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 160 : 80) : 0) + (finishDispatches > 0 ? 32 : 0),
+        dispatches: (active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 3 : 1) : 0) + finishDispatches,
+        submissions: (active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 3 : 2) : 1) + finishDispatches,
       });
       this.retained.presentation = presentation;
     } else {
@@ -1083,6 +1096,7 @@ export class GpuScenePipeline {
     this.timestampProfiler.dispose();
     this.presentationPass.dispose();
     this.effectsPass.dispose();
+    this.finishPass.dispose();
     this.effectsColor = null;
     this.lightingPass.dispose();
     this.reconstructionPass.dispose();

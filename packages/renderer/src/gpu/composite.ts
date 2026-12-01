@@ -1,4 +1,6 @@
 import { sanitizeBasePlane } from "../base-plane";
+import { finishActive, sanitizeFinish } from "../finish";
+import type { EffectiveFinish, FinishOptions } from "../finish";
 import type { BasePlaneOptions } from "../base-plane";
 import { sanitizeEmissiveEffects } from "../emissive-effects";
 import type { EmissiveEffectsOptions, EffectiveEmissiveEffects } from "../emissive-effects";
@@ -47,6 +49,8 @@ export interface CompositeOptions {
   /** Physical opaque base receiver; the pipeline uses this for lighting and presentation. */
   readonly basePlane?: BasePlaneOptions;
   readonly emissive?: EmissiveEffectsOptions;
+  /** Ambient occlusion and edge anti-aliasing over the lit color; off by default. */
+  readonly finish?: FinishOptions;
   /** RGB 0..255 tint for cast shadows on the base plane (default near-black) */
   readonly shadowColor?: readonly [number, number, number];
   /** 0..1 opacity of cast shadows on the base plane (default 0.3) */
@@ -57,6 +61,7 @@ export interface CompositeOptions {
 export interface EffectiveCompositeOptions {
   readonly basePlane?: BasePlaneOptions;
   readonly emissive?: EffectiveEmissiveEffects;
+  readonly finish?: EffectiveFinish;
   readonly shadowColor: readonly [number, number, number];
   readonly shadowAlpha: number;
 }
@@ -80,7 +85,7 @@ export function sanitizeCompositeOptions(
     typeof options.shadowAlpha === "number" && Number.isFinite(options.shadowAlpha)
       ? clamp01(options.shadowAlpha)
       : DEFAULT_SHADOW_ALPHA;
-  return { ...(options.basePlane ? { basePlane: sanitizeBasePlane(options.basePlane) } : {}), shadowColor, shadowAlpha: alpha, ...(options.emissive ? { emissive: sanitizeEmissiveEffects(options.emissive) } : {}) };
+  return { ...(options.basePlane ? { basePlane: sanitizeBasePlane(options.basePlane) } : {}), shadowColor, shadowAlpha: alpha, ...(finishActive(sanitizeFinish(options.finish)) ? { finish: sanitizeFinish(options.finish) } : {}), ...(options.emissive ? { emissive: sanitizeEmissiveEffects(options.emissive) } : {}) };
 }
 
 /**
