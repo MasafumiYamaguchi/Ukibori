@@ -142,7 +142,7 @@ export function validateConfig(input) {
   }
 
   const config = {
-    brief: input.brief ?? "DEEPSEEK_IMPLEMENTATION_BRIEF.md",
+    brief: input.brief ?? "docs/reports/DEEPSEEK_IMPLEMENTATION_BRIEF.md",
     checkpoint: input.checkpoint,
     maxIterations: input.maxIterations ?? DEFAULT_MAX_ITERATIONS,
     model: input.model ?? DEFAULT_MODEL,

@@ -1,10 +1,28 @@
 {
   "name": "ukibori",
   "version": "0.1.0",
-  "description": "Physical-approximation surface shadows for React: a shared light source with raised/inset variants and material presets.",
+  "description": "A 2.5D physical rendering layer for React: real DOM elements lit by one shared light, with materials and cast shadows that fall across elements.",
+  "keywords": [
+    "react",
+    "ui",
+    "webgpu",
+    "2.5d",
+    "lighting",
+    "shadow",
+    "neumorphism",
+    "height-field"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MasafumiYamaguchi/Ukibori.git",
+    "directory": "packages/ukibori"
+  },
+  "bugs": "https://github.com/MasafumiYamaguchi/Ukibori/issues",
   "type": "module",
   "sideEffects": false,
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",

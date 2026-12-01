@@ -28,7 +28,7 @@ const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const repoRoot = resolve(packageRoot, "..", "..");
 
 const generatorSource = readFileSync(resolve(packageRoot, "scripts", "bench-issue-48-report.mjs"), "utf8");
-const reportSource = readFileSync(resolve(repoRoot, "ISSUE_48_PERFORMANCE_REPORT.md"), "utf8");
+const reportSource = readFileSync(resolve(repoRoot, "docs", "reports", "ISSUE_48_PERFORMANCE_REPORT.md"), "utf8");
 const parityResult = parseParityResult(
   readFileSync(resolve(packageRoot, "parity-results-issue-48.txt"), "utf8"),
 );

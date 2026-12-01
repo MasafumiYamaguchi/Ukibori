@@ -223,4 +223,4 @@ Fixture IDs:
 - The vitest suite additionally executes the 12,000-case historical-vs-optimized sweep and the prefix boundary unit tests on every run; typecheck/build are part of the verification.
 - Issue #48 は閉じていません。merge/close 判定は行っていません。
 
-Generated from: [before artifact](packages/renderer/benchmark-results-issue-48-before.json), [after artifact](packages/renderer/benchmark-results-issue-48-after.json), [compact summary](packages/renderer/benchmark-results-issue-48.json), [#46 baseline artifact](packages/renderer/benchmark-results.json), [real-WebGPU parity run](packages/renderer/parity-results-issue-48.txt).
+Generated from: [before artifact](../../packages/renderer/benchmark-results-issue-48-before.json), [after artifact](../../packages/renderer/benchmark-results-issue-48-after.json), [compact summary](../../packages/renderer/benchmark-results-issue-48.json), [#46 baseline artifact](../../packages/renderer/benchmark-results.json), [real-WebGPU parity run](../../packages/renderer/parity-results-issue-48.txt).

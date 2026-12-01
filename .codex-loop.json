@@ -1,5 +1,5 @@
 {
-  "brief": "ISSUE_30_IMPLEMENTATION_BRIEF.md",
+  "brief": "docs/reports/ISSUE_30_IMPLEMENTATION_BRIEF.md",
   "checkpoint": "ISSUE-30",
   "maxIterations": 5,
   "model": "opencode-go/deepseek-v4-flash",
@@ -7,7 +7,7 @@
   "implementationTimeoutMs": 2700000,
   "reviewTimeoutMs": 900000,
   "reviewPaths": [
-    "ISSUE_30_IMPLEMENTATION_BRIEF.md",
+    "docs/reports/ISSUE_30_IMPLEMENTATION_BRIEF.md",
     ".github/workflows",
     "package.json",
     "package-lock.json",

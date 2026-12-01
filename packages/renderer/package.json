@@ -2,6 +2,22 @@
   "name": "ukibori-renderer",
   "version": "0.1.0",
   "description": "Backend-agnostic 2.5D renderer core for Ukibori: height-field buffers, CPU/WebGPU backends, and debug buffer export.",
+  "keywords": [
+    "react",
+    "ui",
+    "webgpu",
+    "2.5d",
+    "lighting",
+    "shadow",
+    "neumorphism",
+    "height-field"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MasafumiYamaguchi/Ukibori.git",
+    "directory": "packages/renderer"
+  },
+  "bugs": "https://github.com/MasafumiYamaguchi/Ukibori/issues",
   "type": "module",
   "sideEffects": false,
   "files": [

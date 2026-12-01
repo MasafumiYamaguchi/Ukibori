@@ -418,5 +418,5 @@ Emissive post-processing is opt-in through `GpuScenePipeline.render({ ..., compo
 radius: 24, threshold: 1 } } } })`. `renderEmissiveEffects` provides the matching CPU
 reference and returns premultiplied RGBA8; pass sanitized options from
 `sanitizeEmissiveEffects`. Lengths use scene units. Raw lighting snapshots remain
-pre-effect outputs. See the repository's `EMISSIVE_EFFECTS_IMPLEMENTATION_REPORT.md`
+pre-effect outputs. See the repository's `docs/reports/EMISSIVE_EFFECTS_IMPLEMENTATION_REPORT.md`
 for the approximation, memory cost and validation contract.

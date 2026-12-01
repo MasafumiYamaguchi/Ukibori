@@ -35,7 +35,7 @@ const artifactCommit = flag("--artifact-commit", "pending-artifact-commit");
 const outputBefore = join(pkgRoot, "benchmark-results-issue-48-before.json");
 const outputAfter = join(pkgRoot, "benchmark-results-issue-48-after.json");
 const outputCompact = join(pkgRoot, "benchmark-results-issue-48.json");
-const outputReport = join(repoRoot, "ISSUE_48_PERFORMANCE_REPORT.md");
+const outputReport = join(repoRoot, "docs", "reports", "ISSUE_48_PERFORMANCE_REPORT.md");
 
 const REQUIRED_CASES = Object.freeze([
   "stage/shadow",
@@ -524,7 +524,7 @@ function markdown(compact, profile, parity) {
     "- The vitest suite additionally executes the 12,000-case historical-vs-optimized sweep and the prefix boundary unit tests on every run; typecheck/build are part of the verification.",
     "- Issue #48 は閉じていません。merge/close 判定は行っていません。",
     "",
-    `Generated from: [before artifact](packages/renderer/benchmark-results-issue-48-before.json), [after artifact](packages/renderer/benchmark-results-issue-48-after.json), [compact summary](packages/renderer/benchmark-results-issue-48.json), [#46 baseline artifact](packages/renderer/benchmark-results.json), [real-WebGPU parity run](packages/renderer/parity-results-issue-48.txt).`,
+    `Generated from: [before artifact](../../packages/renderer/benchmark-results-issue-48-before.json), [after artifact](../../packages/renderer/benchmark-results-issue-48-after.json), [compact summary](../../packages/renderer/benchmark-results-issue-48.json), [#46 baseline artifact](../../packages/renderer/benchmark-results.json), [real-WebGPU parity run](../../packages/renderer/parity-results-issue-48.txt).`,
     "",
   );
   return lines.join("\n");

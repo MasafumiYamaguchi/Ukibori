@@ -73,11 +73,11 @@ const COVERAGE_GROUPS: readonly CoverageGroup[] = [
     group: "#41, #43, #45–48, #52–53 soft shadows, reconstruction, light color, benchmarks and shadow/glyph quality",
     links: [
       tab("Playground → soft shadows and light color", "#playground"),
-      doc("ISSUE_43_REVIEW_FIX_PROGRESS.md"),
-      doc("ISSUE_48_PERFORMANCE_REPORT.md"),
+      doc("docs/reports/ISSUE_43_REVIEW_FIX_PROGRESS.md"),
+      doc("docs/reports/ISSUE_48_PERFORMANCE_REPORT.md"),
       doc("packages/renderer/benchmark-report.md"),
-      doc("ISSUE_52_IMPLEMENTATION_REPORT.md"),
-      doc("ISSUE_53_IMPLEMENTATION_REPORT.md"),
+      doc("docs/reports/ISSUE_52_IMPLEMENTATION_REPORT.md"),
+      doc("docs/reports/ISSUE_53_IMPLEMENTATION_REPORT.md"),
     ],
   },
   {
@@ -86,25 +86,25 @@ const COVERAGE_GROUPS: readonly CoverageGroup[] = [
     links: [
       tab("Feature lab → profiles, shapes, Bake, text color", "#features"),
       demo("/profile-debug.html"),
-      doc("ISSUE_56_IMPLEMENTATION_REPORT.md"),
-      doc("ISSUE_57_IMPLEMENTATION_REPORT.md"),
-      doc("ISSUE_61_IMPLEMENTATION_REPORT.md"),
+      doc("docs/reports/ISSUE_56_IMPLEMENTATION_REPORT.md"),
+      doc("docs/reports/ISSUE_57_IMPLEMENTATION_REPORT.md"),
+      doc("docs/reports/ISSUE_61_IMPLEMENTATION_REPORT.md"),
     ],
   },
   {
     id: "scene-encoding",
     group: "Scene encoding optimization",
-    links: [doc("SCENE_ENCODING_PERFORMANCE_REPORT.md")],
+    links: [doc("docs/reports/SCENE_ENCODING_PERFORMANCE_REPORT.md")],
   },
   {
     id: "byte-comparison",
     group: "Byte comparison optimization",
-    links: [doc("BYTE_COMPARISON_PERFORMANCE_REPORT.md")],
+    links: [doc("docs/reports/BYTE_COMPARISON_PERFORMANCE_REPORT.md")],
   },
   {
     id: "cpu-environment",
     group: "CPU environment optimization",
-    links: [doc("CPU_ENVIRONMENT_PERFORMANCE_REPORT.md")],
+    links: [doc("docs/reports/CPU_ENVIRONMENT_PERFORMANCE_REPORT.md")],
   },
   {
     id: "emissive",
@@ -112,8 +112,8 @@ const COVERAGE_GROUPS: readonly CoverageGroup[] = [
     links: [
       tab("Playground → emissive controls", "#playground"),
       demo("/emissive-debug.html"),
-      doc("EMISSIVE_IMPLEMENTATION_REPORT.md"),
-      doc("EMISSIVE_EFFECTS_IMPLEMENTATION_REPORT.md"),
+      doc("docs/reports/EMISSIVE_IMPLEMENTATION_REPORT.md"),
+      doc("docs/reports/EMISSIVE_EFFECTS_IMPLEMENTATION_REPORT.md"),
     ],
   },
 ];
