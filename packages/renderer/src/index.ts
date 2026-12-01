@@ -1,8 +1,8 @@
 export { sanitizeBasePlane, basePlaneMaterial } from "./base-plane";
-export { applyFinish, sanitizeFinish, scaleFinish, finishActive, ambientOcclusionAt } from "./finish";
-export type { FinishOptions, EffectiveFinish } from "./finish";
+export { applyFinish, sanitizeFinish, scaleFinish, finishActive, ambientOcclusionAt, ambientOcclusionField, createFinishCache } from "./finish";
+export type { FinishOptions, EffectiveFinish, FinishCache } from "./finish";
 export { FinishPass } from "./gpu/finish-pass";
-export { FINISH_AO_WGSL, FINISH_AA_WGSL } from "./gpu/finish-wgsl";
+export { FINISH_AO_WGSL, FINISH_AO_APPLY_WGSL, FINISH_AA_WGSL } from "./gpu/finish-wgsl";
 export { sanitizePointLight, samplePointLight } from "./point-light";
 export type { PointLightOptions, EffectivePointLight } from "./point-light";
 export type { BasePlaneOptions } from "./base-plane";

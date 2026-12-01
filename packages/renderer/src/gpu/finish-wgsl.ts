@@ -30,28 +30,16 @@ struct FinishParams {
 fn channel(packed: u32, c: u32) -> f32 { return f32((packed >> (8u * c)) & 255u); }
 `;
 
+/** Occlusion factor per texel from the height field alone (retained by the pass). */
 export const FINISH_AO_WGSL = /* wgsl */ `
 ${SHARED}
-@group(0) @binding(0) var<storage, read> inColor: array<u32>;
-@group(0) @binding(1) var<storage, read> inHeight: array<f32>;
-@group(0) @binding(2) var<storage, read_write> outColor: array<u32>;
-@group(0) @binding(3) var<uniform> p: FinishParams;
+@group(0) @binding(0) var<storage, read> inHeight: array<f32>;
+@group(0) @binding(1) var<storage, read_write> outFactor: array<f32>;
+@group(0) @binding(2) var<uniform> p: FinishParams;
 
 const DIRECTIONS = array<vec2<f32>, ${FINISH_AO_DIRECTION_TABLE.length}>(
 ${FINISH_AO_DIRECTION_TABLE.map(([x, y]) => `  vec2<f32>(${literal(x)}, ${literal(y)})`).join(",\n")}
 );
-
-fn decode(byte: f32) -> f32 {
-  let c = byte / 255.0;
-  if (c <= 0.04045) { return c / 12.92; }
-  return pow((c + 0.055) / 1.055, 2.4);
-}
-fn encode(linear: f32) -> u32 {
-  let c = clamp(linear, 0.0, 1.0);
-  var e = c * 12.92;
-  if (c > 0.0031308) { e = 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
-  return u32(floor(e * 255.0 + 0.5));
-}
 
 @compute @workgroup_size(${FINISH_WORKGROUP_SIZE}, ${FINISH_WORKGROUP_SIZE})
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -71,7 +59,35 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     occlusion += horizon / sqrt(1.0 + horizon * horizon);
   }
-  let ao = clamp(1.0 - p.aoIntensity * occlusion / ${FINISH_AO_DIRECTION_TABLE.length}.0, 0.0, 1.0);
+  outFactor[g] = clamp(1.0 - p.aoIntensity * occlusion / ${FINISH_AO_DIRECTION_TABLE.length}.0, 0.0, 1.0);
+}
+`;
+
+/** Multiply the lit color by the retained occlusion factor, in linear light. */
+export const FINISH_AO_APPLY_WGSL = /* wgsl */ `
+${SHARED}
+@group(0) @binding(0) var<storage, read> inColor: array<u32>;
+@group(0) @binding(1) var<storage, read> inFactor: array<f32>;
+@group(0) @binding(2) var<storage, read_write> outColor: array<u32>;
+@group(0) @binding(3) var<uniform> p: FinishParams;
+
+fn decode(byte: f32) -> f32 {
+  let c = byte / 255.0;
+  if (c <= 0.04045) { return c / 12.92; }
+  return pow((c + 0.055) / 1.055, 2.4);
+}
+fn encode(linear: f32) -> u32 {
+  let c = clamp(linear, 0.0, 1.0);
+  var e = c * 12.92;
+  if (c > 0.0031308) { e = 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+  return u32(floor(e * 255.0 + 0.5));
+}
+
+@compute @workgroup_size(${FINISH_WORKGROUP_SIZE}, ${FINISH_WORKGROUP_SIZE})
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= p.width || id.y >= p.height) { return; }
+  let g = id.y * p.width + id.x;
+  let ao = inFactor[g];
   let packed = inColor[g];
   if (ao == 1.0) {
     outColor[g] = packed;

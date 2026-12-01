@@ -11,7 +11,7 @@ import {
   lightScene,
   normalizeVec3,
   sanitizeEmissiveEffects, emissiveEffectsActive, scaleEmissiveEffects, renderEmissiveEffects,
-  applyFinish, sanitizeFinish, scaleFinish, finishActive,
+  applyFinish, sanitizeFinish, scaleFinish, finishActive, createFinishCache,
   sanitizeCompositeOptions,
 } from "ukibori-renderer";
 import type {
@@ -251,6 +251,8 @@ export class UkiboriDom {
   private compositeOptions: CompositeOptions;
   private basePlane: BasePlaneOptions | undefined;
   private lightPosition: DomLightPosition | undefined;
+  /** CPU path: occlusion field retained while the height field is unchanged. */
+  private readonly finishCache = createFinishCache();
   /** Scene-space point light of the frame being rendered. */
   private framePointLight: PointLightOptions | undefined;
   private readonly stage: Element | null;
@@ -1277,7 +1279,7 @@ export class UkiboriDom {
     // lighting buffers stay raw so a later relight starts from them.
     const finish = sanitizeFinish(scaleFinish(this.compositeOptions.finish, dpr));
     const lit = buffers;
-    if (finishActive(finish)) buffers = { ...buffers, color: applyFinish(buffers.color, buffers.height, finish, 1) };
+    if (finishActive(finish)) buffers = { ...buffers, color: applyFinish(buffers.color, buffers.height, finish, 1, this.finishCache) };
 
     let image = compositeSurfaceImage(
       {

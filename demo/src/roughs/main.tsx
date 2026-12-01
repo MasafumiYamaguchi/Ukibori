@@ -8,11 +8,46 @@ import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Surface, Ukibori, UkiboriText, useSurfaceProgress } from "ukibori";
 import type { LightVector, Material, UkiboriBackend } from "ukibori";
+import type { UkiboriDom } from "ukibori-dom";
 import "./style.css";
 
 const query = new URLSearchParams(location.search);
 const variant = (query.get("v") ?? "a").toLowerCase();
 const backend = (query.get("backend") ?? "auto") as UkiboriBackend;
+/** ?finish=off | ao | aa switches the finishing passes for comparison. */
+const finishMode = query.get("finish") ?? "on";
+function finish(ambientOcclusion: { radius: number; intensity: number }) {
+  if (finishMode === "off") return undefined;
+  return { ...(finishMode !== "aa" ? { ambientOcclusion } : {}), antialias: finishMode !== "ao" };
+}
+
+/**
+ * ?profile=1 shows GPU pass timings (timestamp queries, where the browser
+ * allows them). "presentation" covers finishing, effects and presentation.
+ */
+const profiling = query.has("profile");
+function useProfile() {
+  const layer = useRef<UkiboriDom | null>(null);
+  const [text, setText] = useState("");
+  useEffect(() => {
+    if (!profiling) return;
+    const id = setInterval(() => {
+      const state = layer.current?.debugState();
+      if (!state) return;
+      const size = state.renderSize ? `${state.renderSize.width}×${state.renderSize.height}` : "—";
+      const timing = state.gpuFrame?.gpuTiming;
+      const passes = timing?.status === "ok"
+        ? Object.entries(timing.passGpuMs).map(([stage, ms]) => `${stage} ${ms.toFixed(2)}`).join(" · ") + ` · total ${timing.totalGpuMs?.toFixed(2) ?? "—"} ms`
+        : state.backend === "webgpu" ? `GPU timing ${timing?.status ?? "pending"}${timing?.reason ? ` (${timing.reason})` : ""}` : `host ${state.lastRenderMs.toFixed(1)} ms`;
+      setText(`${state.backend} · ${size} · finish ${finishMode} · ${passes}`);
+    }, 250);
+    return () => clearInterval(id);
+  }, []);
+  return {
+    props: { gpuProfiling: profiling, onReady: (next: UkiboriDom | null) => { layer.current = next; } },
+    hud: profiling ? <pre className="profile" aria-live="off">{text || "measuring…"}</pre> : null,
+  };
+}
 
 /**
  * The pointer is the light. Until the pointer first moves, the light orbits
@@ -107,6 +142,7 @@ function Shell({ id, title, note, children }: { id: string; title: string; note:
 
 function Sundial() {
   const { light, ref } = usePointerLight(0.32);
+  const profile = useProfile();
   const materials: Record<string, Material> = {
     porcelain: { baseColor: { r: 0.86, g: 0.84, b: 0.8 }, roughness: 0.62, metallic: 0 },
     vermilion: { baseColor: { r: 0.72, g: 0.1, b: 0.05 }, roughness: 0.45, metallic: 0 },
@@ -114,10 +150,11 @@ function Sundial() {
   const pegs = [10, 18, 28, 40, 56];
   return <Shell id="a" title="A — 日時計" note="カーソルが太陽。低い光で長い影を引き、文字そのものを主役にする。静かで工芸的。">
     <div ref={ref} className="stage-wrap">
-      <Ukibori backend={backend} materials={materials} light={light} intensity={2.6}
+      {profile.hud}
+      <Ukibori backend={backend} {...profile.props} materials={materials} light={light} intensity={2.6}
         environment={{ intensity: 0.5 }} angularRadius={0.03}
         shadow={{ samples: 8, maxDistance: 420, reconstruction: { enabled: true } }}
-        compositing={{ finish: { ambientOcclusion: { radius: 8, intensity: 0.7 }, antialias: true } }}
+        compositing={{ finish: finish({ radius: 8, intensity: 0.7 }) }}
         basePlaneColor="#e6e0d6" margin={0} className="stage" style={{ background: "#e6e0d6" }}>
         <p className="kicker">UKIBORI — 2.5D PHYSICAL UI FOR REACT</p>
         <UkiboriText text="浮彫" className="wordmark" material="porcelain" elevation={0} thickness={16} />
@@ -230,6 +267,7 @@ function Knob({ id, label, angle, accent = false }: { id: string; label: string;
 
 function Night() {
   const { light, position, ref } = usePointerLamp(900, 300);
+  const profile = useProfile();
   const [steps, setSteps] = useState(() => [true, true, false, true, false, true, false]);
   const dark = { r: 0.02, g: 0.02, b: 0.02 };
   const materials: Record<string, Material> = {
@@ -249,10 +287,11 @@ function Night() {
   };
   return <Shell id="b" title="B — ポケット機材" note="ビーズブラストのアルミに黒いキーとオレンジ 1 色。硬い光が長い影を引き、キーは本物の button として沈む。">
     <div ref={ref} className="stage-wrap">
-      <Ukibori backend={backend} materials={materials} light={light} lightPosition={position} intensity={1.9}
+      {profile.hud}
+      <Ukibori backend={backend} {...profile.props} materials={materials} light={light} lightPosition={position} intensity={1.9}
         environment={{ intensity: 0.6, specularIntensity: 0.12 }} angularRadius={0.018}
         shadow={{ samples: 8, maxDistance: 320, reconstruction: { enabled: true } }}
-        compositing={{ finish: { ambientOcclusion: { radius: 10, intensity: 0.9 }, antialias: true },
+        compositing={{ finish: finish({ radius: 10, intensity: 0.9 }),
           emissive: { illumination: { intensity: 0.12, radius: 20 }, bloom: { intensity: 0.25, radius: 8, threshold: 1 }, quality: 4 } }}
         basePlaneColor="#bcc0c6" margin={0} className="stage" style={{ background: "#bcc0c6" }}>
         <p className="kicker">UKIBORI — 2.5D PHYSICAL UI FOR REACT</p>
@@ -293,7 +332,7 @@ function Player({ mode, light }: { mode: UkiboriBackend; light: LightVector }) {
   };
   return <Ukibori backend={mode} materials={materials} light={light} intensity={1.6} color="#dfe4ea"
     environment={{ intensity: 0.45 }} angularRadius={0.035} shadow={{ samples: 8, reconstruction: { enabled: true } }}
-    compositing={{ finish: { ambientOcclusion: { radius: 8, intensity: 0.8 }, antialias: true } }}
+    compositing={{ finish: finish({ radius: 8, intensity: 0.8 }) }}
     basePlaneColor={mode === "css" ? undefined : "#dfe4ea"} margin={0} className="half" style={{ background: "#dfe4ea" }}>
     <Surface sceneId="card" className="card" material="shell" elevation={0} thickness={6} bevelWidth={6} radius={28}>
       <UkiboriText text="Kyoto, 6am" className="track" material="shell" elevation={6} thickness={2} />

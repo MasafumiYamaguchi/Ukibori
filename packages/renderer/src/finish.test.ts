@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { HostBuffer } from "./buffer";
-import { ambientOcclusionAt, applyFinish, finishActive, sanitizeFinish, scaleFinish } from "./finish";
+import { ambientOcclusionAt, applyFinish, createFinishCache, finishActive, sanitizeFinish, scaleFinish } from "./finish";
+import { FinishPass } from "./gpu/finish-pass";
 import { sanitizeCompositeOptions } from "./gpu/composite";
-import { FINISH_AA_WGSL, FINISH_AO_WGSL } from "./gpu/finish-wgsl";
+import { FINISH_AA_WGSL, FINISH_AO_APPLY_WGSL, FINISH_AO_WGSL } from "./gpu/finish-wgsl";
 
 const W = 24, H = 16;
 function fields(paint: (x: number, y: number) => { h: number; rgb: [number, number, number] }) {
@@ -74,9 +75,58 @@ describe("finishing passes", () => {
     expect(applyFinish(color, height, sanitizeFinish({ antialias: true })).data).toEqual(out.data);
   });
 
+  it("reuses the occlusion field until the height field or settings change", () => {
+    const { color, height } = fields(x => step(x));
+    const finish = sanitizeFinish({ ambientOcclusion: { radius: 6, intensity: 1 } });
+    const cache = createFinishCache();
+    const first = applyFinish(color, height, finish, 1, cache);
+    expect(cache.recomputes).toBe(1);
+    expect(first.data).toEqual(applyFinish(color, height, finish).data);
+    // A relight: new colors over the same relief reuse the field.
+    const relit = fields(x => ({ ...step(x), rgb: [90, 140, 200] as [number, number, number] }));
+    const second = applyFinish(relit.color, relit.height, finish, 1, cache);
+    expect(cache.recomputes).toBe(1);
+    expect(second.data).toEqual(applyFinish(relit.color, relit.height, finish).data);
+    // A pressed key: the relief changes, so the field is rebuilt.
+    const pressed = fields(x => ({ ...step(x), h: x >= 12 ? 4 : 0 }));
+    expect(applyFinish(pressed.color, pressed.height, finish, 1, cache).data).toEqual(applyFinish(pressed.color, pressed.height, finish).data);
+    expect(cache.recomputes).toBe(2);
+    applyFinish(pressed.color, pressed.height, sanitizeFinish({ ambientOcclusion: { radius: 9, intensity: 1 } }), 1, cache);
+    expect(cache.recomputes).toBe(3);
+  });
+
+  it("recomputes GPU occlusion only when told the height changed or its inputs differ", () => {
+    const made: { size: number; destroyed: boolean }[] = [];
+    let passes = 0;
+    const buffer = (size: number) => { const b = { size, destroyed: false, destroy() { b.destroyed = true; } }; made.push(b); return b; };
+    const device = {
+      limits: { maxStorageBufferBindingSize: 1 << 27, maxBufferSize: 1 << 28, maxComputeWorkgroupsPerDimension: 65535 },
+      createBuffer: ({ size }: { size: number }) => buffer(size),
+      createBindGroupLayout: () => ({}), createPipelineLayout: () => ({}), createShaderModule: () => ({}), createComputePipeline: () => ({}), createBindGroup: () => ({}),
+      createCommandEncoder: () => ({ beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() { passes++; }, end() {} }), finish: () => ({}) }),
+      queue: { writeBuffer() {}, submit() {} },
+    } as unknown as ConstructorParameters<typeof FinishPass>[0];
+    const pass = new FinishPass(device);
+    const color = buffer(W * H * 4) as never, height = buffer(W * H * 4) as never, other = buffer(W * H * 4) as never;
+    const both = sanitizeFinish({ ambientOcclusion: { radius: 6 }, antialias: true });
+    const run = (changed: boolean, finish = both, h = height) => pass.dispatch(color, h, W, H, 1, finish, changed);
+    expect(run(true)).toMatchObject({ dispatches: 3, occlusionRecomputed: true });
+    expect(run(false)).toMatchObject({ dispatches: 2, occlusionRecomputed: false, newAllocations: 0 });
+    expect(run(true)).toMatchObject({ dispatches: 3, occlusionRecomputed: true });
+    expect(run(false, sanitizeFinish({ ambientOcclusion: { radius: 9 }, antialias: true }))).toMatchObject({ dispatches: 3, occlusionRecomputed: true });
+    expect(run(false, both, other)).toMatchObject({ occlusionRecomputed: true });
+    expect(run(false, sanitizeFinish({ antialias: true }))).toMatchObject({ dispatches: 1, occlusionRecomputed: false });
+    expect(passes).toBe(3 + 2 + 3 + 3 + 3 + 1);
+    pass.dispose();
+    expect(made.filter(b => b.destroyed).length).toBe(4);
+  });
+
   it("shares its sampling pattern with the shaders", () => {
     expect(FINISH_AO_WGSL).toContain("const DIRECTIONS = array<vec2<f32>, 12>");
     expect(FINISH_AO_WGSL).toContain("s <= 8u");
     expect(FINISH_AA_WGSL).toContain("const SPAN: f32 = 8.0;");
+    // The factor pass reads height only; the apply pass never samples it.
+    expect(FINISH_AO_WGSL).not.toContain("inColor");
+    expect(FINISH_AO_APPLY_WGSL).not.toContain("inHeight");
   });
 });

@@ -13,6 +13,10 @@
  *   height per texel cannot hold a partially covered edge, so steep steps and
  *   ownership changes alias; this blends along them after the fact.
  *
+ * Occlusion depends on the height field alone, never on light or material,
+ * so its per-texel factor is kept and reused until the relief changes; a
+ * frame that only moves the light multiplies by the retained factor.
+ *
  * GPU twin: gpu/finish-wgsl.ts. Arithmetic is kept in f32 so the two agree
  * to within a byte.
  */
@@ -94,12 +98,49 @@ export function ambientOcclusionAt(height: Float32Array, width: number, rows: nu
   return Math.min(1, Math.max(0, f(1 - f(f(intensity * occlusion) / FINISH_AO_DIRECTIONS))));
 }
 
-function applyAmbientOcclusion(color: Uint8Array, height: Float32Array, width: number, rows: number, finish: EffectiveFinish, dpr: number): Uint8Array {
-  const out = new Uint8Array(color.length);
+/** Occlusion factor per texel for a height field. */
+export function ambientOcclusionField(height: Float32Array, width: number, rows: number, finish: EffectiveFinish, dpr: number): Float32Array {
+  const field = new Float32Array(width * rows);
   const radius = f(finish.aoRadius * dpr);
-  for (let y = 0; y < rows; y++) for (let x = 0; x < width; x++) {
-    const i = (y * width + x) * 4;
-    const ao = ambientOcclusionAt(height, width, rows, x, y, radius, finish.aoIntensity, dpr);
+  for (let y = 0; y < rows; y++) for (let x = 0; x < width; x++)
+    field[y * width + x] = ambientOcclusionAt(height, width, rows, x, y, radius, finish.aoIntensity, dpr);
+  return field;
+}
+
+/**
+ * Retains the occlusion field between calls. It is reused while the height
+ * field, extent and occlusion settings are unchanged.
+ */
+export interface FinishCache {
+  height?: Float32Array;
+  field?: Float32Array;
+  key?: string;
+  /** Times the field was recomputed (observability). */
+  recomputes: number;
+}
+export function createFinishCache(): FinishCache {
+  return { recomputes: 0 };
+}
+
+function occlusionField(height: Float32Array, width: number, rows: number, finish: EffectiveFinish, dpr: number, cache: FinishCache | undefined): Float32Array {
+  if (!cache) return ambientOcclusionField(height, width, rows, finish, dpr);
+  const key = `${width}x${rows}@${dpr}:${finish.aoRadius}:${finish.aoIntensity}`;
+  const kept = cache.height;
+  let same = cache.field !== undefined && cache.key === key && kept !== undefined && kept.length === height.length;
+  if (same) for (let i = 0; i < height.length; i++) if (kept![i] !== height[i]) { same = false; break; }
+  if (!same) {
+    cache.field = ambientOcclusionField(height, width, rows, finish, dpr);
+    cache.height = height.slice();
+    cache.key = key;
+    cache.recomputes++;
+  }
+  return cache.field!;
+}
+
+function applyAmbientOcclusion(color: Uint8Array, field: Float32Array): Uint8Array {
+  const out = new Uint8Array(color.length);
+  for (let g = 0, i = 0; g < field.length; g++, i += 4) {
+    const ao = field[g];
     for (let c = 0; c < 3; c++) out[i + c] = ao === 1 ? color[i + c] : encode(f(decode(color[i + c]) * ao));
     out[i + 3] = color[i + 3];
   }
@@ -159,13 +200,14 @@ function applyAntialias(color: Uint8Array, width: number, rows: number): Uint8Ar
 
 /**
  * Apply the active finishing passes to an RGBA8 color buffer. Returns the
- * input buffer unchanged when nothing is active.
+ * input buffer unchanged when nothing is active. Pass a `cache` to reuse the
+ * occlusion field across calls with an unchanged height field.
  */
-export function applyFinish(color: HostBuffer, height: HostBuffer, finish: EffectiveFinish, dpr = 1): HostBuffer {
+export function applyFinish(color: HostBuffer, height: HostBuffer, finish: EffectiveFinish, dpr = 1, cache?: FinishCache): HostBuffer {
   if (!finishActive(finish)) return color;
   const { width, height: rows } = color.spec;
   let data = color.data as Uint8Array;
-  if (finish.aoIntensity > 0) data = applyAmbientOcclusion(data, height.data as Float32Array, width, rows, finish, f(dpr));
+  if (finish.aoIntensity > 0) data = applyAmbientOcclusion(data, occlusionField(height.data as Float32Array, width, rows, finish, f(dpr), cache));
   if (finish.antialias) data = applyAntialias(data, width, rows);
   const out = new HostBuffer(color.spec);
   (out.data as Uint8Array).set(data);

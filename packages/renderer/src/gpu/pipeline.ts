@@ -352,6 +352,8 @@ export class GpuScenePipeline {
   private readonly presentationPass: PresentationPass;
   private readonly effectsPass: EmissiveEffectsPass;
   private readonly finishPass: FinishPass;
+  /** The height field changed since the finishing pass last recomputed occlusion. */
+  private finishHeightStale = true;
   private effectsColor: ReturnType<typeof presentationColorBindingFromLightingPass> | null = null;
   private readonly profiler = new GpuPipelineProfiler();
   private readonly timestampProfiler: GpuTimestampProfiler;
@@ -585,6 +587,7 @@ export class GpuScenePipeline {
 
     let height: HeightPassDispatchStats;
     if (executed.has("height")) {
+      this.finishHeightStale = true;
       const t0 = performance.now();
       height = this.heightPass.dispatch(scene, bindings, {
         ...heightOptions,
@@ -791,18 +794,22 @@ export class GpuScenePipeline {
       let rawColor = presentationColorBindingFromLightingPass(lightingSnapshot);
       // Optional finishing passes replace the lit color before effects and
       // presentation; the default path binds the lighting output directly.
+      const timestamps = timestampFrame.getTimestampWrites("presentation");
+      const beginTimestamp = timestamps ? { querySet: timestamps.querySet, beginningOfPassWriteIndex: timestamps.beginningOfPassWriteIndex } : undefined;
       let finishAllocations = 0, finishDispatches = 0;
       if (composite.finish !== undefined) {
+        // The presentation timing spans finishing, effects and presentation,
+        // so the first pass that runs carries its beginning timestamp.
         const finished = this.finishPass.dispatch(rawColor.buffer, normalHeightBindingFromHeightPass(heightSnapshot).buffer,
-          heightSnapshot.width, heightSnapshot.height, heightSnapshot.dpr, composite.finish);
+          heightSnapshot.width, heightSnapshot.height, heightSnapshot.dpr, composite.finish, this.finishHeightStale, beginTimestamp);
         rawColor = { ...rawColor, buffer: finished.buffer, byteLength: finished.byteLength };
         finishAllocations = finished.newAllocations;
         finishDispatches = finished.dispatches;
+        if (composite.finish.aoIntensity > 0) this.finishHeightStale = false;
       }
       const visibility = reconstructionSnapshot !== null
         ? presentationVisibilityBindingFromReconstructionPass(reconstructionSnapshot)
         : presentationVisibilityBindingFromShadowPass(shadowSnapshot);
-      const timestamps = timestampFrame.getTimestampWrites("presentation");
       let effectsAllocations = 0;
       this.effectsColor = null;
       if (active) {
@@ -813,7 +820,7 @@ export class GpuScenePipeline {
           lightingNormalBindingFromNormalPass(normalSnapshot).buffer, bindings.materials.buffer, visibility.buffer,
         ], heightSnapshot.width, heightSnapshot.height, parsedFrameHeader.materialCount,
         heightSnapshot.dpr, parsedFrameHeader.exposure, effects, composite.shadowColor, composite.shadowAlpha,
-        timestamps ? { querySet: timestamps.querySet, beginningOfPassWriteIndex: timestamps.beginningOfPassWriteIndex } : undefined, composite.basePlane);
+        finishDispatches > 0 ? undefined : beginTimestamp, composite.basePlane);
         this.effectsColor = { ...rawColor, buffer: result.buffer, byteLength: result.byteLength };
         effectsAllocations = result.newAllocations;
       }
@@ -829,7 +836,7 @@ export class GpuScenePipeline {
         canvasFormat: this.canvasFormat,
         options: input.compositeOptions,
         debug: input.debugReadback === true,
-        timestampWrites: active && timestamps ? { querySet: timestamps.querySet, endOfPassWriteIndex: timestamps.endOfPassWriteIndex } : timestamps,
+        timestampWrites: (active || finishDispatches > 0) && timestamps ? { querySet: timestamps.querySet, endOfPassWriteIndex: timestamps.endOfPassWriteIndex } : timestamps,
       });
       const hostMs = performance.now() - t0;
       records.push({

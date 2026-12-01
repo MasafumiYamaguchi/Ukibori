@@ -80,3 +80,5 @@ body { font-family: Inter, system-ui, sans-serif; }
 .rough-c .round { background: #e6eaf0; }
 .rough-c .round.big { background: #e2613f; }
 
+
+.profile { margin: 0 0 8px; padding: 6px 10px; border-radius: 4px; background: rgba(0, 0, 0, 0.72); color: #d7f5d0; font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; }
