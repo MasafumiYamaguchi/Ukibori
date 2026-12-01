@@ -177,25 +177,7 @@ export function encodeScene(scene: Scene, dpr: number): EncodedScene {
   writeU32(view, 40, maskCount);
   writeU32(view, 44, materialCount);
   writeU32(view, 48, SCENE_FLAG_DEFAULT);
-  writeF32(view, 64, Math.fround(scene.light.direction.x));
-  writeF32(view, 68, Math.fround(scene.light.direction.y));
-  writeF32(view, 72, Math.fround(scene.light.direction.z));
-  writeF32(view, 80, Math.fround(scene.light.intensity));
-  writeF32(view, 84, Math.fround(scene.exposure));
-  // #41 soft-shadow light size (radians; 0 = hard). createScene already
-  // sanitized the value to a finite non-negative f32.
-  writeF32(view, 88, Math.fround(scene.light.angularRadius ?? 0));
-  writeF32(view, 96, Math.fround(scene.environment.intensity));
-  writeF32(view, 100, Math.fround(scene.environment.diffuseIntensity));
-  writeF32(view, 104, Math.fround(scene.environment.specularIntensity));
-  // #45 directional-light linear RGB color at 112..124 (w stays 0 — the
-  // buffer is zero-filled). createScene already sanitized the channels to
-  // canonical f32 values (missing/non-finite/negative/f32-overflow -> 1,
-  // zero stays valid, HDR values > 1 preserved); the fround below is the
-  // idempotent ABI pack of that canonical value.
-  writeF32(view, 112, Math.fround(scene.light.color.r));
-  writeF32(view, 116, Math.fround(scene.light.color.g));
-  writeF32(view, 120, Math.fround(scene.light.color.b));
+  writeFrameValues(view, scene);
 
   // Surface records.
   let pixelCursor = maskPixelsOffset;
@@ -306,6 +288,48 @@ export function encodeScene(scene: Scene, dpr: number): EncodedScene {
   }
 
   return { bytes };
+}
+
+/**
+ * Header FRAME-VALUE region (`[64, 128)`): the per-frame lighting values —
+ * light direction (64..76, w at 76 = 0), intensity (80), exposure (84),
+ * angular radius (88), environment (96..108, w at 108 = 0) and light color
+ * (112..124, w at 124 = 0). Offset 92 inside the region is the reserved
+ * geometry word (always 0) and is never written here.
+ */
+export const FRAME_VALUES_OFFSET = 64;
+export const FRAME_VALUES_BYTE_LENGTH = 64;
+
+/** The scene fields `writeFrameValues` reads (no geometry). */
+export type SceneFrameValues = Pick<Scene, "light" | "exposure" | "environment">;
+
+/**
+ * Pack the header frame values of `scene` into `view` at their absolute ABI
+ * header offsets (see `FRAME_VALUES_OFFSET`). The SINGLE source of the
+ * frame-value encoding: `encodeScene` and the pipeline's frame-value fast
+ * path both call it, so both produce identical bytes. Throws on non-finite
+ * values exactly like `encodeScene`.
+ */
+export function writeFrameValues(view: DataView, scene: SceneFrameValues): void {
+  writeF32(view, 64, Math.fround(scene.light.direction.x));
+  writeF32(view, 68, Math.fround(scene.light.direction.y));
+  writeF32(view, 72, Math.fround(scene.light.direction.z));
+  writeF32(view, 80, Math.fround(scene.light.intensity));
+  writeF32(view, 84, Math.fround(scene.exposure));
+  // #41 soft-shadow light size (radians; 0 = hard). createScene already
+  // sanitized the value to a finite non-negative f32.
+  writeF32(view, 88, Math.fround(scene.light.angularRadius ?? 0));
+  writeF32(view, 96, Math.fround(scene.environment.intensity));
+  writeF32(view, 100, Math.fround(scene.environment.diffuseIntensity));
+  writeF32(view, 104, Math.fround(scene.environment.specularIntensity));
+  // #45 directional-light linear RGB color at 112..124 (w stays 0 — the
+  // buffer is zero-filled). createScene already sanitized the channels to
+  // canonical f32 values (missing/non-finite/negative/f32-overflow -> 1,
+  // zero stays valid, HDR values > 1 preserved); the fround below is the
+  // idempotent ABI pack of that canonical value.
+  writeF32(view, 112, Math.fround(scene.light.color.r));
+  writeF32(view, 116, Math.fround(scene.light.color.g));
+  writeF32(view, 120, Math.fround(scene.light.color.b));
 }
 
 /**

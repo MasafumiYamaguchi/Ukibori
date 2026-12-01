@@ -3,12 +3,14 @@ import { FINISH_AA_WGSL, FINISH_AO_APPLY_WGSL, FINISH_AO_WGSL, FINISH_PARAMS_BYT
 import type { GpuTimestampWritesLike } from "./timestamp-profiler";
 import type { GpuBindGroupLayoutLike, GpuComputeDeviceLike, GpuComputePipelineLike } from "./height-pass";
 import type { GpuBufferLike } from "./uploader";
+import { BindGroupCache, endStage, stageEncoder } from "./frame-recorder";
+import type { GpuFrameRecorder } from "./frame-recorder";
 
 const STORAGE_COPY = 0x80 | 0x04 | 0x08; // STORAGE | COPY_SRC | COPY_DST
 const UNIFORM_COPY_DST = 0x40 | 0x08;
 const COMPUTE = 4;
 
-interface Stage { layout: GpuBindGroupLayoutLike; pipeline: GpuComputePipelineLike }
+interface Stage { layout: GpuBindGroupLayoutLike; pipeline: GpuComputePipelineLike; groups: BindGroupCache }
 
 /**
  * Ambient occlusion and edge anti-aliasing over the lit color buffer (CPU
@@ -29,6 +31,8 @@ export class FinishPass {
   private ao: Stage | null = null;
   private apply: Stage | null = null;
   private aa: Stage | null = null;
+  /** reused uniform staging bytes (no per-frame ArrayBuffer) */
+  private readonly paramBytes = new Uint8Array(FINISH_PARAMS_BYTE_LENGTH);
 
   constructor(private readonly device: GpuComputeDeviceLike) {}
 
@@ -37,12 +41,16 @@ export class FinishPass {
    * `heightChanged` must be true whenever the height buffer's contents may
    * differ from the previous call. `timestampWrites` is attached to the first
    * compute pass so a caller can time the whole finishing sequence.
+   * `recorder` encodes into the frame's shared encoder instead of submitting
+   * one encoder per stage.
    */
-  dispatch(color: GpuBufferLike, height: GpuBufferLike, width: number, rows: number, dpr: number, finish: EffectiveFinish, heightChanged: boolean, timestampWrites?: GpuTimestampWritesLike): {
+  dispatch(color: GpuBufferLike, height: GpuBufferLike, width: number, rows: number, dpr: number, finish: EffectiveFinish, heightChanged: boolean, timestampWrites?: GpuTimestampWritesLike, recorder?: GpuFrameRecorder): {
     buffer: GpuBufferLike;
     byteLength: number;
     newAllocations: number;
     dispatches: number;
+    /** queue submissions performed (0 with a recorder) */
+    submissions: number;
     occlusionRecomputed: boolean;
   } {
     const bytes = width * rows * 4, limits = this.device.limits;
@@ -63,26 +71,28 @@ export class FinishPass {
       this.params = this.device.createBuffer({ size: FINISH_PARAMS_BYTE_LENGTH, usage: UNIFORM_COPY_DST });
       newAllocations++;
     }
-    const data = new ArrayBuffer(FINISH_PARAMS_BYTE_LENGTH), view = new DataView(data);
+    this.paramBytes.fill(0);
+    const view = new DataView(this.paramBytes.buffer);
     view.setUint32(0, width, true);
     view.setUint32(4, rows, true);
     view.setFloat32(16, Math.fround(finish.aoRadius * Math.fround(dpr)), true);
     view.setFloat32(20, finish.aoIntensity, true);
     view.setFloat32(24, dpr, true);
-    this.device.queue.writeBuffer(this.params, 0, new Uint8Array(data));
+    this.device.queue.writeBuffer(this.params, 0, this.paramBytes);
 
+    let submissions = 0;
     const run = (stage: Stage, buffers: readonly GpuBufferLike[]) => {
-      const group = this.device.createBindGroup({
+      const group = stage.groups.get(this.device, {
         layout: stage.layout,
         entries: [...buffers, this.params!].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
-      const encoder = this.device.createCommandEncoder();
+      const encoder = stageEncoder(this.device, recorder, "ukibori-finish-pass");
       const pass = encoder.beginComputePass(dispatches === 0 && timestampWrites ? { timestampWrites } : undefined);
       pass.setPipeline(stage.pipeline);
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(Math.ceil(width / FINISH_WORKGROUP_SIZE), Math.ceil(rows / FINISH_WORKGROUP_SIZE));
       pass.end();
-      this.device.queue.submit([encoder.finish()]);
+      submissions += endStage(this.device, recorder, encoder, false);
       dispatches++;
     };
 
@@ -91,6 +101,8 @@ export class FinishPass {
       const key = `${width}x${rows}@${dpr}:${finish.aoRadius}:${finish.aoIntensity}`;
       const stale = heightChanged || this.factor === null || this.factor.size < bytes || this.factorKey !== key || this.factorHeight !== height;
       if (stale) {
+        // never leave a factor marked current if this frame fails to submit
+        this.factorKey = null;
         this.ao ??= this.createStage(FINISH_AO_WGSL, 1);
         this.factor = ensure(this.factor);
         run(this.ao, [height, this.factor]);
@@ -109,7 +121,7 @@ export class FinishPass {
       run(this.aa, [current, this.smoothed]);
       current = this.smoothed;
     }
-    return { buffer: current, byteLength: bytes, newAllocations, dispatches, occlusionRecomputed };
+    return { buffer: current, byteLength: bytes, newAllocations, dispatches, submissions, occlusionRecomputed };
   }
 
   /** `inputs` read-only storage buffers, then one output, then the uniform. */
@@ -128,7 +140,13 @@ export class FinishPass {
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
       compute: { module: this.device.createShaderModule({ code }), entryPoint: "main" },
     });
-    return { layout, pipeline };
+    return { layout, pipeline, groups: new BindGroupCache() };
+  }
+
+  /** Forget the retained occlusion factor (the next dispatch recomputes it). */
+  discardRetained(): void {
+    this.factorKey = null;
+    this.factorHeight = null;
   }
 
   dispose(): void {

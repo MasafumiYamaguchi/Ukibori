@@ -453,3 +453,120 @@ describe("provider option reset and identity semantics", () => {
     expect(layer).toBe(current);
   });
 });
+
+describe("retained setter routing (phase 1)", () => {
+  const SETTERS = [
+    "setLight",
+    "setIntensity",
+    "setEnvironment",
+    "setExposure",
+    "setShadow",
+    "setMargin",
+    "setCompositing",
+    "setBasePlaneColor",
+    "setLightPosition",
+    "setDpr",
+    "setMaterials",
+  ] as const;
+  type Setter = (typeof SETTERS)[number];
+
+  function spyAll(layer: UkiboriDom) {
+    const spies = Object.fromEntries(SETTERS.map((name) => [name, vi.spyOn(layer, name)])) as Record<
+      Setter,
+      ReturnType<typeof vi.spyOn>
+    >;
+    const called = () => SETTERS.filter((name) => spies[name].mock.calls.length > 0);
+    const clear = () => SETTERS.forEach((name) => spies[name].mockClear());
+    return { spies, called, clear };
+  }
+
+  it("a light-only change calls setLight alone; each other prop reaches only its own setter", async () => {
+    stubElementRects();
+    stubCanvas2d();
+    let layer: UkiboriDom | null = null;
+    const surfaceRef = vi.fn();
+    // Every object prop is a FRESH object on every render, like inline JSX.
+    const tree = (
+      light: { x: number; y: number; z: number },
+      lightPosition: { x: number; y: number; z: number },
+      bloom = 0.25,
+    ) => (
+      <Ukibori
+        schedule={() => undefined}
+        onReady={(l) => (layer = l)}
+        light={light}
+        lightPosition={lightPosition}
+        intensity={1.9}
+        angularRadius={0.02}
+        environment={{ intensity: 0.6, specularIntensity: 0.12 }}
+        exposure={1.1}
+        shadow={{ maxDistance: 320, reconstruction: { enabled: true } }}
+        compositing={{ emissive: { bloom: { intensity: bloom, radius: 8 } } }}
+        materials={{ body: { baseColor: { r: 0.6, g: 0.6, b: 0.6 }, roughness: 0.5, metallic: 0 } }}
+        basePlaneColor="#bcc0c6"
+        margin={0}
+      >
+        <Surface ref={surfaceRef} sceneId="a" material="body" elevation={2} thickness={1}>
+          A
+        </Surface>
+      </Ukibori>
+    );
+    const { rerender } = render(tree({ x: -0.6, y: -0.8, z: 1 }, { x: 10, y: 20, z: 300 }));
+    await flushAsync();
+    const current = layer!;
+    const { spies, called, clear } = spyAll(current);
+    surfaceRef.mockClear();
+
+    // Same values, fresh objects: nothing is pushed.
+    rerender(tree({ x: -0.6, y: -0.8, z: 1 }, { x: 10, y: 20, z: 300 }));
+    await flushAsync();
+    expect(called()).toEqual([]);
+
+    // Light only.
+    rerender(tree({ x: 0.4, y: -0.2, z: 1 }, { x: 10, y: 20, z: 300 }));
+    await flushAsync();
+    expect(called()).toEqual(["setLight"]);
+    expect(spies.setLight).toHaveBeenCalledTimes(1);
+    clear();
+
+    // Light + point-light position (the demo's lamp).
+    rerender(tree({ x: 0.5, y: -0.1, z: 1 }, { x: 60, y: 40, z: 300 }));
+    await flushAsync();
+    expect(called()).toEqual(["setLight", "setLightPosition"]);
+    expect(spies.setLightPosition).toHaveBeenLastCalledWith({ x: 60, y: 40, z: 300 });
+    clear();
+
+    // A compositing content change reaches setCompositing alone.
+    rerender(tree({ x: 0.5, y: -0.1, z: 1 }, { x: 60, y: 40, z: 300 }, 0.5));
+    await flushAsync();
+    expect(called()).toEqual(["setCompositing"]);
+    clear();
+
+    // In physical mode the surface body does not re-render for provider
+    // light changes (its callback ref is not re-attached).
+    expect(surfaceRef).not.toHaveBeenCalled();
+    expect(layer).toBe(current);
+  });
+
+  it("the default dpr provider keeps its identity until quality changes", async () => {
+    stubElementRects();
+    stubCanvas2d();
+    let layer: UkiboriDom | null = null;
+    const tree = (quality: "low" | "high", x: number) => (
+      <Ukibori schedule={() => undefined} onReady={(l) => (layer = l)} quality={quality} light={{ x, y: 0, z: 1 }}>
+        <Surface sceneId="a" elevation={2} thickness={1}>
+          A
+        </Surface>
+      </Ukibori>
+    );
+    const { rerender } = render(tree("low", 0));
+    await flushAsync();
+    const setDpr = vi.spyOn(layer!, "setDpr");
+    rerender(tree("low", 0.5));
+    await flushAsync();
+    expect(setDpr).not.toHaveBeenCalled();
+    rerender(tree("high", 0.5));
+    await flushAsync();
+    expect(setDpr).toHaveBeenCalledTimes(1);
+  });
+});

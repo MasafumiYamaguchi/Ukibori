@@ -1143,7 +1143,9 @@ describe("ShadowPass — pre-device rejection", () => {
     const { input } = dispatchHeightAndInput(heightSetup(), shadowScene()); // 100x80
     const pass = new ShadowPass(mock);
     pass.dispatch(input);
-    pass.dispatch({ ...input, region: { y0: 20, y1: 29 } });
+    // a band dispatch follows a fresh (partial) height dispatch: new provenance
+    const { input: next } = dispatchHeightAndInput(heightSetup(), shadowScene());
+    pass.dispatch({ ...next, region: { y0: 20, y1: 29 } });
     const compute = mock.encoders[1].passes[0];
     // full-frame tile build (never region-limited), then the band march
     expect(compute.calls.dispatch).toEqual([
@@ -1153,6 +1155,28 @@ describe("ShadowPass — pre-device rejection", () => {
     // the tile group of THIS dispatch binds the full tile range
     const tileGroups = mock.bindGroups.filter((group) => group.layout === mock.bindGroupLayouts[1].layout);
     expect(tileGroups.at(-1)!.entries[2].resource.size).toBe(shadowTileCount(100) * shadowTileCount(80) * 4);
+  });
+
+  it("retains the caster tile bounds while the height field (provenance) is unchanged", () => {
+    const { mock } = setup();
+    const { input } = dispatchHeightAndInput(heightSetup(), shadowScene()); // 100x80
+    const pass = new ShadowPass(mock);
+    const first = pass.dispatch(input);
+    expect(first.tileBoundBuilds).toBe(1);
+    // light / option / band changes against the SAME height field reuse them
+    const second = pass.dispatch({ ...input, options: { bias: 0.25 } });
+    expect(second.tileBoundBuilds).toBe(0);
+    const retainedPass = mock.encoders[1].passes[0];
+    expect(retainedPass.calls.dispatch).toEqual([
+      { x: Math.ceil((100 * 80) / SHADOW_WORKGROUP_SIZE), y: 1, z: 1 },
+    ]);
+    // a new height dispatch (new provenance) rebuilds them
+    const { input: next } = dispatchHeightAndInput(heightSetup(), shadowScene());
+    expect(pass.dispatch(next).tileBoundBuilds).toBe(1);
+    expect(mock.encoders[2].passes[0].calls.dispatch).toHaveLength(2);
+    // discardRetained forces a rebuild against the same height field
+    pass.discardRetained();
+    expect(pass.dispatch(next).tileBoundBuilds).toBe(1);
   });
 
   it("rejects a scene so large even the stable defaults exceed the step cap", () => {

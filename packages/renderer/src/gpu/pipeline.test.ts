@@ -297,24 +297,18 @@ describe("GpuScenePipeline —full-chain orchestrator", () => {
   it("runs encode -> upload -> height -> normal -> shadow -> reconstruction -> lighting -> presentation in order", () => {
     const { device, context, pipeline } = setup();
     const stats = pipeline.render({ scene: sceneA(), dpr: 1 });
-    // six stage encoders in order: height, normal, shadow, reconstruction
-    // (#53 hard-mode edge refinement), lighting, presentation (each pass
-    // owns one encoder + one submission)
-    expect(device.encoders).toHaveLength(6);
-    const heightEnc = device.encoders[0];
-    expect(heightEnc.log[0]).toBe("beginComputePass");
-    // compute passes run before the render pass of the final stage
-    const allPasses: string[] = device.encoders.flatMap((encoder) => encoder.log);
-    const renderPasses = allPasses.filter((entry) => entry.startsWith("beginRenderPass")).length;
+    // ONE frame encoder records every stage in order: height, normal,
+    // shadow, reconstruction (#53 hard-mode edge refinement), lighting
+    // compute passes, then the presentation render pass — and ONE submission
+    expect(device.encoders).toHaveLength(1);
+    const allPasses: string[] = device.encoders[0].log;
+    expect(allPasses[0]).toBe("beginComputePass");
+    const begins = allPasses.filter((entry) => entry.startsWith("begin"));
+    const renderPasses = begins.filter((entry) => entry.startsWith("beginRenderPass")).length;
     expect(renderPasses).toBe(1); // only the presentation stage uses a render pass
-    // the five compute stages each begin with compute passes; the final
-    // presentation stage begins with the render pass (height/normal/shadow/
-    // reconstruction/lighting may begin a compute pass several times per dispatch)
-    for (const encoder of device.encoders.slice(0, 5)) {
-      expect(encoder.log[0]).toBe("beginComputePass");
-    }
-    expect(device.encoders[5].log[0]).toBe("beginRenderPass(1 attachment)");
-    expect(device.submits).toHaveLength(6); // one queue submission per stage
+    // compute passes run before the render pass of the final stage
+    expect(begins.at(-1)).toBe("beginRenderPass(1 attachment)");
+    expect(device.submits).toHaveLength(1); // one queue submission per frame
     // the canvas backing store exposed by the presentation context was
     // resized to the encoded render extent (same object, no divergence)
     expect(context.canvas.width).toBe(100);
@@ -329,7 +323,7 @@ describe("GpuScenePipeline —full-chain orchestrator", () => {
     expect(stats.height.composePasses).toBe(5);
     expect(stats.normal.allocationCount).toBe(2);
     expect(stats.shadow.allocationCount).toBe(3); // uniform, output, caster tile bounds
-    expect(stats.lighting.allocationCount).toBe(4);
+    expect(stats.lighting.allocationCount).toBe(3); // uniform, debug sink, color (debug fields off)
     expect(stats.presentation.allocationCount).toBe(1);
   });
 
@@ -377,7 +371,7 @@ describe("GpuScenePipeline —full-chain orchestrator", () => {
     expect(context.canvas.width).toBe(128);
     expect(context.canvas.height).toBe(96);
     expect(context.configured).toHaveLength(1); // config reused across sizes
-    expect(device.submits).toHaveLength(12);
+    expect(device.submits).toHaveLength(2); // one submission per frame
   });
 
   it("forwards composite options and the test-only debug flag to the presentation pass", () => {
@@ -457,18 +451,17 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     ]);
     expect(stats.invalidation.skipped).toEqual([]);
     expect(stats.invalidation.retained).toBe(false);
-    expect(device.submits).toHaveLength(6);
+    expect(device.submits).toHaveLength(1);
     // per-frame profile: one dispatch per compute pass (height = sdf(0) +
-    // compose(5); normal/shadow/reconstruction/lighting = 1 each) and one
-    // queue.submit per stage that actually submits (upload only
-    // writeBuffer -> 0)
+    // compose(5); normal/shadow/reconstruction/lighting = 1 each) and ONE
+    // queue.submit for the whole frame (upload only writeBuffer -> 0)
     expect(stats.frame.dispatchCount).toBe(9);
-    expect(stats.frame.submissions).toBe(6);
+    expect(stats.frame.submissions).toBe(1);
     expect(stats.frame.bytesUploaded).toBeGreaterThan(0);
     expect(stats.frame.newAllocations).toBeGreaterThan(0);
     expect(stats.totals.frames).toBe(1);
     expect(stats.totals.dispatches).toBe(9);
-    expect(stats.totals.submissions).toBe(6);
+    expect(stats.totals.submissions).toBe(1);
     // all durations are labeled host (wall-clock) values
     for (const stage of ["upload", "height", "normal", "shadow", "lighting", "presentation"] as const) {
       expect(stats.frame.passDurations[stage]).toBeGreaterThanOrEqual(0);
@@ -549,7 +542,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.retained).toBe(false);
     expect(stats.upload.bytesUploaded).toBeGreaterThan(0);
     expect(stats.height.composePasses).toBe(5);
-    expect(device.submits.length).toBe(12);
+    expect(device.submits.length).toBe(2);
   });
 
   it("propagates a normal-options change only to normal, lighting and presentation", () => {
@@ -564,7 +557,8 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.reasons).toEqual(["normal-options"]);
     expect(stats.invalidation.executed).toEqual(["normal", "lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["upload", "height", "shadow", "reconstruction"]);
-    expect(device.submits.length).toBe(submits + 3);
+    expect(device.submits.length).toBe(submits + 1);
+    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(3);
     // upstream allocations are untouched (retained counts reported)
     expect(stats.upload.allocationCount).toBe(first.upload.allocationCount);
     expect(stats.height.allocationCount).toBe(first.height.allocationCount);
@@ -588,8 +582,9 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.executed).toEqual(["shadow", "reconstruction", "lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["upload", "height", "normal"]);
     // hard-shadow scene: the #53 ring-rule edge refinement now runs as the
-    // reconstruction stage (4 dispatching stages)
-    expect(device.submits.length).toBe(submits + 4);
+    // reconstruction stage (4 dispatching stages, one frame submission)
+    expect(device.submits.length).toBe(submits + 1);
+    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(4);
   });
 
   it("propagates a lighting-options (ambient) change only to lighting and presentation", () => {
@@ -600,7 +595,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.reasons).toEqual(["lighting-options"]);
     expect(stats.invalidation.executed).toEqual(["lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["upload", "height", "normal", "shadow", "reconstruction"]);
-    expect(device.submits.length).toBe(submits + 2);
+    expect(device.submits.length).toBe(submits + 1);
     // the effective ambient is the f32-packed value actually dispatched
     expect(pipeline.getSnapshot().lightingPass.ambient).toBeCloseTo(0.3, 6);
   });
@@ -721,7 +716,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     const second = setup();
     const stats = second.pipeline.render({ scene: sceneA(), dpr: 1 });
     expect(stats.invalidation.retained).toBe(false);
-    expect(second.device.submits).toHaveLength(6);
+    expect(second.device.submits).toHaveLength(1);
   });
 });
 
@@ -781,9 +776,14 @@ describe("GpuScenePipeline —semantic scene invalidation (light/env/material)",
     expect(stats.invalidation.reasons).toEqual(["light-direction", "shadow-options"]);
     expect(stats.invalidation.executed).toEqual(["upload", "shadow", "reconstruction", "lighting", "presentation"]);
     expect(stats.invalidation.skipped).toEqual(["height", "normal"]);
-    // exactly five stages submitted (incl. the #53 hard-mode refinement): no height/normal work
-    expect(device.submits.length).toBe(submits + 4);
+    // four compute/present stages recorded (incl. the #53 hard-mode
+    // refinement) into one submission: no height/normal work
+    expect(device.submits.length).toBe(submits + 1);
+    expect(device.encoders.at(-1)!.log.filter((entry) => entry.startsWith("begin"))).toHaveLength(4);
+    // only the changed header frame-value bytes are re-uploaded
     expect(stats.upload.bytesUploaded).toBeGreaterThan(0);
+    expect(stats.upload.bytesUploaded).toBeLessThanOrEqual(64);
+    expect(stats.sceneSource).toBe("retained");
     // the retained height/normal fields keep their provenance and buffers
     const snapshot = pipeline.getSnapshot();
     expect(snapshot.heightPass.provenance).toBe(firstProvenance);
@@ -810,7 +810,7 @@ describe("GpuScenePipeline —semantic scene invalidation (light/env/material)",
       expect(stats.invalidation.reasons).toEqual([label]);
       expect(stats.invalidation.executed).toEqual(["upload", "lighting", "presentation"]);
       expect(stats.invalidation.skipped).toEqual(["height", "normal", "shadow", "reconstruction"]);
-      expect(device.submits.length).toBe(submits + 2);
+      expect(device.submits.length).toBe(submits + 1);
       expect(stats.planning.mode).toBe("full");
       expect(stats.planning.reason).toBe(`${label}-change`);
     }
@@ -851,7 +851,8 @@ describe("GpuScenePipeline —semantic scene invalidation (light/env/material)",
       "shadow-options",
     ]);
     expect(stats.invalidation.executed).toHaveLength(7);
-    expect(device.submits.length).toBe(submits + 6);
+    expect(device.submits.length).toBe(submits + 1);
+    expect(stats.sceneSource).toBe("encoded");
     const snapshot = pipeline.getSnapshot();
     expect(snapshot.heightPass.provenance).not.toBe(firstProvenance);
     expect(snapshot.normalPass.provenance).toBe(snapshot.heightPass.provenance);
@@ -872,7 +873,7 @@ describe("GpuScenePipeline —semantic scene invalidation (light/env/material)",
       "shadow-options",
     ]);
     expect(stats.invalidation.executed).toEqual(["upload", "shadow", "reconstruction", "lighting", "presentation"]);
-    expect(device.submits.length).toBe(submits + 4);
+    expect(device.submits.length).toBe(submits + 1);
   });
 });
 
@@ -937,7 +938,9 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
       expect(stats.reconstructionActive, c.name).toBe(c.active);
       if (c.active) {
         expect(stats.reconstruction.workgroupCountX, c.name).toBeGreaterThan(0);
-        expect(stats.reconstruction.submissions, c.name).toBeGreaterThan(0);
+        // recorded into the frame encoder: the frame submits once
+        expect(stats.reconstruction.submissions, c.name).toBe(0);
+        expect(stats.frame.submissions, c.name).toBe(1);
         const snapshot = pipeline.getSnapshot().reconstructionPass;
         expect(snapshot, c.name).not.toBeNull();
         expect(snapshot!.lastDispatch.mode, c.name).toBe(c.mode);

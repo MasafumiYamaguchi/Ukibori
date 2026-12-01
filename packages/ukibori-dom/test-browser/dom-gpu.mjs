@@ -506,6 +506,107 @@ async function runDprChangeScenario() {
 }
 
 /** #56 real-WebGPU proof: live inherited CSS color becomes material albedo. */
+/**
+ * Phase 1 frame-value frames: a layer that only changes frame values (light,
+ * exposure, environment) reuses its retained scene geometry and the
+ * pipeline's frame-value path. Its presented pixels must equal a FRESH layer
+ * that renders the same end state through the ordinary full build. The same
+ * holds for an in-place MaskSource edit announced through updateSurface
+ * (which must leave the frame-value path).
+ */
+async function runFrameValueParityScenario(dpr) {
+  const label = `frame-value parity dpr ${dpr}`;
+  const lightA = { direction: { x: -0.4, y: -0.6, z: 0.7 }, intensity: 1.2, angularRadius: 0.02 };
+  const lightB = { direction: { x: 0.5, y: 0.2, z: 0.6 }, intensity: 1.6, angularRadius: 0.03, color: { r: 1, g: 0.85, b: 0.7 } };
+  const environmentB = { intensity: 0.35, specularIntensity: 0.4 };
+  const exposureB = 1.15;
+  const mask = { width: 40, height: 11, alpha: new Float32Array(40 * 11).fill(1) };
+  const maskOptions = {
+    id: "mask", shape: { kind: "mask", mask }, elevation: 1, thickness: 3, bevelWidth: 1,
+    profile: { kind: "bevel" }, material: "silicone",
+  };
+  const w = Math.floor(REGION.w * dpr);
+  const h = Math.floor(REGION.h * dpr);
+
+  async function present(layer, mutate) {
+    const device = layer.gpuDevice;
+    mutate();
+    flush();
+    const handle = submitPresentedCopy(device, gpuCanvasOf(layer).getContext("webgpu"), w, h);
+    await settle(device);
+    return stagingReadback(handle);
+  }
+  async function makeLayer(options) {
+    const { stage, button } = makeStage();
+    const maskEl = document.createElement("span");
+    stage.appendChild(maskEl);
+    const maskRect = { left: 140, top: 240, width: 80, height: 22, x: 140, y: 240 };
+    maskEl.getBoundingClientRect = () => ({ ...maskRect, right: 220, bottom: 262, toJSON: () => maskRect });
+    const layer = await UkiboriDom.create({ backend: "webgpu", dpr, observe: false, schedule, overlay: { stage }, ...options });
+    wrapPipelineDebugReadback(layer);
+    return { layer, stage, button, maskEl };
+  }
+  function diffCount(a, b) {
+    let n = 0;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) n++;
+    return n;
+  }
+
+  // A: retained layer — initial light, then frame values only.
+  const a = await makeLayer({ light: lightA });
+  let rowsLight;
+  let rowsMask;
+  try {
+    await present(a.layer, () => {
+      a.layer.register(a.button, BUTTON_OPTIONS);
+      a.layer.register(a.maskEl, maskOptions);
+    });
+    const generation = a.layer.debugState().geometryGeneration;
+    rowsLight = await present(a.layer, () => {
+      a.layer.setLight(lightB.direction, lightB.intensity, lightB.angularRadius, lightB.color);
+      a.layer.setEnvironment(environmentB);
+      a.layer.setExposure(exposureB);
+    });
+    const state = a.layer.debugState();
+    eq(state.gpuFrame.frame.sceneSource, "frame-values", `${label}: light-only sceneSource`);
+    eq(state.geometryGeneration, generation, `${label}: light-only geometry generation`);
+    eq(state.lastRenderPhases.sceneReused, true, `${label}: light-only scene reuse`);
+    // In-place mask edit announced through updateSurface (same object).
+    rowsMask = await present(a.layer, () => {
+      for (let i = 0; i < 40 * 5; i++) mask.alpha[i] = 0;
+      a.layer.updateSurface("mask", { shape: { kind: "mask", mask } });
+    });
+    const after = a.layer.debugState();
+    check(after.gpuFrame.frame.sceneSource !== "frame-values", `${label}: in-place mask edit stayed on the frame-value path`);
+    eq(after.geometryGeneration, generation + 1, `${label}: in-place mask edit generation`);
+  } finally {
+    a.layer.dispose();
+    a.stage.remove();
+  }
+
+  // B: fresh layers rendering the end states through the full build.
+  const fresh = async (alpha) => {
+    const freshMask = { width: 40, height: 11, alpha };
+    const b = await makeLayer({ light: lightB, environment: environmentB, exposure: exposureB });
+    try {
+      return await present(b.layer, () => {
+        b.layer.register(b.button, BUTTON_OPTIONS);
+        b.layer.register(b.maskEl, { ...maskOptions, shape: { kind: "mask", mask: freshMask } });
+      });
+    } finally {
+      b.layer.dispose();
+      b.stage.remove();
+    }
+  };
+  const refLight = await fresh(new Float32Array(40 * 11).fill(1));
+  const refMask = await fresh(mask.alpha.slice());
+  check(stagingMaxAlpha(refLight) === 255, `${label}: reference frame is blank`);
+  eq(diffCount(rowsLight, refLight), 0, `${label}: light-only frame differs from a fresh build (bytes)`);
+  eq(diffCount(rowsMask, refMask), 0, `${label}: in-place mask frame differs from a fresh build (bytes)`);
+  check(diffCount(refLight, refMask) > 0, `${label}: the mask edit did not change the image`);
+  note(`${label}: light-only (frame-values) and in-place mask frames byte-identical to fresh builds (${w}x${h})`);
+}
+
 async function runGlyphColorScenario() {
   const label = "glyph css color";
   const { stage, glyph } = makeGlyphStage();
@@ -992,6 +1093,8 @@ async function main() {
     await runFixedDprScenario(1.5);
     await runFixedDprScenario(2);
     await runDprChangeScenario();
+    await runFrameValueParityScenario(1);
+    await runFrameValueParityScenario(2);
     await runGlyphColorScenario();
     const notesText =
       notes.map((n) => `  # ${n}`).join("\n") +

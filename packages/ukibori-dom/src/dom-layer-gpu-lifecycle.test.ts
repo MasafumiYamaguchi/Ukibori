@@ -382,16 +382,12 @@ describe("UkiboriDom — WebGPU canvas lifecycle / DPR contract (blank-frame reg
     layer.register(button, BUTTON_OPTIONS);
     layer.render();
 
-    // Full chain: 5 compute submits (height/normal/shadow/reconstruction/
-    // lighting —the #53 hard frame runs the ring-rule refinement) + 1
-    // presentation submit; the guarded backing-store writes sit between them
-    // (300x150 default -> 288x172).
+    // Full chain (height/normal/shadow/reconstruction/lighting —the #53 hard
+    // frame runs the ring-rule refinement— and presentation) recorded into
+    // ONE command encoder and submitted once (phase 1 single submission).
+    // The guarded backing-store writes happen while recording, i.e. BEFORE
+    // the frame's (presentation-carrying) submit (300x150 default -> 288x172).
     expect(timeline).toEqual([
-      "submit",
-      "submit",
-      "submit",
-      "submit",
-      "submit",
       "resize-width 300->288",
       "resize-height 150->172",
       "submit",
@@ -480,15 +476,10 @@ describe("UkiboriDom — WebGPU canvas lifecycle / DPR contract (blank-frame reg
     layer.setDpr(2);
     layer.render();
     // Exactly one guarded pair between initial frame and the new present.
-    // The pipeline sizes the store right BEFORE its own presentation (after
-    // the five compute submissions of the full chain —#53 adds the hard
-    // ring-rule refinement stage).
+    // The pipeline sizes the store right BEFORE its own presentation; the
+    // full chain (#53 adds the hard ring-rule refinement stage) is one
+    // command buffer submitted after that (phase 1 single submission).
     expect(timeline.slice(eventsAfterInitial)).toEqual([
-      "submit",
-      "submit",
-      "submit",
-      "submit",
-      "submit",
       "resize-width 288->576",
       "resize-height 172->344",
       "submit",
@@ -502,11 +493,6 @@ describe("UkiboriDom — WebGPU canvas lifecycle / DPR contract (blank-frame reg
     layer.setDpr(1.5);
     layer.render();
     expect(timeline.slice(eventsAfterDpr2)).toEqual([
-      "submit",
-      "submit",
-      "submit",
-      "submit",
-      "submit",
       "resize-width 576->432",
       "resize-height 344->258",
       "submit",

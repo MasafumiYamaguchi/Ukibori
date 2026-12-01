@@ -385,8 +385,9 @@ describe("React backend — WebGPU selection", () => {
     expect(state.gpuFallbackReason).toBeNull();
     expect(state.gpuFrame).not.toBeNull();
     // Direct GPU presentation: the whole #31/#53 chain submitted (the hard
-    // frame runs the #53 ring-rule refinement stage), no 2D copy.
-    expect(device.submits.length).toBe(6);
+    // frame runs the #53 ring-rule refinement stage) as ONE command buffer
+    // (phase 1 single submission), no 2D copy.
+    expect(device.submits.length).toBe(1);
     expect(layer!.debugBuffers()).toBeNull();
 
     // Scene/environment/exposure/shadow options keep flowing on the GPU path:
@@ -394,7 +395,8 @@ describe("React backend — WebGPU selection", () => {
     // height/normal fields stay retained).
     layer!.setEnvironment({ intensity: 0.2 });
     layer!.render();
-    expect(device.submits.length).toBe(8);
+    // One more frame = one more submission (it was 2: lighting + presentation).
+    expect(device.submits.length).toBe(2);
     expect(layer!.debugState().gpuFrame!.frame.invalidation.reasons).toEqual([
       "environment",
     ]);

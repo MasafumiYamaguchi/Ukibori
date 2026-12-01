@@ -26,7 +26,7 @@ import {
   regionEqual,
   regionsEqual,
 } from "./height-inputs";
-import { MATERIAL_STRIDE, sceneSectionLayout } from "./layout";
+import { HEADER_SIZE, MATERIAL_STRIDE, sceneSectionLayout } from "./layout";
 import { bytesEqual } from "./tiles";
 
 /**
@@ -313,7 +313,10 @@ export function computeFrameKey(
     readonly lightingOptions?: LightingPassOptions;
     readonly compositeOptions?: CompositeOptions;
     readonly debugReadback?: boolean;
+    /** pipeline test seam: lighting debug fields requested (keyed only when set) */
+    readonly debugLightingOutputs?: boolean;
   },
+  sceneBodyFingerprint?: string,
 ): FrameKey {
   const header = parseHeader(encoded.bytes);
   const shadowContext = {
@@ -325,7 +328,7 @@ export function computeFrameKey(
   };
   return {
     viewport: `${header.renderWidth}x${header.renderHeight}@${header.dpr}`,
-    scene: fingerprintBytes(encoded.bytes),
+    scene: fingerprintScene(encoded.bytes, sceneBodyFingerprint),
     normal: JSON.stringify(sanitizeNormalOptions(input.normalOptions)),
     shadow: JSON.stringify(sanitizeShadowOptions(input.shadowOptions, shadowContext)),
     // #43: the reconstruction options are sanitized with the frame's DPR so
@@ -333,7 +336,7 @@ export function computeFrameKey(
     reconstruction: JSON.stringify(
       sanitizeReconstructionOptions(input.shadowOptions?.reconstruction, header.dpr),
     ),
-    lighting: JSON.stringify({ ambient: sanitizeAmbient(input.lightingOptions?.ambient), basePlane: sanitizeBasePlane(input.compositeOptions?.basePlane), pointLight: sanitizePointLight(input.lightingOptions?.pointLight) }),
+    lighting: JSON.stringify({ ambient: sanitizeAmbient(input.lightingOptions?.ambient), basePlane: sanitizeBasePlane(input.compositeOptions?.basePlane), pointLight: sanitizePointLight(input.lightingOptions?.pointLight), ...(input.debugLightingOutputs === true ? { debugOutputs: true } : {}) }),
     composite: JSON.stringify(sanitizeCompositeOptions(input.compositeOptions)),
     debugTarget: input.debugReadback === true ? "debug" : "prod",
   };
@@ -375,25 +378,7 @@ export function classifySceneChange(
   // 128-byte header) regardless of the section layout, so they are compared
   // BEFORE any geometry decision — the same helpers and region constants
   // the byte-identical branch uses, never a duplicate comparison.
-  const changes: InvalidationReason[] = [];
-  if (!regionEqual(prevBytes, nextBytes, LIGHT_DIRECTION_REGION)) {
-    changes.push("light-direction");
-  }
-  if (!regionEqual(prevBytes, nextBytes, LIGHT_ANGULAR_RADIUS_REGION)) {
-    changes.push("light-angular-radius");
-  }
-  if (!regionEqual(prevBytes, nextBytes, LIGHT_INTENSITY_REGION)) {
-    changes.push("light-intensity");
-  }
-  if (!regionEqual(prevBytes, nextBytes, LIGHT_COLOR_REGION)) {
-    changes.push("light-color");
-  }
-  if (
-    !regionEqual(prevBytes, nextBytes, EXPOSURE_REGION) ||
-    !regionEqual(prevBytes, nextBytes, ENVIRONMENT_REGION)
-  ) {
-    changes.push("environment");
-  }
+  const changes = classifyFrameValueChange(prevBytes, nextBytes);
   // Material VALUES are frame-global LIGHTING semantics (#43 review): they
   // are comparable whenever `materialCount` is unchanged, pairing each
   // scene's OWN `materialsOffset` — the surface/mask layout may shift (an
@@ -446,6 +431,41 @@ export function classifySceneChange(
 }
 
 /**
+ * Exact classification of the header FRAME-VALUE fields (fixed offsets
+ * 64..128, see `writeFrameValues`): `light-direction`,
+ * `light-angular-radius`, `light-intensity`, `light-color` and
+ * `environment` (environment vec4 or exposure), in canonical order. Both
+ * buffers only need to hold the 128-byte header. The single source of the
+ * header semantics for `classifySceneChange` and the pipeline's frame-value
+ * fast path.
+ */
+export function classifyFrameValueChange(
+  prevBytes: Uint8Array,
+  nextBytes: Uint8Array,
+): InvalidationReason[] {
+  const changes: InvalidationReason[] = [];
+  if (!regionEqual(prevBytes, nextBytes, LIGHT_DIRECTION_REGION)) {
+    changes.push("light-direction");
+  }
+  if (!regionEqual(prevBytes, nextBytes, LIGHT_ANGULAR_RADIUS_REGION)) {
+    changes.push("light-angular-radius");
+  }
+  if (!regionEqual(prevBytes, nextBytes, LIGHT_INTENSITY_REGION)) {
+    changes.push("light-intensity");
+  }
+  if (!regionEqual(prevBytes, nextBytes, LIGHT_COLOR_REGION)) {
+    changes.push("light-color");
+  }
+  if (
+    !regionEqual(prevBytes, nextBytes, EXPOSURE_REGION) ||
+    !regionEqual(prevBytes, nextBytes, ENVIRONMENT_REGION)
+  ) {
+    changes.push("environment");
+  }
+  return changes;
+}
+
+/**
  * Diff one frame key against the previous key and return the invalidation
  * reasons, in canonical order. A `null` previous key (first frame, or after
  * a failed/disposed frame) always invalidates everything.
@@ -486,6 +506,19 @@ export function computeInvalidationReasons(
     // never authorize skipping; degrade to the conservative full chain
     reasons.push("scene");
   }
+  appendOptionReasons(key, previous, reasons);
+  return reasons;
+}
+
+/**
+ * Append the viewport and option reasons (everything except the scene-byte
+ * classification) of `key` vs `previous` to `reasons`, in canonical order.
+ */
+function appendOptionReasons(
+  key: FrameKey,
+  previous: FrameKey,
+  reasons: InvalidationReason[],
+): void {
   if (key.viewport !== previous.viewport) {
     reasons.push("viewport");
   }
@@ -517,7 +550,25 @@ export function computeInvalidationReasons(
   if (key.debugTarget !== previous.debugTarget) {
     reasons.push("debug-target");
   }
-  return reasons;
+}
+
+/**
+ * Scheduler report for a frame whose scene-byte reasons were already
+ * classified EXACTLY by the caller (the pipeline's frame-value fast path:
+ * the caller guarantees the geometry/material bytes are unchanged and
+ * compared the header frame values byte for byte). `previous` must be
+ * non-null; the viewport/option reasons and the executed/skipped sets are
+ * derived exactly like `reportInvalidations`.
+ */
+export function reportInvalidationsForSceneReasons(
+  key: FrameKey,
+  previous: FrameKey,
+  sceneReasons: readonly InvalidationReason[],
+  repaint = false,
+): InvalidationReport {
+  const reasons: InvalidationReason[] = [...sceneReasons];
+  appendOptionReasons(key, previous, reasons);
+  return reportFromReasons(reasons, repaint);
 }
 
 /**
@@ -537,6 +588,13 @@ export function reportInvalidations(
   repaint = false,
 ): InvalidationReport {
   const reasons = computeInvalidationReasons(key, previous, nextBytes, prevBytes);
+  return reportFromReasons(reasons, repaint);
+}
+
+function reportFromReasons(
+  reasons: InvalidationReason[],
+  repaint: boolean,
+): InvalidationReport {
   const executed = stagesForReasons(reasons);
   if (repaint && !executed.includes("presentation")) {
     executed.push("presentation");
@@ -564,4 +622,24 @@ export function fingerprintBytes(bytes: Uint8Array): string {
     laneB = Math.imul(laneB, 0x811c9dc5);
   }
   return `${bytes.byteLength}:${(laneA >>> 0).toString(16)}${(laneB >>> 0).toString(16)}`;
+}
+
+/**
+ * Scene fingerprint used in `FrameKey.scene`: the byte length, the hash of
+ * the 128-byte header and the hash of everything after it. Splitting the
+ * hash lets the pipeline's frame-value fast path re-fingerprint a patched
+ * scene by hashing ONLY the header, reusing the body hash of the identical
+ * (unchanged) body bytes. Like `fingerprintBytes` it is only a scheduling
+ * accelerator — exact byte comparisons authorize every reuse.
+ */
+export function fingerprintScene(bytes: Uint8Array, bodyFingerprint?: string): string {
+  const headerEnd = Math.min(bytes.byteLength, HEADER_SIZE);
+  const head = fingerprintBytes(bytes.subarray(0, headerEnd));
+  const body = bodyFingerprint ?? fingerprintSceneBody(bytes);
+  return `${bytes.byteLength}:${head}|${body}`;
+}
+
+/** Hash of the bytes after the 128-byte header (see `fingerprintScene`). */
+export function fingerprintSceneBody(bytes: Uint8Array): string {
+  return fingerprintBytes(bytes.subarray(Math.min(bytes.byteLength, HEADER_SIZE)));
 }

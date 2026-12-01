@@ -455,3 +455,25 @@ export const LIGHTING_GRAIN_PASS_WGSL = LIGHTING_PASS_WGSL
     m.roughness = grainRoughness(m, pos - materials[owner].origin.xy, sceneHeader.dpr);
   }`)
   + GRAIN_WGSL;
+
+/**
+ * Production variant of a lighting shader: identical to `source` except the
+ * two #28 DEBUG outputs (`outDiffuse` / `outSpecular`) are not written. The
+ * bindings stay declared (the bind-group layout is shared; the pass binds a
+ * 16-byte sink there), and the packed color is computed by the very same
+ * statements, so the color output is unchanged. Throws if `source` no
+ * longer contains the debug writes (keeps the variant honest).
+ */
+export function withoutLightingDebugOutputs(source: string): string {
+  const diffuseWrite = "  outDiffuse[g] = cosine;\n";
+  const specularWrite = "  outSpecular[g] = specularOutput(brdfSpecular, cosine, vis);\n";
+  if (!source.includes(diffuseWrite) || !source.includes(specularWrite)) {
+    throw new Error("lighting shader no longer contains the debug output writes");
+  }
+  return source.replace(diffuseWrite, "").replace(specularWrite, "");
+}
+
+/** `LIGHTING_PASS_WGSL` without the debug diffuse/specular writes (production default). */
+export const LIGHTING_PASS_NO_DEBUG_WGSL = withoutLightingDebugOutputs(LIGHTING_PASS_WGSL);
+/** `LIGHTING_GRAIN_PASS_WGSL` without the debug diffuse/specular writes. */
+export const LIGHTING_GRAIN_PASS_NO_DEBUG_WGSL = withoutLightingDebugOutputs(LIGHTING_GRAIN_PASS_WGSL);

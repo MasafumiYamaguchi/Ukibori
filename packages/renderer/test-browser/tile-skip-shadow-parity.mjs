@@ -341,6 +341,8 @@ export async function runTileSkipShadowParity(api, device) {
             compute: { module: device.createShaderModule({ code: POISON_WGSL }), entryPoint: 'main' },
           });
           try {
+            // the bounds are retained per height field: force the rebuild
+            shadowPass.discardRetained();
             shadowPass.dispatch({ ...chain.input, options: c.options });
             const poisoned = await readVisibility(device, shadowPass);
             row.poisonedShadowed = countShadowed(poisoned);
@@ -350,6 +352,7 @@ export async function runTileSkipShadowParity(api, device) {
             cached.tilePipeline = original;
           }
           // and the restored pipeline reproduces the exact clean frame
+          shadowPass.discardRetained();
           shadowPass.dispatch({ ...chain.input, options: c.options });
           compareExact(`${c.id} (restored)`, await readVisibility(device, shadowPass), cpu, chain.rw);
         }
@@ -357,8 +360,8 @@ export async function runTileSkipShadowParity(api, device) {
         if (c.id === 'soft8-dpr1.5-15deg-step0.3') {
           // Band (region) dispatch: a full frame with one option set, then a
           // band with another. The band rows must match the second oracle and
-          // the retained rows the first; the tile bounds are rebuilt over the
-          // whole frame for the band dispatch.
+          // the retained rows the first; the whole-frame tile bounds of this
+          // height field are retained (they depend on the height field only).
           const bandOptions = { stepSize: 0.5, samples: 4, resolution: 'full' };
           const y0 = 37;
           const y1 = 101;

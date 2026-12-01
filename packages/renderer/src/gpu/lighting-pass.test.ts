@@ -296,6 +296,8 @@ function runChain(
       materialId: lightingMaterialIdBindingFromHeightPass(snapshot),
       normal: lightingNormalBindingFromNormalPass(normalPass.getSnapshot()),
       visibility: lightingVisibilityBindingFromShadowPass(shadowPass.getSnapshot()),
+      // these structural tests pin the #28 debug fields too (opt-in seam)
+      debugOutputs: true,
     },
   };
 }
@@ -819,8 +821,8 @@ describe("LightingPass — allocation reuse, snapshot and disposal", () => {
     const pass = new LightingPass(mock);
     pass.dispatch(input);
     const firstOutputs = [
-      pass.getSnapshot().diffuse.buffer,
-      pass.getSnapshot().specular.buffer,
+      pass.getSnapshot().diffuse!.buffer,
+      pass.getSnapshot().specular!.buffer,
       pass.getSnapshot().color.buffer,
     ];
     const wide = createScene({ width: 300, height: 200, surfaces: [] });
@@ -866,7 +868,7 @@ describe("LightingPass — allocation reuse, snapshot and disposal", () => {
     expect(snapshot.dpr).toBe(1);
     expect(snapshot.workgroupSize).toBe(LIGHTING_WORKGROUP_SIZE);
     expect(snapshot.ambient).toBe(Math.fround(DEFAULT_AMBIENT));
-    for (const output of [snapshot.diffuse, snapshot.specular]) {
+    for (const output of [snapshot.diffuse!, snapshot.specular!]) {
       expect(output.byteLength).toBe(TEXEL_BYTES);
       expect(output.format).toBe("f32");
       expect(output.channels).toBe(1);

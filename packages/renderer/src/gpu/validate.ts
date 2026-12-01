@@ -140,57 +140,7 @@ export function validateEncodedScene(bytes: Uint8Array): ValidationResult {
   for (let offset = 52; offset < 64; offset += 4) {
     check(readU32(offset) === 0, `header reserved u32 at ${offset} must be 0`);
   }
-  // Offset 88 carries the #41 light angular radius (radians, f32): finite
-  // and >= 0 after packing; offset 92 stays reserved-zero.
-  const angularRadius = readF32(88);
-  check(
-    Number.isFinite(angularRadius) && angularRadius >= 0,
-    `light angular radius at offset 88 must be a finite non-negative f32, got ${angularRadius}`,
-  );
-  check(readU32(92) === 0, "header reserved u32 at offset 92 must be 0");
-  // Offset 112..124 carries the #45 directional-light linear RGB color
-  // (f32): every channel must be finite and >= 0 (the encoder only emits
-  // createScene-sanitized channels; negative/NaN bytes are malformed). The
-  // fourth component (offset 124) is deterministic zero.
-  const color = header.lightColor;
-  check(
-    isFiniteNonNegative(color.r) && isFiniteNonNegative(color.g) && isFiniteNonNegative(color.b),
-    `light color must be finite and >= 0 per channel, got (${color.r}, ${color.g}, ${color.b})`,
-  );
-  check(readU32(124) === 0, "light color padding (offset 124) must be 0");
-  check(readU32(76) === 0, "light direction padding (offset 76) must be 0");
-  check(readU32(108) === 0, "environment padding (offset 108) must be 0");
-
-  const lx = readF32(64);
-  const ly = readF32(68);
-  const lz = readF32(72);
-  const lightLen = Math.hypot(lx, ly, lz);
-  check(
-    isFinite(lx) && isFinite(ly) && isFinite(lz) && Math.abs(lightLen - 1) < 1e-3,
-    `light direction must be a unit vector, got (${lx}, ${ly}, ${lz})`,
-  );
-  check(
-    isFiniteNonNegative(header.lightIntensity),
-    `light intensity must be finite and >= 0, got ${header.lightIntensity}`,
-  );
-  check(
-    isFiniteNonNegative(header.exposure),
-    `exposure must be finite and >= 0, got ${header.exposure}`,
-  );
-  const env = header.environment;
-  check(
-    isFiniteNonNegative(env.intensity),
-    `environment intensity must be finite and >= 0, got ${env.intensity}`,
-  );
-  for (const [label, value] of [
-    ["diffuseIntensity", env.diffuseIntensity],
-    ["specularIntensity", env.specularIntensity],
-  ] as const) {
-    check(
-      isFiniteNumber(value) && value >= 0 && value <= 1,
-      `environment ${label} must be finite in [0, 1], got ${value}`,
-    );
-  }
+  checkHeaderFrameValues(header, readF32, readU32, check);
 
   const layout = sceneSectionLayout(header);
   check(
@@ -352,42 +302,221 @@ export function validateEncodedScene(bytes: Uint8Array): ValidationResult {
 
   // Material records.
   if (checkSectionRange(layout.materialsOffset, layout.materialsByteLength, bytes, check)) {
-    for (let i = 0; i < header.materialCount; i++) {
-      const record = layout.materialsOffset + i * MATERIAL_STRIDE;
-      const label = `material[${i}]`;
-      for (let c = 0; c < 3; c++) {
-        const channel = readF32(record + MATERIAL_OFFSET_BASE_COLOR + c * 4);
-        check(
-          isFiniteNumber(channel) && channel >= 0 && channel <= 1,
-          `${label} baseColor channel ${c} must be finite in [0, 1], got ${channel}`,
-        );
-      }
-      const roughness = readF32(record + MATERIAL_OFFSET_ROUGHNESS);
-      check(isFiniteNumber(roughness) && roughness >= 0 && roughness <= 1, `${label} roughness must be finite in [0, 1], got ${roughness}`);
-      const metallic = readF32(record + MATERIAL_OFFSET_METALLIC);
-      check(isFiniteNumber(metallic) && metallic >= 0 && metallic <= 1, `${label} metallic must be finite in [0, 1], got ${metallic}`);
-      const ior = readF32(record + MATERIAL_OFFSET_IOR);
-      check(isFiniteNumber(ior) && ior >= 1, `${label} ior must be finite and >= 1, got ${ior}`);
-      check(readU32(record + MATERIAL_OFFSET_FLAGS) === 0, `${label} flags must be 0`);
-      for (let c = 0; c < 3; c++) {
-        const value = readF32(record + MATERIAL_OFFSET_EMISSIVE + c * 4);
-        check(isFiniteNumber(value) && value >= 0, `${label} emissive channel ${c} must be finite and >= 0`);
-      }
-      const grainScale = readF32(record + 48), grainStrength = readF32(record + 52);
-      check(Number.isFinite(grainScale) && grainScale >= 0 && grainScale <= 10000, `${label} invalid grain scale`);
-      check(Number.isFinite(grainStrength) && grainStrength >= 0 && grainStrength <= 1, `${label} invalid grain strength`);
-      check(grainStrength > 0 ? grainScale >= Math.fround(0.0001) : grainScale === 0 && readU32(record + 56) === 0, `${label} inconsistent grain parameters`);
-      const grainStretch = readF32(record + 60);
-      check(grainStrength > 0
-        ? grainStretch === 0 && readU32(record + 60) === 0 || Math.abs(grainStretch) > 1 && Math.abs(grainStretch) <= 1024
-        : readU32(record + 60) === 0, `${label} invalid grain stretch`);
-      for (const offset of [28, 44]) {
-        check(readU32(record + offset) === 0, `${label} reserved byte at ${offset} must be 0`);
-      }
-    }
+    checkMaterialRecords(header.materialCount, layout.materialsOffset, readF32, readU32, check);
   }
 
   return { ok: errors.length === 0, errors, header };
+}
+
+
+type Check = (condition: boolean, message: string) => void;
+
+/**
+ * The header FRAME-VALUE fields (offsets 64..128: light direction /
+ * intensity / exposure / angular radius / environment / light color and
+ * their padding words, plus the reserved word at 92). Shared by the full
+ * validator and the frame-value patch revalidation.
+ */
+function checkHeaderFrameValues(
+  header: EncodedHeader,
+  readF32: (offset: number) => number,
+  readU32: (offset: number) => number,
+  check: Check,
+): void {
+  // Offset 88 carries the #41 light angular radius (radians, f32): finite
+  // and >= 0 after packing; offset 92 stays reserved-zero.
+  const angularRadius = readF32(88);
+  check(
+    Number.isFinite(angularRadius) && angularRadius >= 0,
+    `light angular radius at offset 88 must be a finite non-negative f32, got ${angularRadius}`,
+  );
+  check(readU32(92) === 0, "header reserved u32 at offset 92 must be 0");
+  // Offset 112..124 carries the #45 directional-light linear RGB color
+  // (f32): every channel must be finite and >= 0 (the encoder only emits
+  // createScene-sanitized channels; negative/NaN bytes are malformed). The
+  // fourth component (offset 124) is deterministic zero.
+  const color = header.lightColor;
+  check(
+    isFiniteNonNegative(color.r) && isFiniteNonNegative(color.g) && isFiniteNonNegative(color.b),
+    `light color must be finite and >= 0 per channel, got (${color.r}, ${color.g}, ${color.b})`,
+  );
+  check(readU32(124) === 0, "light color padding (offset 124) must be 0");
+  check(readU32(76) === 0, "light direction padding (offset 76) must be 0");
+  check(readU32(108) === 0, "environment padding (offset 108) must be 0");
+
+  const lx = readF32(64);
+  const ly = readF32(68);
+  const lz = readF32(72);
+  const lightLen = Math.hypot(lx, ly, lz);
+  check(
+    isFinite(lx) && isFinite(ly) && isFinite(lz) && Math.abs(lightLen - 1) < 1e-3,
+    `light direction must be a unit vector, got (${lx}, ${ly}, ${lz})`,
+  );
+  check(
+    isFiniteNonNegative(header.lightIntensity),
+    `light intensity must be finite and >= 0, got ${header.lightIntensity}`,
+  );
+  check(
+    isFiniteNonNegative(header.exposure),
+    `exposure must be finite and >= 0, got ${header.exposure}`,
+  );
+  const env = header.environment;
+  check(
+    isFiniteNonNegative(env.intensity),
+    `environment intensity must be finite and >= 0, got ${env.intensity}`,
+  );
+  for (const [label, value] of [
+    ["diffuseIntensity", env.diffuseIntensity],
+    ["specularIntensity", env.specularIntensity],
+  ] as const) {
+    check(
+      isFiniteNumber(value) && value >= 0 && value <= 1,
+      `environment ${label} must be finite in [0, 1], got ${value}`,
+    );
+  }
+}
+
+/** Every material record of the table at `materialsOffset` (values + flags + reserved words). */
+function checkMaterialRecords(
+  materialCount: number,
+  materialsOffset: number,
+  readF32: (offset: number) => number,
+  readU32: (offset: number) => number,
+  check: Check,
+): void {
+  for (let i = 0; i < materialCount; i++) {
+    const record = materialsOffset + i * MATERIAL_STRIDE;
+    const label = `material[${i}]`;
+    for (let c = 0; c < 3; c++) {
+      const channel = readF32(record + MATERIAL_OFFSET_BASE_COLOR + c * 4);
+      check(
+        isFiniteNumber(channel) && channel >= 0 && channel <= 1,
+        `${label} baseColor channel ${c} must be finite in [0, 1], got ${channel}`,
+      );
+    }
+    const roughness = readF32(record + MATERIAL_OFFSET_ROUGHNESS);
+    check(isFiniteNumber(roughness) && roughness >= 0 && roughness <= 1, `${label} roughness must be finite in [0, 1], got ${roughness}`);
+    const metallic = readF32(record + MATERIAL_OFFSET_METALLIC);
+    check(isFiniteNumber(metallic) && metallic >= 0 && metallic <= 1, `${label} metallic must be finite in [0, 1], got ${metallic}`);
+    const ior = readF32(record + MATERIAL_OFFSET_IOR);
+    check(isFiniteNumber(ior) && ior >= 1, `${label} ior must be finite and >= 1, got ${ior}`);
+    check(readU32(record + MATERIAL_OFFSET_FLAGS) === 0, `${label} flags must be 0`);
+    for (let c = 0; c < 3; c++) {
+      const value = readF32(record + MATERIAL_OFFSET_EMISSIVE + c * 4);
+      check(isFiniteNumber(value) && value >= 0, `${label} emissive channel ${c} must be finite and >= 0`);
+    }
+    const grainScale = readF32(record + 48), grainStrength = readF32(record + 52);
+    check(Number.isFinite(grainScale) && grainScale >= 0 && grainScale <= 10000, `${label} invalid grain scale`);
+    check(Number.isFinite(grainStrength) && grainStrength >= 0 && grainStrength <= 1, `${label} invalid grain strength`);
+    check(grainStrength > 0 ? grainScale >= Math.fround(0.0001) : grainScale === 0 && readU32(record + 56) === 0, `${label} inconsistent grain parameters`);
+    const grainStretch = readF32(record + 60);
+    check(grainStrength > 0
+      ? grainStretch === 0 && readU32(record + 60) === 0 || Math.abs(grainStretch) > 1 && Math.abs(grainStretch) <= 1024
+      : readU32(record + 60) === 0, `${label} invalid grain stretch`);
+    for (const offset of [28, 44]) {
+      check(readU32(record + offset) === 0, `${label} reserved byte at ${offset} must be 0`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-frame validation tokens (validate once, consume in every stage)
+// ---------------------------------------------------------------------------
+
+/**
+ * Proof that `bytes` passed the strict validator: issued ONLY by
+ * `validateSceneOnce` / `revalidatePatchedScene` (module-private registry,
+ * so a hand-built object is never trusted). `GpuScenePipeline` validates a
+ * frame's scene ONCE and hands the token to every stage, which then skips
+ * its own full re-validation; a pass used on its own (no token, or an
+ * untrusted/foreign token) still runs `validateEncodedScene` itself.
+ *
+ * The token describes the bytes at the time it was issued. The pipeline owns
+ * the encoded bytes it validated and only changes them through its
+ * frame-value patch path, which revokes the old token and issues a new one
+ * via `revalidatePatchedScene`. @internal
+ */
+export interface ValidatedSceneToken {
+  readonly bytes: Uint8Array;
+  readonly header: EncodedHeader;
+}
+
+const trustedSceneTokens = new WeakSet<object>();
+
+function issueToken(bytes: Uint8Array, header: EncodedHeader): ValidatedSceneToken {
+  const token = Object.freeze({ bytes, header });
+  trustedSceneTokens.add(token);
+  return token;
+}
+
+/** Strictly validate once and issue a token (throws `invalid encoded scene: ...`). @internal */
+export function validateSceneOnce(bytes: Uint8Array): ValidatedSceneToken {
+  const validation = validateEncodedScene(bytes);
+  if (!validation.ok || validation.header === undefined) {
+    throw new Error(`invalid encoded scene: ${validation.errors.join("; ")}`);
+  }
+  return issueToken(bytes, validation.header);
+}
+
+/** Withdraw a token (its bytes are about to change or be released). @internal */
+export function revokeValidatedScene(token: ValidatedSceneToken | null | undefined): void {
+  if (token) trustedSceneTokens.delete(token);
+}
+
+/**
+ * Re-validate a scene whose ONLY changes since `previous` was issued are in
+ * the header frame-value region (offsets 64..128) and, when
+ * `materialsChanged`, the material table — the fields the frame-value patch
+ * path writes. Every other byte is unchanged, so only those fields are
+ * re-checked (same checks and messages as the full validator). Revokes
+ * `previous`; throws on invalid content (the caller then discards the
+ * patched bytes).
+ */
+export function revalidatePatchedScene(
+  previous: ValidatedSceneToken,
+  materialsChanged: boolean,
+): ValidatedSceneToken {
+  if (!trustedSceneTokens.has(previous)) {
+    throw new Error("revalidatePatchedScene requires a trusted token for the patched bytes");
+  }
+  trustedSceneTokens.delete(previous);
+  const bytes = previous.bytes;
+  const header = parseHeader(bytes);
+  const errors: string[] = [];
+  const check: Check = (condition, message) => {
+    if (!condition) errors.push(message);
+  };
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const readF32 = (offset: number): number => view.getFloat32(offset, true);
+  const readU32 = (offset: number): number => view.getUint32(offset, true);
+  checkHeaderFrameValues(header, readF32, readU32, check);
+  if (materialsChanged) {
+    checkMaterialRecords(header.materialCount, sceneSectionLayout(header).materialsOffset, readF32, readU32, check);
+  }
+  if (errors.length > 0) {
+    throw new Error(`invalid encoded scene: ${errors.join("; ")}`);
+  }
+  return issueToken(bytes, header);
+}
+
+/**
+ * The validated header for `bytes`: the token's header when `token` is a
+ * trusted token issued for these exact bytes, otherwise a full strict
+ * validation (throws `invalid encoded scene: ...`). Used by every pass that
+ * consumes an encoded scene.
+ */
+export function validatedHeaderFor(
+  bytes: Uint8Array,
+  token: ValidatedSceneToken | undefined,
+): EncodedHeader {
+  if (token !== undefined && token.bytes === bytes && trustedSceneTokens.has(token)) {
+    return token.header;
+  }
+  const validation = validateEncodedScene(bytes);
+  if (!validation.ok || validation.header === undefined) {
+    throw new Error(`invalid encoded scene: ${validation.errors.join("; ")}`);
+  }
+  return validation.header;
 }
 
 function renderDimension(logical: number, dpr: number): number {

@@ -1,8 +1,9 @@
-import { createElement, forwardRef, useContext, useEffect, useId, useMemo, useRef } from "react";
+import { createElement, forwardRef, memo, useContext, useEffect, useId, useMemo, useRef } from "react";
 import type { CSSProperties, ElementType, MutableRefObject, ReactNode, Ref } from "react";
 import type { DomSurfaceOptions, UkiboriDom } from "ukibori-dom";
 import type { HeightProfile, MaskSource } from "ukibori-renderer";
 import { BakeContext, UkiboriContext } from "../context";
+import type { UkiboriContextValue } from "../context";
 import {
   ELEVATION_MAX,
   RADIUS_MAX,
@@ -11,7 +12,7 @@ import {
 import { applyMaterialScales, normalizeMaterialName, resolveMaterialTokens } from "../core/materials";
 import type { MaterialTokensOverride } from "../core/materials";
 import { sanitizeNumber } from "../core/math";
-import type { MaterialName, PolymorphicSurfaceProps, Variant } from "../types";
+import type { LightVector, MaterialName, PolymorphicSurfaceProps, Variant } from "../types";
 
 export const ELEVATION_DEFAULT = 4;
 export const RADIUS_DEFAULT = 12;
@@ -144,12 +145,58 @@ export function mergeRefs<T>(...refs: Array<Ref<T> | undefined>): Ref<T> {
   };
 }
 
+/**
+ * Provider-derived inputs of the surface body. In non-css modes the CSS
+ * approximation environment is not consumed, so it is passed as `undefined`
+ * and a light-only provider update leaves every prop of the memoized body
+ * unchanged (no surface re-render, no ref churn).
+ */
+interface SurfaceBodyProps extends SurfaceInnerProps {
+  ukiboriSceneId: string;
+  ukiboriMode: UkiboriContextValue["mode"];
+  ukiboriLayer: UkiboriDom | null;
+  ukiboriReportError: (error: unknown) => void;
+  ukiboriCssLight: LightVector | undefined;
+  ukiboriCssIntensity: number | undefined;
+  ukiboriCssColor: string | undefined;
+  ukiboriForwardedRef: Ref<HTMLElement> | undefined;
+}
+
 export const Surface = forwardRef<HTMLElement, SurfaceInnerProps>(function Surface(
+  { sceneId: sceneIdProp, ...props },
+  forwardedRef,
+) {
+  const ctx = useContext(UkiboriContext);
+  // Unconditional hooks: useId() is always called; the DOM `id` prop is a
+  // separate concern and is forwarded to the element untouched.
+  const fallbackSceneId = useId();
+  const css = ctx.mode === "css";
+  return createElement(SurfaceBody, {
+    ...props,
+    ukiboriSceneId: sceneIdProp ?? fallbackSceneId,
+    ukiboriMode: ctx.mode,
+    ukiboriLayer: ctx.layer,
+    ukiboriReportError: ctx.reportError,
+    ukiboriCssLight: css ? ctx.light : undefined,
+    ukiboriCssIntensity: css ? ctx.intensity : undefined,
+    ukiboriCssColor: css ? ctx.color : undefined,
+    ukiboriForwardedRef: forwardedRef ?? undefined,
+  });
+}) as unknown as SurfaceType;
+
+const SurfaceBody = memo(function SurfaceBody(
   {
     as = "div",
     className,
     style,
-    sceneId: sceneIdProp,
+    ukiboriSceneId: sceneId,
+    ukiboriMode,
+    ukiboriLayer,
+    ukiboriReportError,
+    ukiboriCssLight,
+    ukiboriCssIntensity,
+    ukiboriCssColor,
+    ukiboriForwardedRef: forwardedRef,
     shape,
     elevation,
     thickness,
@@ -164,18 +211,20 @@ export const Surface = forwardRef<HTMLElement, SurfaceInnerProps>(function Surfa
     delegateTextInk,
     children,
     ...rest
-  },
-  forwardedRef,
+  }: SurfaceBodyProps,
 ) {
-  const ctx = useContext(UkiboriContext);
+  const ctx = {
+    mode: ukiboriMode,
+    layer: ukiboriLayer,
+    reportError: ukiboriReportError,
+    light: ukiboriCssLight as LightVector,
+    intensity: ukiboriCssIntensity as number,
+    color: ukiboriCssColor as string,
+  };
   // #59 bake boundary ownership: the nearest enclosing <Bake> (null =
   // dynamic). Nested boundaries override, so ownership is never ambiguous.
   const bakeId = useContext(BakeContext)?.id;
   const elementRef = useRef<HTMLElement | null>(null);
-  // Unconditional hooks: useId() is always called; the DOM `id` prop is a
-  // separate concern and is forwarded to the element untouched.
-  const fallbackSceneId = useId();
-  const sceneId = sceneIdProp ?? fallbackSceneId;
 
   const physicalOptions: PhysicalSurfaceOptions = {
     id: sceneId,
@@ -310,4 +359,4 @@ export const Surface = forwardRef<HTMLElement, SurfaceInnerProps>(function Surfa
     className,
     style: mergedStyle,
   }, children);
-}) as unknown as SurfaceType;
+});

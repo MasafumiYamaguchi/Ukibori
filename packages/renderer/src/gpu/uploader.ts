@@ -173,6 +173,67 @@ export class SceneUploader {
   }
 
   /**
+   * Re-upload only the given byte ranges of the scene that is ALREADY bound
+   * (`scene.bytes` must be the exact bytes object of the last `upload()`,
+   * with the same byte length): the frame-value patch path changes a few
+   * header/material-table bytes in place and sends only those bytes. Each
+   * range must lie inside one section (4-byte aligned offset and length, as
+   * `writeBuffer` requires); it is written at its offset within that
+   * section's allocation. Rejects before any device call when the scene is
+   * not the bound one or a range is malformed — callers then fall back to a
+   * full `upload()`.
+   */
+  uploadRanges(
+    scene: EncodedScene,
+    ranges: readonly { readonly offset: number; readonly byteLength: number }[],
+  ): UploadStats {
+    if (this.provenance !== scene.bytes || this.sceneByteLength !== scene.bytes.byteLength) {
+      throw new Error("uploadRanges requires the scene bound by the last upload()");
+    }
+    const header = parseHeader(scene.bytes);
+    const layout = sceneSectionLayout(header);
+    const sections: Array<[SectionName, number, number]> = [
+      ["header", 0, layout.headerByteLength],
+      ["surfaces", layout.surfacesOffset, layout.surfacesByteLength],
+      ["masks", layout.masksOffset, layout.masksByteLength],
+      ["materials", layout.materialsOffset, layout.materialsByteLength],
+      ["maskPixels", layout.maskPixelsOffset, layout.maskPixelsByteLength],
+    ];
+    const writes: Array<[GpuBufferLike, number, number, number]> = [];
+    for (const range of ranges) {
+      const { offset, byteLength } = range;
+      if (
+        !Number.isInteger(offset) || !Number.isInteger(byteLength) ||
+        byteLength <= 0 || offset % 4 !== 0 || byteLength % 4 !== 0
+      ) {
+        throw new Error(`invalid upload range [${offset}, ${offset + byteLength})`);
+      }
+      const section = sections.find(
+        ([, start, length]) => offset >= start && offset + byteLength <= start + length,
+      );
+      if (section === undefined) {
+        throw new Error(`upload range [${offset}, ${offset + byteLength}) spans no single section`);
+      }
+      const buffer = this.allocations.get(section[0]);
+      if (buffer === undefined) {
+        throw new Error(`missing allocation for section ${section[0]}`);
+      }
+      writes.push([buffer, offset - section[1], offset, byteLength]);
+    }
+    let bytesUploaded = 0;
+    for (const [buffer, dst, offset, byteLength] of writes) {
+      this.device.queue.writeBuffer(buffer, dst, scene.bytes.subarray(offset, offset + byteLength));
+      bytesUploaded += byteLength;
+    }
+    return {
+      writeCalls: writes.length,
+      bytesUploaded,
+      allocationCount: this.allocations.size,
+      newAllocations: 0,
+    };
+  }
+
+  /**
    * Stable read-only binding snapshot. Buffers are never exposed for
    * writing; later passes bind them DIRECTLY (they must never be copied
    * into new host/GPU buffers) and create their own write targets when

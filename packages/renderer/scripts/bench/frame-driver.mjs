@@ -99,6 +99,8 @@ export async function runPhaseInPage({ mode, frames, warmup, markName, timeoutMs
         executed: frame.invalidation.executed,
         reasons: frame.invalidation.reasons,
         planMode: frame.planning.mode,
+        sceneSource: frame.sceneSource ?? null,
+        sceneReused: state.lastRenderPhases.sceneReused ?? null,
       };
       const index = timings.length;
       timings.push(null);

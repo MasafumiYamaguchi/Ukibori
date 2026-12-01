@@ -160,28 +160,6 @@ export function buildScene(input: BuildSceneInput): Scene {
       receivesShadow: options.receivesShadow ?? true,
     });
   }
-  const direction = normalizeVec3(light.direction, DEFAULT_LIGHT_DIRECTION);
-  // #41: the angular radius is DIMENSIONLESS (radians) and is forwarded
-  // unscaled — the dpr similarity transform applies to lengths only. The
-  // renderer's createScene sanitizes it (finite >= 0 after f32 packing,
-  // else 0 = hard shadow).
-  const rawAngularRadius = input.light.angularRadius;
-  const angularRadius =
-    typeof rawAngularRadius === "number" && Number.isFinite(rawAngularRadius)
-      ? rawAngularRadius
-      : undefined;
-  // #45: the directional-light color is DIMENSIONLESS (linear RGB, not a
-  // length) — forwarded unscaled like direction/angularRadius; the renderer
-  // sanitizes it (missing/non-finite/negative channels -> 1, HDR preserved).
-  const rawColor = input.light.color;
-  const color =
-    rawColor === undefined
-      ? undefined
-      : {
-          r: rawColor.r,
-          g: rawColor.g,
-          b: rawColor.b,
-        };
   // This layer already expresses scene lengths in device pixels.
   if (effectiveMaterials && dpr !== 1 && Object.values(effectiveMaterials).some(m => m.grain !== undefined)) {
     effectiveMaterials = Object.fromEntries(Object.entries(effectiveMaterials).map(([ref, material]) => {
@@ -194,15 +172,72 @@ export function buildScene(input: BuildSceneInput): Scene {
     height,
     surfaces,
     materials: effectiveMaterials,
-    light: {
-      direction,
-      intensity: sanitizeNonNegative(light.intensity),
-      ...(angularRadius !== undefined ? { angularRadius } : {}),
-      ...(color !== undefined ? { color } : {}),
-    },
+    light: sceneLightInput(light),
     environment: input.environment,
     exposure: input.exposure,
   });
+}
+
+/** The frame values a scene carries besides its geometry. */
+export interface SceneFrameValuesInput {
+  light: DomLightState;
+  environment?: Partial<DomEnvironmentState>;
+  exposure?: number;
+}
+
+/**
+ * Phase-1 frame-value reuse: return `base` with ONLY its frame values
+ * (`light`, `environment`, `exposure`) replaced, sanitized exactly like
+ * `buildScene` -> `createScene` would. The geometry part (`width`, `height`,
+ * `surfaces`, `materials`) is shared with `base` by reference.
+ *
+ * Only valid when the caller guarantees that `buildScene` would produce the
+ * same geometry as `base` (same registry state, region, dpr and materials);
+ * the DOM layer tracks this with its geometry generation.
+ */
+export function withSceneFrameValues(base: Scene, input: SceneFrameValuesInput): Scene {
+  // createScene with no surfaces/materials is the single source of truth for
+  // the light/environment/exposure sanitization (and costs no validation of
+  // the geometry).
+  const values = createScene({
+    width: base.width,
+    height: base.height,
+    light: sceneLightInput(input.light),
+    environment: input.environment,
+    exposure: input.exposure,
+  });
+  return { ...base, light: values.light, environment: values.environment, exposure: values.exposure };
+}
+
+function sceneLightInput(light: DomLightState): Partial<Scene["light"]> {
+  const direction = normalizeVec3(light.direction, DEFAULT_LIGHT_DIRECTION);
+  // #41: the angular radius is DIMENSIONLESS (radians) and is forwarded
+  // unscaled — the dpr similarity transform applies to lengths only. The
+  // renderer's createScene sanitizes it (finite >= 0 after f32 packing,
+  // else 0 = hard shadow).
+  const rawAngularRadius = light.angularRadius;
+  const angularRadius =
+    typeof rawAngularRadius === "number" && Number.isFinite(rawAngularRadius)
+      ? rawAngularRadius
+      : undefined;
+  // #45: the directional-light color is DIMENSIONLESS (linear RGB, not a
+  // length) — forwarded unscaled like direction/angularRadius; the renderer
+  // sanitizes it (missing/non-finite/negative channels -> 1, HDR preserved).
+  const rawColor = light.color;
+  const color =
+    rawColor === undefined
+      ? undefined
+      : {
+          r: rawColor.r,
+          g: rawColor.g,
+          b: rawColor.b,
+        };
+  return {
+    direction,
+    intensity: sanitizeNonNegative(light.intensity),
+    ...(angularRadius !== undefined ? { angularRadius } : {}),
+    ...(color !== undefined ? { color } : {}),
+  };
 }
 
 function svgMaskFor(

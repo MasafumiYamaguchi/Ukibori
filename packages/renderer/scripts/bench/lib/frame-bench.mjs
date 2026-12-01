@@ -172,6 +172,8 @@ export function summarizePhase(items) {
     dispatches: quantiles(gpuRecords.map((r) => r.gpu.dispatchCount)),
     executedStages: mostCommon(gpuRecords.map((r) => r.gpu.executed.join(","))),
     invalidationReasons: mostCommon(gpuRecords.map((r) => r.gpu.reasons.join(","))),
+    sceneSource: mostCommon(gpuRecords.map((r) => r.gpu.sceneSource ?? "—")),
+    sceneReused: mostCommon(gpuRecords.map((r) => String(r.gpu.sceneReused ?? "—"))),
     mainThread: busy.length > 0 ? { busyPerFrame: quantiles(busy), busyShare: traced > 0 ? busyTotal / traced : null } : null,
   };
 }
@@ -224,12 +226,12 @@ export function formatMarkdown(doc) {
   lines.push("");
   lines.push("### Frame composition (interactive)");
   lines.push("");
-  lines.push("| condition | GPU frames / renders | executed stages (most common) | invalidation reasons | dispatches | upload KB median / p90 |");
-  lines.push("|---|---|---|---|---|---|");
+  lines.push("| condition | GPU frames / renders | executed stages (most common) | invalidation reasons | scene source / DOM scene reused (most common) | dispatches | upload KB median / p90 |");
+  lines.push("|---|---|---|---|---|---|---|");
   for (const c of conditions) {
     const i = c.interactive;
     lines.push(
-      `| ${label(c)} | ${i.gpuFrames} / ${i.renders} | ${i.executedStages?.value ?? "—"} | ${i.invalidationReasons?.value ?? "—"} | ${f(i.dispatches.median, 0)} | ${f((i.uploadBytes.median ?? NaN) / 1024, 1)} / ${f((i.uploadBytes.p90 ?? NaN) / 1024, 1)} |`,
+      `| ${label(c)} | ${i.gpuFrames} / ${i.renders} | ${i.executedStages?.value ?? "—"} | ${i.invalidationReasons?.value ?? "—"} | ${i.sceneSource?.value ?? "—"} (${i.sceneSource?.count ?? 0}/${i.gpuFrames}) / ${i.sceneReused?.value ?? "—"} | ${f(i.dispatches.median, 0)} | ${f((i.uploadBytes.median ?? NaN) / 1024, 1)} / ${f((i.uploadBytes.p90 ?? NaN) / 1024, 1)} |`,
     );
   }
   lines.push("");

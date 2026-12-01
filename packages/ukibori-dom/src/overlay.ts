@@ -384,12 +384,21 @@ export class OverlayCanvas implements Overlay {
     // Pure CSS placement: style mutations never reset a canvas bitmap or
     // its WebGPU configuration, so this is safe after a presentation. The
     // backing-store attributes are deliberately not touched here.
-    for (const canvas of this.allCanvases()) {
-      const origin = containingBlockOrigin(canvas);
-      canvas.style.left = `${region.x - origin.x}px`;
-      canvas.style.top = `${region.y - origin.y}px`;
-      canvas.style.width = `${region.w}px`;
-      canvas.style.height = `${region.h}px`;
+    //
+    // All layout reads happen BEFORE any style write: interleaving them
+    // (read canvas 1, write canvas 1, read canvas 2) forced a synchronous
+    // style/layout pass per canvas per frame. Unchanged values are not
+    // re-assigned, so a frame whose region did not move leaves the canvas
+    // styles (and the style/layout invalidation they cause) untouched.
+    const canvases = this.allCanvases();
+    const origins = canvases.map((canvas) => containingBlockOrigin(canvas));
+    for (let i = 0; i < canvases.length; i++) {
+      const style = canvases[i].style;
+      const origin = origins[i];
+      setStyleIfChanged(style, "left", `${region.x - origin.x}px`);
+      setStyleIfChanged(style, "top", `${region.y - origin.y}px`);
+      setStyleIfChanged(style, "width", `${region.w}px`);
+      setStyleIfChanged(style, "height", `${region.h}px`);
     }
   }
 
@@ -420,6 +429,17 @@ export class OverlayCanvas implements Overlay {
     return this.gpuCanvasElement === null
       ? [this.canvas]
       : [this.canvas, this.gpuCanvasElement];
+  }
+}
+
+/** Inline-style write that skips a same-value assignment (no style invalidation). */
+function setStyleIfChanged(
+  style: CSSStyleDeclaration,
+  property: "left" | "top" | "width" | "height",
+  value: string,
+): void {
+  if (style[property] !== value) {
+    style[property] = value;
   }
 }
 

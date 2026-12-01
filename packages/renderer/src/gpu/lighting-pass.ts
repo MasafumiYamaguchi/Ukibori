@@ -16,7 +16,10 @@ import type { GpuBufferLike, SceneBindings } from "./uploader";
 import type { BandRegion } from "./tiles";
 import { assertBandRegion, planDispatchChunks } from "./tiles";
 import type { GpuTimestampWritesLike } from "./timestamp-profiler";
-import { validateEncodedScene } from "./validate";
+import { validatedHeaderFor } from "./validate";
+import type { ValidatedSceneToken } from "./validate";
+import { BindGroupCache, endStage, stageEncoder } from "./frame-recorder";
+import type { GpuFrameRecorder } from "./frame-recorder";
 import { heightInputsMatchScene } from "./height-inputs";
 import {
   COMPUTE_STAGE_VISIBILITY,
@@ -39,6 +42,8 @@ import {
   LIGHTING_PARAMS_BYTE_LENGTH,
   LIGHTING_PASS_WGSL,
   LIGHTING_GRAIN_PASS_WGSL,
+  LIGHTING_PASS_NO_DEBUG_WGSL,
+  LIGHTING_GRAIN_PASS_NO_DEBUG_WGSL,
   LIGHTING_WORKGROUP_SIZE,
 } from "./lighting-pass-wgsl";
 
@@ -142,6 +147,9 @@ const DEFAULT_MAX_WORKGROUPS = 65535;
 /** Smallest legal allocation for pass-owned buffers. */
 const MIN_PASS_ALLOCATION_BYTES = 16;
 
+/** Offset between the two debug-sink windows (max storage offset alignment). */
+const DEBUG_SINK_STRIDE = 256;
+
 /** Default ambient fill strength (same constant as lighting.ts). */
 export const DEFAULT_AMBIENT = 0.08;
 
@@ -205,6 +213,18 @@ export interface LightingPassInput {
   readonly region?: BandRegion;
   /** Optional real GPU timestamp-query writes for this compute pass. */
   readonly timestampWrites?: GpuTimestampWritesLike;
+  /**
+   * Write the #28 DEBUG fields (`diffuse` = max(N·L, 0), `specular`) as
+   * well. Off by default: production frames only consume the packed color,
+   * so the pass then binds a 16-byte sink and the shader skips both writes
+   * (the color is computed by the same statements and is unchanged). Tests
+   * and oracle comparisons that read `snapshot.diffuse/specular` set it.
+   */
+  readonly debugOutputs?: boolean;
+  /** Frame recorder (see `ShadowPassInput.recorder`). */
+  readonly recorder?: GpuFrameRecorder;
+  /** Already-validated scene token (see `ShadowPassInput.validated`). */
+  readonly validated?: ValidatedSceneToken;
 }
 
 /** Stable read-only output binding for #29 presentation. */
@@ -236,8 +256,10 @@ export interface LightingPassSnapshot {
   readonly workgroupSize: number;
   /** the effective (sanitized, f32-rounded, clamped) ambient that ran */
   readonly ambient: number;
-  readonly diffuse: LightingOutputBinding;
-  readonly specular: LightingOutputBinding;
+  /** #28 debug field; null unless the last dispatch set `debugOutputs` */
+  readonly diffuse: LightingOutputBinding | null;
+  /** #28 debug field; null unless the last dispatch set `debugOutputs` */
+  readonly specular: LightingOutputBinding | null;
   readonly color: LightingOutputBinding;
   readonly lastDispatch: LightingPassLastDispatch;
   /**
@@ -364,7 +386,7 @@ export function lightingVisibilityBindingFromShadowPass(
   };
 }
 
-type LightingAllocationName = "grainInputs" | "uniform" | "outDiffuse" | "outSpecular" | "outColor";
+type LightingAllocationName = "grainInputs" | "uniform" | "outDiffuse" | "outSpecular" | "outColor" | "debugSink";
 
 interface CachedLightingPipeline {
   layout: GpuBindGroupLayoutLike;
@@ -382,8 +404,9 @@ export class LightingPass {
   private lastDpr = 0;
   private lastAmbient = DEFAULT_AMBIENT;
   private lastProvenance: HeightPassProvenance | null = null;
-  private cached: CachedLightingPipeline | null = null;
-  private grainCached: CachedLightingPipeline | null = null;
+  private readonly pipelines = new Map<string, CachedLightingPipeline>();
+  private readonly groupCache = new BindGroupCache();
+  private lastDebugOutputs = false;
 
   constructor(private readonly device: GpuComputeDeviceLike) {}
 
@@ -397,11 +420,8 @@ export class LightingPass {
    */
   dispatch(input: LightingPassInput): LightingPassDispatchStats {
     const scene = input.scene;
-    const validation = validateEncodedScene(scene.bytes);
-    if (!validation.ok || validation.header === undefined) {
-      throw new Error(`invalid encoded scene: ${validation.errors.join("; ")}`);
-    }
-    const header = validation.header;
+    const header = validatedHeaderFor(scene.bytes, input.validated);
+    const debugOutputs = input.debugOutputs === true;
     const layout = sceneSectionLayout(header);
     const grain = hasGrain(scene.bytes, header, layout);
     if (input.bindings.provenance !== scene.bytes) {
@@ -455,8 +475,9 @@ export class LightingPass {
       ["materialId input", fieldBytes],
       ["normal input", normalBytes],
       ["visibility input", fieldBytes],
-      ["diffuse output", fieldBytes],
-      ["specular output", fieldBytes],
+      ...(debugOutputs
+        ? ([["diffuse output", fieldBytes], ["specular output", fieldBytes]] as const)
+        : []),
       ["color output", fieldBytes],
     ]);
     this.assertAllocationWithinLimits(LIGHTING_PARAMS_BYTE_LENGTH, "params uniform");
@@ -469,8 +490,16 @@ export class LightingPass {
       LIGHTING_PARAMS_BYTE_LENGTH,
       GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
     );
-    this.ensureAllocation("outDiffuse", fieldBytes, LIGHTING_PASS_OUTPUT_USAGE);
-    this.ensureAllocation("outSpecular", fieldBytes, LIGHTING_PASS_OUTPUT_USAGE);
+    if (debugOutputs) {
+      this.ensureAllocation("outDiffuse", fieldBytes, LIGHTING_PASS_OUTPUT_USAGE);
+      this.ensureAllocation("outSpecular", fieldBytes, LIGHTING_PASS_OUTPUT_USAGE);
+    } else {
+      // The production shader never writes bindings 6/7; a small sink
+      // satisfies the shared layout. The two bindings must not overlap (no
+      // aliasing of writable storage), so they use two 16-byte windows at
+      // offsets 0 and 256 (the maximum minStorageBufferOffsetAlignment).
+      this.ensureAllocation("debugSink", DEBUG_SINK_STRIDE + MIN_PASS_ALLOCATION_BYTES, GPU_USAGE_STORAGE);
+    }
     this.ensureAllocation("outColor", fieldBytes, LIGHTING_PASS_OUTPUT_USAGE);
     const uniform = this.allocation("uniform");
 
@@ -479,8 +508,12 @@ export class LightingPass {
       materialBuffer = this.ensureAllocation("grainInputs", materialsBindingBytes, GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST);
       this.device.queue.writeBuffer(materialBuffer, 0, packGrainInputs(scene.bytes, header, layout));
     }
-    const cached = this.ensurePipeline(grain);
-    const group = this.device.createBindGroup({
+    const cached = this.ensurePipeline(grain, debugOutputs);
+    const debugBinding = (name: "outDiffuse" | "outSpecular", index: number) =>
+      debugOutputs
+        ? { buffer: this.allocation(name), size: fieldBytes }
+        : { buffer: this.allocation("debugSink"), offset: index * DEBUG_SINK_STRIDE, size: MIN_PASS_ALLOCATION_BYTES };
+    const group = this.groupCache.get(this.device, {
       label: "ukibori-lighting-pass",
       layout: cached.layout,
       entries: [
@@ -513,14 +546,8 @@ export class LightingPass {
           binding: 5,
           resource: { buffer: input.visibility.buffer, size: fieldBytes },
         },
-        {
-          binding: 6,
-          resource: { buffer: this.allocation("outDiffuse"), size: fieldBytes },
-        },
-        {
-          binding: 7,
-          resource: { buffer: this.allocation("outSpecular"), size: fieldBytes },
-        },
+        { binding: 6, resource: debugBinding("outDiffuse", 0) },
+        { binding: 7, resource: debugBinding("outSpecular", 1) },
         {
           binding: 8,
           resource: { buffer: this.allocation("outColor"), size: fieldBytes },
@@ -533,7 +560,7 @@ export class LightingPass {
       // Historical frame: one params write + one encoder + one submission.
       this.packUniform(ambient, yOffset, regionEnd, input.options?.basePlane, input.options?.pointLight);
       this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-      const encoder = this.device.createCommandEncoder({ label: "ukibori-lighting-pass" });
+      const encoder = stageEncoder(this.device, input.recorder, "ukibori-lighting-pass");
       const pass = encoder.beginComputePass(
         input.timestampWrites === undefined
           ? undefined
@@ -543,8 +570,7 @@ export class LightingPass {
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(dispatchCountX);
       pass.end();
-      this.device.queue.submit([encoder.finish()]);
-      submissions = 1;
+      submissions = endStage(this.device, input.recorder, encoder, false);
     } else {
       // Limit-split frame: queue operations execute in issue order, so each
       // chunk's params write lands after the previous submission and before
@@ -559,7 +585,7 @@ export class LightingPass {
         const chunkYOffset = chunk.y0 * header.renderWidth;
         this.packUniform(ambient, chunkYOffset, chunkYOffset + chunk.texels, input.options?.basePlane, input.options?.pointLight);
         this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-        const encoder = this.device.createCommandEncoder({ label: "ukibori-lighting-pass" });
+        const encoder = stageEncoder(this.device, input.recorder, "ukibori-lighting-pass");
         const pass = encoder.beginComputePass(
           chunkTimestampDescriptor(input.timestampWrites, chunkIndex === 0, chunkIndex === chunks.length - 1),
         );
@@ -567,8 +593,7 @@ export class LightingPass {
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(chunk.workgroups);
         pass.end();
-        this.device.queue.submit([encoder.finish()]);
-        submissions += 1;
+        submissions += endStage(this.device, input.recorder, encoder, true);
       }
     }
 
@@ -580,6 +605,7 @@ export class LightingPass {
     this.lastDpr = header.dpr;
     this.lastAmbient = ambient;
     this.lastProvenance = input.normal.provenance;
+    this.lastDebugOutputs = debugOutputs;
 
     const stats: LightingPassDispatchStats = {
       grainInputBytesUploaded: grain ? materialsBindingBytes : 0,
@@ -613,8 +639,8 @@ export class LightingPass {
       dpr: this.lastDpr,
       workgroupSize: LIGHTING_WORKGROUP_SIZE,
       ambient: this.lastAmbient,
-      diffuse: scalar("outDiffuse"),
-      specular: scalar("outSpecular"),
+      diffuse: this.lastDebugOutputs ? scalar("outDiffuse") : null,
+      specular: this.lastDebugOutputs ? scalar("outSpecular") : null,
       color: {
         buffer: this.allocation("outColor"),
         byteLength: fieldBytes,
@@ -634,8 +660,10 @@ export class LightingPass {
     }
     this.allocations.clear();
     this.allocationSizes.clear();
+    this.groupCache.clear();
     this.newAllocations = 0;
     this.lastDispatch = null;
+    this.lastDebugOutputs = false;
     this.lastDpr = 0;
     this.lastAmbient = DEFAULT_AMBIENT;
     this.lastProvenance = null;
@@ -890,9 +918,10 @@ export class LightingPass {
 
   // -- pipeline and bind group ----------------------------------------------
 
-  private ensurePipeline(grain = false): CachedLightingPipeline {
-    const retained = grain ? this.grainCached : this.cached;
-    if (retained !== null) return retained;
+  private ensurePipeline(grain = false, debugOutputs = true): CachedLightingPipeline {
+    const variant = `${grain ? "grain" : "plain"}:${debugOutputs ? "debug" : "color"}`;
+    const retained = this.pipelines.get(variant);
+    if (retained !== undefined) return retained;
     // Explicit layouts only (never layout: "auto"). Storage count per
     // stage: 5 read-only + 3 outputs = 8, exactly the spec-minimum
     // maxStorageBuffersPerShaderStage (the uniform does not count).
@@ -983,7 +1012,9 @@ export class LightingPass {
       ],
     });
     const module = this.device.createShaderModule({
-      code: grain ? LIGHTING_GRAIN_PASS_WGSL : LIGHTING_PASS_WGSL,
+      code: grain
+        ? debugOutputs ? LIGHTING_GRAIN_PASS_WGSL : LIGHTING_GRAIN_PASS_NO_DEBUG_WGSL
+        : debugOutputs ? LIGHTING_PASS_WGSL : LIGHTING_PASS_NO_DEBUG_WGSL,
       label: "ukibori-lighting-pass",
     });
     const pipelineLayout = this.device.createPipelineLayout({
@@ -996,7 +1027,7 @@ export class LightingPass {
       compute: { module, entryPoint: "main" },
     });
     const cached = { layout, pipelineLayout, pipeline, module };
-    if (grain) this.grainCached = cached; else this.cached = cached;
+    this.pipelines.set(variant, cached);
     return cached;
   }
 }

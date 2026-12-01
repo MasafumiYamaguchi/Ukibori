@@ -32,7 +32,7 @@ import { OverlayCanvas, isManagedMutation, restorePhysicalInk, restoreSurface, s
 import type { Overlay } from "./overlay";
 import { SurfaceRegistry, assertValidId } from "./registry";
 import type { SurfaceEntry } from "./registry";
-import { buildScene } from "./scene-builder";
+import { buildScene, withSceneFrameValues } from "./scene-builder";
 import { SvgPathRasterCache } from "./svg-path";
 import type {
   CompositeOptions,
@@ -81,7 +81,12 @@ import type {
  *   geometry is never acceptable)
  * - font load (`document.fonts` loadingdone): node dirty + scene dirty.
  *   #59: baked surfaces are included (font-dependent geometry)
- * - light / intensity / environment / exposure / materials updates: scene dirty
+ * - light / intensity / environment / exposure / shadow / compositing /
+ *   light-position updates: scene dirty only (frame values). On the GPU path
+ *   such a frame reuses the retained scene geometry and keeps the geometry
+ *   generation, so the pipeline patches only the header frame values
+ * - materials / dpr / margin / base plane / surface options: scene dirty AND
+ *   geometry dirty (`buildScene` runs again and the generation advances)
  *
  * All invalidation coalesces through a single rAF-throttled `render()`.
  *
@@ -273,8 +278,31 @@ export class UkiboriDom {
 
   private renderScheduled = false;
   private disposed = false;
+  /** Something that feeds the next frame changed (geometry or frame values). */
   private sceneDirty = true;
   private forceRender = true;
+  /**
+   * Phase-1 geometry generation (see `GpuScenePipelineInput.geometryGeneration`).
+   *
+   * `geometryDirty` is raised by everything that can change what `buildScene`
+   * produces apart from the frame values (light / environment / exposure):
+   * surface registration, surface options (shape and mask objects, including
+   * an in-place `MaskSource.alpha` edit announced through `updateSurface`),
+   * measured geometry, delegated-ink color/visibility, materials, dpr, margin,
+   * base plane, stage resize, viewport resize and font loads. The render
+   * additionally compares the region and dpr of the retained build.
+   *
+   * While it stays clear, a GPU frame reuses `geometryScene` (only the frame
+   * values are replaced, no `buildScene` / `createScene` validation) and
+   * hands the pipeline the SAME `geometryGeneration`, which lets the pipeline
+   * skip encode / fingerprint / diff and patch only the header frame values.
+   * Every `buildScene` advances the generation.
+   */
+  private geometryDirty = true;
+  private geometryGeneration = 0;
+  private geometryScene: ReturnType<typeof buildScene> | null = null;
+  private geometryRegion: { x: number; y: number; w: number; h: number } | null = null;
+  private geometryDpr = 0;
 
   /** the #29/#31 pipeline while the WebGPU path is active (null = CPU path) */
   private gpuPipeline: GpuScenePipeline | null = null;
@@ -386,6 +414,7 @@ export class UkiboriDom {
             for (const entry of entries) {
               if (this.basePlane && entry.target === this.stage) {
                 this.sceneDirty = true;
+                this.geometryDirty = true;
                 this.registry.markAllDirty(true);
                 changed = true;
               }
@@ -715,6 +744,7 @@ export class UkiboriDom {
     }
     this.resizeObserver?.observe(element);
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.scheduleRender();
   }
 
@@ -737,6 +767,7 @@ export class UkiboriDom {
       restorePhysicalInk(entry.element);
     }
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.scheduleRender();
   }
 
@@ -766,7 +797,12 @@ export class UkiboriDom {
     entry.options = { ...entry.options, ...patch, id: entry.options.id };
     this.syncPhysicalInk(entry);
     // Any option change feeds the scene (geometry, elevation, material...).
+    // This is also the notification for an in-place `MaskSource.alpha` edit
+    // (pass the same mask object again): the geometry generation advances,
+    // so the next frame re-encodes the mask instead of reusing the retained
+    // GPU scene.
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.registry.markDirty(id);
     this.scheduleRender();
   }
@@ -855,6 +891,7 @@ export class UkiboriDom {
     this.throwIfDisposed();
     this.materials = materials;
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.scheduleRender();
   }
 
@@ -873,6 +910,7 @@ export class UkiboriDom {
     this.throwIfDisposed();
     this.dprSource = dpr;
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.scheduleRender();
   }
 
@@ -885,6 +923,7 @@ export class UkiboriDom {
         ? margin
         : DEFAULT_MARGIN;
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.scheduleRender();
   }
 
@@ -907,6 +946,7 @@ export class UkiboriDom {
     this.basePlane = plane;
     if (plane && this.stage) this.resizeObserver?.observe(this.stage);
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.scheduleRender();
   }
 
@@ -1034,6 +1074,7 @@ export class UkiboriDom {
       // color before the unchanged-geometry early exit.
       if (this.syncPhysicalInk(entry)) {
         this.sceneDirty = true;
+        this.geometryDirty = true;
       }
       if (entry.dirty || entry.geometry === null) {
         entry.dirty = false;
@@ -1061,6 +1102,9 @@ export class UkiboriDom {
     this.lastRebakeSurfaceCount = rebakedEntries;
     if (measuredEntries > 0) {
       this.measureSerial += 1;
+    }
+    if (geometryChanged) {
+      this.geometryDirty = true;
     }
 
     if (
@@ -1090,6 +1134,7 @@ export class UkiboriDom {
       this.lastObjectId = null;
       this.lastGpuFrame = null;
       this.sceneDirty = false;
+      this.geometryScene = null;
       this.lastRenderMs = performance.now() - startedAt;
       phases.totalMs = this.lastRenderMs;
       return;
@@ -1108,17 +1153,40 @@ export class UkiboriDom {
     const sceneBuildStartedAt = performance.now();
     phases.regionMs = sceneBuildStartedAt - measuredAt;
     let scene: ReturnType<typeof buildScene>;
+    // Frame-value reuse (GPU path only; the CPU reference path always
+    // rebuilds): nothing that feeds the scene geometry changed since the
+    // retained build, so only light / environment / exposure are replaced.
+    const retainedGeometry = this.geometryScene;
+    const reuseGeometry =
+      this.gpuPipeline !== null &&
+      !this.geometryDirty &&
+      retainedGeometry !== null &&
+      this.geometryDpr === dpr &&
+      sameRegion(region, this.geometryRegion);
     try {
-      scene = buildScene({
-        registry: this.registry,
-        region,
-        dpr,
-        light: this.light,
-        environment: this.environment,
-        exposure: this.exposure,
-        materials: this.materials,
-        svgPathCache: this.svgPathCache,
-      });
+      if (reuseGeometry) {
+        scene = withSceneFrameValues(retainedGeometry, {
+          light: this.light,
+          environment: this.environment,
+          exposure: this.exposure,
+        });
+      } else {
+        scene = buildScene({
+          registry: this.registry,
+          region,
+          dpr,
+          light: this.light,
+          environment: this.environment,
+          exposure: this.exposure,
+          materials: this.materials,
+          svgPathCache: this.svgPathCache,
+        });
+        this.geometryGeneration += 1;
+        this.geometryScene = scene;
+        this.geometryRegion = { ...region };
+        this.geometryDpr = dpr;
+        this.geometryDirty = false;
+      }
     } catch (error) {
       this.onError(error);
       this.lastRenderMs = performance.now() - startedAt;
@@ -1128,7 +1196,10 @@ export class UkiboriDom {
     const backendStartedAt = performance.now();
     this.lastSceneBuildMs = backendStartedAt - sceneBuildStartedAt;
     phases.sceneBuildMs = this.lastSceneBuildMs;
-    this.sceneBuildSerial += 1;
+    phases.sceneReused = reuseGeometry;
+    if (!reuseGeometry) {
+      this.sceneBuildSerial += 1;
+    }
 
     const painted =
       this.gpuPipeline !== null
@@ -1199,6 +1270,9 @@ export class UkiboriDom {
         // The scene is already in raster/device-pixel space; see the DPR
         // contract above. NEVER pass the display dpr here.
         dpr: SCENE_IS_DEVICE_SPACE_DPR,
+        // Unchanged generation = unchanged geometry / masks / materials /
+        // extent: the pipeline then patches only the header frame values.
+        geometryGeneration: this.geometryGeneration,
         shadowOptions: scaleShadowOptions(this.shadowOptions, dpr),
         lightingOptions: this.framePointLight ? { pointLight: this.framePointLight } : undefined,
         compositeOptions: { ...this.compositeOptions, basePlane: this.basePlane, emissive: scaleEmissiveEffects(this.compositeOptions.emissive, dpr), finish: scaleFinish(this.compositeOptions.finish, dpr) },
@@ -1393,6 +1467,7 @@ export class UkiboriDom {
       svgRasterizationCount: this.svgPathCache.rasterizations,
       svgCacheSize: this.svgPathCache.size,
       lastRenderPhases: { ...this.lastRenderPhases },
+      geometryGeneration: this.geometryGeneration,
     };
   }
 
@@ -1423,6 +1498,7 @@ export class UkiboriDom {
     this.registry.clear();
     this.svgPathCache.clear();
     this.cpuPreviousScene = null;
+    this.geometryScene = null;
     this.lastBuffers = null;
     this.lastObjectId = null;
     this.overlay.dispose();
@@ -1441,6 +1517,7 @@ export class UkiboriDom {
     // Stale baked geometry is never acceptable here.
     this.registry.markAllDirty(true);
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.scheduleRender();
   };
 
@@ -1460,6 +1537,7 @@ export class UkiboriDom {
     // included) must re-measure once the fonts are available.
     this.registry.markAllDirty(true);
     this.sceneDirty = true;
+    this.geometryDirty = true;
     this.scheduleRender();
   };
 
@@ -1480,6 +1558,7 @@ function emptyRenderPhases(): DomRenderPhases {
     overlayMs: 0,
     totalMs: 0,
     skipped: false,
+    sceneReused: false,
   };
 }
 

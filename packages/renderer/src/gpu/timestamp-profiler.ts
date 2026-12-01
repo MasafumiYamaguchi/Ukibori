@@ -130,6 +130,14 @@ export interface GpuTimestampFrame {
    * failures. Repeated calls share the same operation and result.
    */
   resolve(): Promise<GpuTimestampFrameResult>;
+  /**
+   * Optional single-submission seam: encode the query resolve and the copy
+   * into the caller's (frame) encoder instead of a separate submission. The
+   * caller must submit that encoder BEFORE calling `resolve()`, which then
+   * only maps the readback. Returns false when nothing was encoded (the
+   * frame has no live resources); `resolve()` then behaves as usual.
+   */
+  encodeResolve?(encoder: GpuTimestampCommandEncoderLike): boolean;
   /** Release an unresolved frame. Safe to call repeatedly. */
   dispose(): void;
 }
@@ -275,6 +283,8 @@ class LiveTimestampFrame implements GpuTimestampFrame {
   private mapped = false;
   private released = false;
   private abortReason: string | null = null;
+  /** resolve + copy were encoded into a caller encoder (`encodeResolve`) */
+  private resolveEncoded = false;
 
   constructor(
     private readonly device: CapableTimestampDevice,
@@ -308,8 +318,48 @@ class LiveTimestampFrame implements GpuTimestampFrame {
       );
       return this.resultPromise;
     }
-    this.resultPromise = this.resolveInternal();
+    this.resultPromise = this.resolveEncoded ? this.mapReadback() : this.resolveInternal();
     return this.resultPromise;
+  }
+
+  encodeResolve(encoder: GpuTimestampCommandEncoderLike): boolean {
+    if (this.released || this.resultPromise !== null || this.resolveEncoded) return false;
+    const queryCount = this.stages.length * 2;
+    try {
+      this.readbackBuffer = this.device.createBuffer({
+        size: GPU_TIMESTAMP_BUFFER_SIZE,
+        usage: GPU_TIMESTAMP_USAGE_MAP_READ | GPU_TIMESTAMP_USAGE_COPY_DST,
+        label: "ukibori-frame-timestamp-readback",
+      });
+      encoder.resolveQuerySet(this.querySet, 0, queryCount, this.resolveBuffer, 0);
+      encoder.copyBufferToBuffer(this.resolveBuffer, 0, this.readbackBuffer, 0, queryCount * TIMESTAMP_BYTES);
+      this.resolveEncoded = true;
+      return true;
+    } catch (error) {
+      this.abortReason = `timestamp resolve encoding failed: ${errorMessage(error)}`;
+      this.releaseResources();
+      return false;
+    }
+  }
+
+  private async mapReadback(): Promise<GpuTimestampFrameResult> {
+    const queryBytes = this.stages.length * 2 * TIMESTAMP_BYTES;
+    try {
+      if (this.readbackBuffer === null) {
+        return failedResult(this.abortReason ?? "timestamp readback buffer is missing");
+      }
+      await this.readbackBuffer.mapAsync(GPU_MAP_MODE_READ, 0, queryBytes);
+      this.mapped = true;
+      if (this.abortReason !== null) {
+        return failedResult(this.abortReason);
+      }
+      const mapped = this.readbackBuffer.getMappedRange(0, queryBytes);
+      return decodeTimestamps(mapped, this.stages);
+    } catch (error) {
+      return failedResult(`timestamp readback failed: ${errorMessage(error)}`);
+    } finally {
+      this.releaseResources();
+    }
   }
 
   dispose(): void {

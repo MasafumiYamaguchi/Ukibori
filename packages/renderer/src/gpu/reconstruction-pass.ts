@@ -1,3 +1,5 @@
+import { BindGroupCache, endStage, stageEncoder } from "./frame-recorder";
+import type { GpuFrameRecorder } from "./frame-recorder";
 import {
   GPU_USAGE_COPY_DST,
   GPU_USAGE_COPY_SRC,
@@ -140,6 +142,8 @@ export interface ReconstructionPassInput {
   readonly region?: BandRegion;
   /** Optional real GPU timestamp-query writes for this compute pass. */
   readonly timestampWrites?: GpuTimestampWritesLike;
+  /** Frame recorder: encode into the frame's shared encoder (no per-pass submit). */
+  readonly recorder?: GpuFrameRecorder;
 }
 
 export interface ReconstructionOutputBinding {
@@ -255,6 +259,7 @@ export class ReconstructionPass {
   private lastDpr = 0;
   private lastProvenance: HeightPassProvenance | null = null;
   private cached: CachedReconstructionPipeline | null = null;
+  private readonly groupCache = new BindGroupCache();
 
   constructor(private readonly device: GpuComputeDeviceLike) {}
 
@@ -360,7 +365,7 @@ export class ReconstructionPass {
     const uniform = this.allocation("uniform");
 
     const cached = this.ensurePipeline();
-    const group = this.device.createBindGroup({
+    const group = this.groupCache.get(this.device, {
       label: "ukibori-reconstruction-pass",
       layout: cached.layout,
       entries: [
@@ -385,7 +390,7 @@ export class ReconstructionPass {
     if (chunks === null) {
       this.packUniform(width, h, options, yOffset, regionEnd, mode, rawVisibility.width, rawVisibility.height, upsampleRadius);
       this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-      const encoder = this.device.createCommandEncoder({ label: "ukibori-reconstruction-pass" });
+      const encoder = stageEncoder(this.device, input.recorder, "ukibori-reconstruction-pass");
       const pass = encoder.beginComputePass(
         input.timestampWrites === undefined
           ? undefined
@@ -395,8 +400,7 @@ export class ReconstructionPass {
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(dispatchCountX);
       pass.end();
-      this.device.queue.submit([encoder.finish()]);
-      submissions = 1;
+      submissions = endStage(this.device, input.recorder, encoder, false);
     } else {
       for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
         const chunk = chunks[chunkIndex];
@@ -413,7 +417,7 @@ export class ReconstructionPass {
           upsampleRadius,
         );
         this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-        const encoder = this.device.createCommandEncoder({ label: "ukibori-reconstruction-pass" });
+        const encoder = stageEncoder(this.device, input.recorder, "ukibori-reconstruction-pass");
         const pass = encoder.beginComputePass(
           chunkTimestampDescriptor(input.timestampWrites, chunkIndex === 0, chunkIndex === chunks.length - 1),
         );
@@ -421,8 +425,7 @@ export class ReconstructionPass {
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(chunk.workgroups);
         pass.end();
-        this.device.queue.submit([encoder.finish()]);
-        submissions += 1;
+        submissions += endStage(this.device, input.recorder, encoder, true);
       }
     }
 
@@ -487,6 +490,7 @@ export class ReconstructionPass {
     }
     this.allocations.clear();
     this.allocationSizes.clear();
+    this.groupCache.clear();
     this.newAllocations = 0;
     this.lastDispatch = null;
     this.lastOptions = null;

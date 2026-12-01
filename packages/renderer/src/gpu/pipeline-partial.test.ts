@@ -441,9 +441,16 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     // call submits the SMALLER band workgroup count, provable on the mock.
     // #53: normal/reconstruction/lighting submit the halo-expanded count.
     expect(stats.frame.dispatchCount).toBe(9);
-    const enc = device.encoders.slice(encodersBefore).slice(0, 5);
+    // one frame encoder records every stage in order: height (5 compose
+    // passes), normal (1), shadow (tile build + march), reconstruction (1),
+    // lighting (1)
+    const frameEncoders = device.encoders.slice(encodersBefore);
+    expect(frameEncoders).toHaveLength(1);
+    const frameDispatches = frameEncoders[0].log.filter((entry) => entry.startsWith("dispatch("));
+    const stageSlices = [[0, 5], [5, 6], [6, 8], [8, 9], [9, 10]] as const;
+    expect(frameDispatches).toHaveLength(10);
     const dispatchesOf = (index: number) =>
-      enc[index].log.filter((entry) => entry.startsWith("dispatch("));
+      frameDispatches.slice(stageSlices[index][0], stageSlices[index][1]);
     // height: 5 compose dispatches on the original band
     expect(dispatchesOf(0)).toHaveLength(5);
     for (const entry of dispatchesOf(0)) {

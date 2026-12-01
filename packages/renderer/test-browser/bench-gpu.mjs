@@ -1923,6 +1923,110 @@ async function suiteDynamicLight() {
 }
 
 // ---------------------------------------------------------------------------
+// phase 1: light-only frames, normal path vs the geometryGeneration fast path
+// ---------------------------------------------------------------------------
+
+/**
+ * Host cost of one light-only frame on the production-shaped scene, through
+ * the normal path (full encode + fingerprint + exact diff) and through the
+ * `geometryGeneration` frame-value fast path (header values only). Both
+ * pipelines render the SAME frames; the stage set is identical, so the
+ * difference is the host bookkeeping the fast path skips. Each frame waits
+ * for GPU completion so the measured host time never includes back-pressure.
+ */
+async function suiteFrameValues() {
+  const shadowOptions = { samples: 8, stepSize: 1, bias: 1, reconstruction: { enabled: true, radius: 4 } };
+  // (1) the production-shaped dynamic-light scene (small encoding), and
+  // (2) a mask-heavy scene whose ~2.4 MB f32 mask payload matches the size
+  //     of the demo's A rough (where encode/fingerprint/diff dominate).
+  const maskHeavy = () => {
+    const raw = maskHeavyScene({ width: 1120, height: 600, maskCount: 36, maskResolution: 128 });
+    return {
+      ...raw,
+      surfaces: raw.surfaces.map((surface) => surface.shape.kind !== "mask" ? surface : {
+        ...surface,
+        shape: { kind: "mask", mask: { ...surface.shape.mask, alpha: Float32Array.from(surface.shape.mask.alpha, (v) => v / 255) } },
+      }),
+    };
+  };
+  const workloads = [
+    ["production-demo", () => productionDemoDynamicLightScene({ width: 1536, height: 1440 })],
+    ["mask-heavy-f32", maskHeavy],
+  ];
+  for (const [workload, build] of workloads) {
+    const raw = build();
+    const sceneAt = (index) => {
+      const angle = index * 0.173;
+      return sceneFor(() => ({
+        ...raw,
+        light: { ...raw.light, direction: { x: Math.cos(angle) * 0.55, y: Math.sin(angle) * 0.55, z: 0.835 }, angularRadius: 0.15 },
+      }));
+    };
+    // pre-build the scenes: the measured cost is the pipeline's, not createScene's
+    const frames = Array.from({ length: WARMUP + SAMPLES + 1 }, (_, i) => sceneAt(i));
+    const summary = {};
+    for (const mode of ["normal", "frame-values"]) {
+      const { canvas, context, canvasFormat } = makeCanvas();
+      const pipeline = new api.GpuScenePipeline(device, context, canvasFormat);
+      try {
+        const input = (scene) => ({
+          scene, dpr: 1, shadowOptions,
+          ...(mode === "frame-values" ? { geometryGeneration: 1 } : {}),
+        });
+        pipeline.render(input(frames[0]));
+        await device.queue.onSubmittedWorkDone();
+        const samples = [];
+        for (let i = 1; i < frames.length; i++) {
+          const stats = pipeline.render(input(frames[i]));
+          await device.queue.onSubmittedWorkDone();
+          if (i > WARMUP) samples.push(stats);
+        }
+        const expectedSource = mode === "frame-values" ? "frame-values" : "retained";
+        for (const stats of samples) {
+          if (stats.sceneSource !== expectedSource) {
+            throw new Error(`frame-values bench: ${workload}/${mode} took ${stats.sceneSource}`);
+          }
+        }
+        const pick = (fn) => {
+          const values = samples.map(fn);
+          return { ...summarizeSeries(values), mean: values.reduce((a, b) => a + b, 0) / values.length };
+        };
+        const metrics = {
+          renderHostMs: pick((s) => s.hostPhases.totalMs),
+          encodeHostMs: pick((s) => s.hostPhases.encodeMs),
+          fingerprintHostMs: pick((s) => s.hostPhases.fingerprintMs),
+          classifyHostMs: pick((s) => s.hostPhases.classifyMs),
+          stagesHostMs: pick((s) => s.hostPhases.stagesMs),
+          uploadBytes: pick((s) => s.upload.bytesUploaded),
+          submissions: pick((s) => s.frame.submissions),
+          executed: samples[0].invalidation.executed.join(","),
+          sceneBytes: pipeline.getSnapshot().heightPass.provenance.sceneBytes.byteLength,
+        };
+        summary[mode] = metrics;
+        pushCase(
+          `frame-values/${workload}/${mode}`,
+          { suite: "frame-values", workload, mode, renderExtent: `${samples[0].renderWidth}x${samples[0].renderHeight}`, warmups: WARMUP, samples: SAMPLES },
+          metrics,
+        );
+      } finally {
+        pipeline.dispose();
+        canvas.remove();
+      }
+    }
+    const fmt = (m) => `median ${m.median.toFixed(3)} / mean ${m.mean.toFixed(3)} ms`;
+    notes.push(
+      `frame-values ${workload} (scene ${summary.normal.sceneBytes} bytes): render() host normal ${fmt(summary.normal.renderHostMs)} ` +
+        `[encode ${summary.normal.encodeHostMs.mean.toFixed(3)}, fingerprint ${summary.normal.fingerprintHostMs.mean.toFixed(3)}, ` +
+        `classify ${summary.normal.classifyHostMs.mean.toFixed(3)}, stages ${summary.normal.stagesHostMs.mean.toFixed(3)}] ` +
+        `vs fast path ${fmt(summary["frame-values"].renderHostMs)} ` +
+        `[encode ${summary["frame-values"].encodeHostMs.mean.toFixed(3)}, fingerprint ${summary["frame-values"].fingerprintHostMs.mean.toFixed(3)}, ` +
+        `classify ${summary["frame-values"].classifyHostMs.mean.toFixed(3)}, stages ${summary["frame-values"].stagesHostMs.mean.toFixed(3)}]; ` +
+        `upload ${summary.normal.uploadBytes.median} vs ${summary["frame-values"].uploadBytes.median} bytes`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // suite selection
 // ---------------------------------------------------------------------------
 
@@ -1940,6 +2044,7 @@ const SUITE_RUNNERS = {
   partial: suitePartial,
   retained: suiteRetained,
   "dynamic-light": suiteDynamicLight,
+  "frame-values": suiteFrameValues,
 };
 
 const SUITES = Object.keys(SUITE_RUNNERS);

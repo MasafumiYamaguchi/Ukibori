@@ -12,6 +12,7 @@ import {
 import { DEFAULT_LIGHT, normalizeLight } from "../core/light";
 import { INTENSITY_MAX } from "../core/shadow";
 import { sanitizeNumber } from "../core/math";
+import { useContentVersion } from "../core/data-version";
 import { detectCanvas2dSupport, prefersHighContrast } from "../env";
 import type { UkiboriMode, UkiboriProps, UkiboriQuality } from "../types";
 
@@ -94,9 +95,14 @@ export function Ukibori({
   schedule,
   children,
 }: UkiboriProps) {
-  // Canonical content key detects in-place material edits on a React render.
-  const materialTable = sanitizeMaterialTable(materials);
-  const materialsKey = JSON.stringify(materialTable);
+  // Content versions (structural comparison against a retained snapshot)
+  // detect in-place edits of these option objects on a React render without
+  // stringifying them every render.
+  const materialsVersion = useContentVersion(materials);
+  const shadowVersion = useContentVersion(shadow);
+  const compositingVersion = useContentVersion(compositing);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const materialTable = useMemo(() => sanitizeMaterialTable(materials), [materialsVersion]);
   const materialsWereControlled = useRef(false);
 
   // ---- CSS approximation environment (also used by the physical light) ----
@@ -154,6 +160,14 @@ export function Ukibori({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [environment?.intensity, environment?.diffuseIntensity, environment?.specularIntensity]);
   const safeExposure = sanitizeExposure(exposure);
+
+  // The default dpr provider keeps its identity while `quality` is unchanged,
+  // so an unrelated re-render never pushes a "new" provider to the layer.
+  const qualityDpr = useMemo(
+    () => () => (window.devicePixelRatio ?? 1) * QUALITY_DPR[quality],
+    [quality],
+  );
+  const dprSource = dpr ?? qualityDpr;
 
   // Callbacks are kept in refs so inline functions never churn the layer.
   const onErrorRef = useRef(onError);
@@ -274,7 +288,7 @@ export function Ukibori({
           compositing,
           basePlaneColor,
           lightPosition,
-          dpr: dpr ?? (() => (window.devicePixelRatio ?? 1) * QUALITY_DPR[quality]),
+          dpr: dprSource,
           schedule: scheduleRef.current,
           overlay: { stage: stage ?? stageRef.current ?? undefined },
           onError: reportError,
@@ -309,57 +323,84 @@ export function Ukibori({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backend, gpuProfiling, stage, highContrastEnabled, canvas2dAvailable, reportError, layerPolicy]);
 
-  // Ordinary value props (light/intensity/environment/exposure/shadow/
-  // margin/compositing/quality) are plain data and are serialized for a
-  // stable update key; `dpr` may be a FUNCTION and is keyed by IDENTITY so a
-  // changed provider function (even with identical source text) is always
-  // pushed to the layer.
-  const updateDataKey = [
-    cssEnv.key,
-    safeAngularRadius === undefined ? "" : String(safeAngularRadius),
-    // #45: the light color is part of the retained-update key — a change
-    // (including removal -> white) must reach the existing layer.
-    safeLightColor === undefined ? "" : JSON.stringify(safeLightColor),
-    envEnv.key,
-    safeExposure,
-    JSON.stringify(shadow),
-    JSON.stringify(compositing),
-    basePlaneColor ?? "",
-    lightPosition ? `${lightPosition.x},${lightPosition.y},${lightPosition.z}` : "",
-    margin ?? "",
-    quality,
-  ].join("|");
-
   // Retained physical updates: FULL replacement through the EXISTING layer's
   // setters. Removing a React prop resets the corresponding option to its
   // default (setShadow({}) / setMargin(undefined) / setCompositing({})), and
   // nothing is merged — stale fields never survive a later call. The layer
   // and every retained registration survive ordinary prop changes.
+  //
+  // One effect per setter, keyed by the sanitized value it pushes: a render
+  // that only moves the light calls `setLight` alone (plus
+  // `setLightPosition` when the position moved), so the layer keeps its
+  // retained scene geometry and the GPU pipeline patches only the frame
+  // values. Every effect also runs once when a new layer attaches.
+  // Object-valued props (shadow, compositing) are keyed by content version
+  // (in-place edits included); `dpr` may be a FUNCTION and is keyed by
+  // IDENTITY so a changed provider function (even with identical source
+  // text) is always pushed to the layer.
+  const lightColorSet = safeLightColor !== undefined;
   useEffect(() => {
-    if (layer === null) {
-      return;
-    }
-    const current: UkiboriDom = layer;
-    current.setLight(
+    if (layer === null) return;
+    layer.setLight(
       { x: cssEnv.light.x, y: cssEnv.light.y, z: cssEnv.light.z },
       cssEnv.intensity,
       safeAngularRadius,
       safeLightColor,
     );
-    current.setEnvironment({
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    layer,
+    cssEnv.light.x,
+    cssEnv.light.y,
+    cssEnv.light.z,
+    cssEnv.intensity,
+    safeAngularRadius,
+    lightColorSet,
+    safeLightColor?.r,
+    safeLightColor?.g,
+    safeLightColor?.b,
+  ]);
+  useEffect(() => {
+    if (layer === null) return;
+    layer.setEnvironment({
       intensity: envEnv.intensity,
       diffuseIntensity: envEnv.diffuseIntensity,
       specularIntensity: envEnv.specularIntensity,
     });
-    current.setExposure(safeExposure);
-    current.setShadow(shadow ?? {});
-    current.setMargin(margin);
-    current.setCompositing(compositing ?? {});
-    current.setBasePlaneColor(basePlaneColor);
-    current.setLightPosition(lightPosition);
-    current.setDpr(dpr ?? (() => (window.devicePixelRatio ?? 1) * QUALITY_DPR[quality]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layer, updateDataKey, dpr]);
+  }, [layer, envEnv.key]);
+  useEffect(() => {
+    if (layer === null) return;
+    layer.setExposure(safeExposure);
+  }, [layer, safeExposure]);
+  useEffect(() => {
+    if (layer === null) return;
+    layer.setShadow(shadow ?? {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layer, shadowVersion]);
+  useEffect(() => {
+    if (layer === null) return;
+    layer.setMargin(margin);
+  }, [layer, margin]);
+  useEffect(() => {
+    if (layer === null) return;
+    layer.setCompositing(compositing ?? {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layer, compositingVersion]);
+  useEffect(() => {
+    if (layer === null) return;
+    layer.setBasePlaneColor(basePlaneColor);
+  }, [layer, basePlaneColor]);
+  const lightPositionSet = lightPosition !== undefined && lightPosition !== null;
+  useEffect(() => {
+    if (layer === null) return;
+    layer.setLightPosition(lightPosition);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layer, lightPositionSet, lightPosition?.x, lightPosition?.y, lightPosition?.z]);
+  useEffect(() => {
+    if (layer === null) return;
+    layer.setDpr(dprSource);
+  }, [layer, dprSource]);
 
   useEffect(() => {
     if (layer === null) return;
@@ -368,8 +409,7 @@ export function Ukibori({
       layer.setMaterials(materialTable ?? {});
     }
     materialsWereControlled.current = materialTable !== undefined;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layer, materialsKey]);
+  }, [layer, materialTable]);
 
   const mode: UkiboriMode =
     backend === "css" || webgpuFailed

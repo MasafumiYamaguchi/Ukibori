@@ -60,12 +60,36 @@ import {
   RECONSTRUCTION_MODE_SOFT,
   RECONSTRUCTION_MODE_UPSAMPLE,
 } from "./reconstruction-pass-wgsl";
-import { computeFrameKey, reportInvalidations, ALL_STAGES } from "./dirty";
-import type { FrameKey, InvalidationReport, PipelineStage } from "./dirty";
+import {
+  ALL_STAGES,
+  classifyFrameValueChange,
+  computeFrameKey,
+  fingerprintSceneBody,
+  reportInvalidations,
+  reportInvalidationsForSceneReasons,
+} from "./dirty";
+import type { FrameKey, InvalidationReason, InvalidationReport, PipelineStage } from "./dirty";
+import { FRAME_VALUES_BYTE_LENGTH, FRAME_VALUES_OFFSET, writeFrameValues } from "./encode";
+import { HEADER_SIZE, sceneSectionLayout } from "./layout";
+import {
+  ENVIRONMENT_REGION,
+  EXPOSURE_REGION,
+  LIGHT_ANGULAR_RADIUS_REGION,
+  LIGHT_COLOR_REGION,
+  LIGHT_DIRECTION_REGION,
+  LIGHT_INTENSITY_REGION,
+  regionEqual,
+} from "./height-inputs";
+import type { SceneByteRegion } from "./height-inputs";
+import { revalidatePatchedScene, revokeValidatedScene, validateSceneOnce } from "./validate";
+import type { ValidatedSceneToken } from "./validate";
+import { FrameCommandRecorder } from "./frame-recorder";
+import { sanitizeBasePlane } from "../base-plane";
 import { GpuPipelineProfiler } from "./profiler";
 import type { CumulativeProfile, FrameProfile, ProfilerStageRecord } from "./profiler";
 import { GpuTimestampProfiler } from "./timestamp-profiler";
 import type {
+  GpuTimestampCommandEncoderLike,
   GpuTimestampDeviceLike,
   GpuTimestampFrame,
   GpuTimestampFrameResult,
@@ -121,6 +145,27 @@ import { parseHeader } from "./encode";
  * - composite/debug target changes -> presentation only.
  * - unknown ABI mutation / fingerprint collision with different bytes ->
  *   conservative full chain (a hash never authorizes a skip or a reuse).
+ *
+ * ## Phase 1: one submission, validate once, retained geometry-only results
+ *
+ * - Every executed stage of a frame is recorded into ONE command encoder
+ *   and submitted once (`FrameCommandRecorder`); the timestamp-query
+ *   resolve rides in the same command buffer. Limit-split chunk dispatches
+ *   still flush per chunk (queue-ordered uniform rewrites).
+ * - The frame's encoded scene is strictly validated once
+ *   (`validateSceneOnce`, or `revalidatePatchedScene` for the patched
+ *   frame-value/material bytes) and the token is handed to every stage.
+ * - When no geometry changed, the RETAINED encoded bytes object is kept and
+ *   only the changed header frame values / material values are copied into
+ *   it and uploaded (`SceneUploader.uploadRanges`); object-identity
+ *   provenance therefore never needs the cross-scene height-input re-check.
+ * - `input.geometryGeneration` (caller-guaranteed unchanged geometry) skips
+ *   the full encode, fingerprint and diff entirely (see `acquireScene`).
+ * - Geometry-only GPU results are retained across light-only frames: the
+ *   shadow caster tile bounds (per HeightPass provenance), the AO factor
+ *   (height generation), the emissive light term and the bloom horizontal
+ *   pass (`retainedResultKeys`). The lighting pass's debug diffuse/specular
+ *   fields are not written unless `debugLightingOutputs` is set.
  *
  * ## #32 conservative tile planning (partial recompute)
  *
@@ -227,6 +272,33 @@ export interface GpuScenePipelineInput {
    * inert unless explicitly passed and has no effect on any other call.
    */
   readonly debugForceFull?: boolean;
+  /**
+   * Caller-maintained GEOMETRY GENERATION (the frame-value fast path).
+   *
+   * Pass a number that the caller changes whenever anything other than the
+   * per-frame values may have changed: surfaces (count, order, position,
+   * size, elevation, shape, profile, flags, material refs), mask CONTENT
+   * (including in-place edits of a `MaskSource.alpha` array), the scene's
+   * material definitions, or the scene's logical width/height. When the
+   * value equals the generation of the last successful frame (and the DPR
+   * and logical extent are unchanged), the pipeline trusts that the scene's
+   * geometry, masks and materials are byte-identical to the retained
+   * encoding and skips `encodeScene`, the scene fingerprint, the exact
+   * scene diff, the full validation and the scene upload: it re-encodes
+   * ONLY the header frame values (light direction / intensity / color /
+   * angular radius, exposure, environment) from `scene`, classifies them
+   * byte for byte and uploads just the changed header bytes. The resulting
+   * invalidation reasons, executed stages and pixels are identical to the
+   * normal path. Any mismatch (a different generation, DPR or extent, a
+   * failed previous frame, or omitting the field) takes the normal path.
+   */
+  readonly geometryGeneration?: number;
+  /**
+   * Test/oracle seam: also write the lighting pass's #28 DEBUG fields
+   * (`diffuse` / `specular` in the lighting snapshot). Off by default —
+   * production frames only consume the packed color.
+   */
+  readonly debugLightingOutputs?: boolean;
 }
 
 /**
@@ -255,6 +327,14 @@ export interface GpuScenePipelineFrameStats {
    * invalidation reasons list is never extended with a fake reason).
    */
   readonly executionForcedFull: boolean;
+  /**
+   * How this frame obtained its encoded scene: `"frame-values"` = the
+   * `geometryGeneration` fast path (header frame values only), `"retained"`
+   * = full encode whose geometry/material bytes matched the retained scene
+   * (only changed header/material bytes patched and uploaded), `"encoded"`
+   * = a fresh full encoding (first frame / geometry / viewport change).
+   */
+  readonly sceneSource: "frame-values" | "retained" | "encoded";
   /**
    * #32 deterministic partial/full planning report: tile size/count, dirty
    * tile/texel counts, ACTUAL height-stage candidate/culled surface counts
@@ -300,7 +380,7 @@ export interface GpuScenePipelineFrameStats {
 
 /** Host wall-clock ms of the pipeline's own bookkeeping around the stages. */
 export interface GpuScenePipelineHostPhases {
-  /** `encodeScene()`: scene -> canonical bytes */
+  /** `encodeScene()`: scene -> canonical bytes (frame-value path: header values only) */
   readonly encodeMs: number;
   /** `computeFrameKey()`: scene fingerprint + option keys */
   readonly fingerprintMs: number;
@@ -387,8 +467,30 @@ export class GpuScenePipeline {
   private readonly presentationPass: PresentationPass;
   private readonly effectsPass: EmissiveEffectsPass;
   private readonly finishPass: FinishPass;
-  /** The height field changed since the finishing pass last recomputed occlusion. */
-  private finishHeightStale = true;
+  /**
+   * Generations of the GPU-resident geometry results (bumped whenever the
+   * corresponding stage/upload re-runs). Every retained geometry-only GPU
+   * result (AO factor, emissive light term, bloom horizontal pass) records
+   * the generations it was computed from and is recomputed when they move;
+   * the shadow caster tile bounds use the equivalent HeightPass provenance
+   * token. See `retainedResultKeys`.
+   */
+  private heightGeneration = 0;
+  private normalGeneration = 0;
+  private materialGeneration = 0;
+  /** height generation the finishing pass's occlusion factor was computed from */
+  private finishFactorGeneration = -1;
+  /** one shared command encoder per frame, submitted once */
+  private readonly recorder: FrameCommandRecorder;
+  /** validation token of `lastEncoded` (validated once, revalidated on patch) */
+  private validatedScene: ValidatedSceneToken | null = null;
+  /** `fingerprintSceneBody` of `lastEncoded` (unchanged by header/material patches) */
+  private lastSceneBody: string | null = null;
+  /** caller geometry generation of the last successful frame */
+  private lastGeometryGeneration: number | undefined = undefined;
+  /** raw `input.dpr` of the last successful frame (fast-path guard) */
+  private lastInputDpr: number | null = null;
+  private readonly headerScratch = new Uint8Array(HEADER_SIZE);
   private effectsColor: ReturnType<typeof presentationColorBindingFromLightingPass> | null = null;
   private readonly profiler = new GpuPipelineProfiler();
   private readonly timestampProfiler: GpuTimestampProfiler;
@@ -448,6 +550,7 @@ export class GpuScenePipeline {
     this.presentationPass = new PresentationPass(this.device);
     this.effectsPass = new EmissiveEffectsPass(this.device);
     this.finishPass = new FinishPass(this.device);
+    this.recorder = new FrameCommandRecorder(this.device);
     this.timestampProfiler = new GpuTimestampProfiler(
       this.device as unknown as GpuTimestampDeviceLike,
     );
@@ -486,6 +589,19 @@ export class GpuScenePipeline {
       this.lastEncoded = null;
       this.lastFrame = null;
       this.effectsColor = null;
+      // Work recorded into the frame encoder was never submitted: drop it and
+      // forget every retained GPU result the failed frame may have claimed.
+      this.recorder.discard();
+      this.heightPass.discardRetained();
+      this.shadowPass.discardRetained();
+      this.finishPass.discardRetained();
+      this.effectsPass.discardRetained();
+      revokeValidatedScene(this.validatedScene);
+      this.validatedScene = null;
+      this.lastSceneBody = null;
+      this.lastGeometryGeneration = undefined;
+      this.lastInputDpr = null;
+      this.finishFactorGeneration = -1;
       throw error;
     }
   }
@@ -494,33 +610,22 @@ export class GpuScenePipeline {
     this.assertUsable();
     // Debug statistics only: host phase timestamps (no behavioral effect).
     const frameStart = performance.now();
-    const encoded = encodeScene(input.scene, input.dpr);
-    const encodedAt = performance.now();
-    let key = computeFrameKey(encoded, input);
-    const keyedAt = performance.now();
-    // The scheduler receives BOTH encoded byte buffers so the semantic
-    // scene classification runs on EXACT bytes, never the fingerprint alone.
-    let report = reportInvalidations(
-      key,
-      this.lastKey,
-      encoded.bytes,
-      this.lastEncoded?.bytes ?? null,
-      input.repaint === true,
-    );
-    // #32 hash-collision hardening: the stable scene fingerprint is only an
-    // ACCELERATOR for the skip/partial decisions; the exact bytes authorize
-    // them. A collision (fingerprint equal, bytes different) must never
-    // silently preserve wrong output, so it degrades to a conservative
-    // first-frame recompute.
-    if (
-      this.lastKey !== null &&
-      this.lastEncoded !== null &&
-      key.scene === this.lastKey.scene &&
-      !bytesEqual(this.lastEncoded.bytes, encoded.bytes)
-    ) {
-      this.lastKey = null;
-      key = computeFrameKey(encoded, input);
-      report = reportInvalidations(key, null, encoded.bytes, null, input.repaint === true);
+    const acquired = this.acquireScene(input);
+    const { encodedAt, keyedAt } = acquired;
+    const key = acquired.key;
+    let report = acquired.report;
+    // The frame's encoded scene: the fresh encoding on a geometry change,
+    // otherwise the RETAINED bytes object (its frame-value header fields /
+    // material values patched in place). Reusing the retained object keeps
+    // every object-identity provenance check (#24/#28 uploader bindings and
+    // HeightPass provenance) valid without re-validating height inputs.
+    const scene = acquired.scene;
+    const validated = acquired.validated;
+    const encoded = scene;
+    // A fresh encoding or a material-VALUE change re-uploads the material
+    // table: results derived from material values are stale.
+    if (acquired.source === "encoded" || report.reasons.includes("material-values")) {
+      this.materialGeneration += 1;
     }
 
     // #32 deterministic partial/full planning. The planner is pure host
@@ -588,26 +693,15 @@ export class GpuScenePipeline {
       plan.mode === "partial" && plan.band !== null
         ? { region: plan.band, candidates: plan.candidateIndices }
         : undefined;
-    // A content-identical encoding reuses the retained bytes object so the
-    // uploader bindings and the HeightPass provenance (both object-identity
-    // based, #24/#28) stay valid without re-uploading. This is exactly the
-    // case where the scheduler skips the upload stage; every dirty upload
-    // (first frame / viewport / scene) uses the fresh encoding below. The
-    // reuse is authorized by EXACT byte equality, never by the fingerprint
-    // alone (#32 collision hardening).
-    const scene =
-      this.lastEncoded !== null &&
-      this.lastKey !== null &&
-      key.scene === this.lastKey.scene &&
-      key.viewport === this.lastKey.viewport &&
-      bytesEqual(this.lastEncoded.bytes, encoded.bytes)
-        ? this.lastEncoded
-        : encoded;
-
     let upload: UploadStats;
     if (executed.has("upload")) {
       const t0 = performance.now();
-      upload = this.uploader.upload(scene);
+      // A fresh encoding (or the forced-full comparator) uploads every
+      // section; a retained scene uploads ONLY the patched byte ranges.
+      upload =
+        acquired.source === "encoded" || forceFull
+          ? this.uploader.upload(scene)
+          : this.uploader.uploadRanges(scene, acquired.patchedRanges);
       const hostMs = performance.now() - t0;
       records.push({
         stage: "upload",
@@ -627,12 +721,14 @@ export class GpuScenePipeline {
 
     let height: HeightPassDispatchStats;
     if (executed.has("height")) {
-      this.finishHeightStale = true;
+      this.heightGeneration += 1;
       const t0 = performance.now();
       height = this.heightPass.dispatch(scene, bindings, {
         ...heightOptions,
         forceMaskSdf: forceFull,
         timestampWrites: timestampFrame.getTimestampWrites("height"),
+        recorder: this.recorder,
+        validated,
       });
       const hostMs = performance.now() - t0;
       records.push({
@@ -714,8 +810,10 @@ export class GpuScenePipeline {
 
     let normal: NormalPassDispatchStats;
     if (executed.has("normal")) {
+      this.normalGeneration += 1;
       const t0 = performance.now();
       normal = this.normalPass.dispatch({
+        recorder: this.recorder,
         height: normalHeightBindingFromHeightPass(heightSnapshot),
         options: input.normalOptions,
         // #43: on a partial soft frame the normal field must be fresh across
@@ -749,6 +847,8 @@ export class GpuScenePipeline {
         options: input.shadowOptions,
         region,
         timestampWrites: timestampFrame.getTimestampWrites("shadow"),
+        recorder: this.recorder,
+        validated,
       });
       const hostMs = performance.now() - t0;
       records.push({
@@ -789,6 +889,7 @@ export class GpuScenePipeline {
         dpr: heightSnapshot.dpr,
         region: reconRegion,
         timestampWrites: timestampFrame.getTimestampWrites("reconstruction"),
+        recorder: this.recorder,
       });
       const hostMs = performance.now() - t0;
       records.push({
@@ -826,6 +927,9 @@ export class GpuScenePipeline {
         // the reconstructed visibility changed.
         region: lightingRegion,
         timestampWrites: timestampFrame.getTimestampWrites("lighting"),
+        debugOutputs: input.debugLightingOutputs === true,
+        recorder: this.recorder,
+        validated,
       });
       const hostMs = performance.now() - t0;
       records.push({
@@ -861,20 +965,25 @@ export class GpuScenePipeline {
       let finishAllocations = 0, finishDispatches = 0;
       if (composite.finish !== undefined) {
         // The presentation timing spans finishing, effects and presentation,
-        // so the first pass that runs carries its beginning timestamp.
+        // so the first pass that runs carries its beginning timestamp. The
+        // occlusion factor is retained until the height field changes (the
+        // height generation moved since it was computed).
         const finished = this.finishPass.dispatch(rawColor.buffer, normalHeightBindingFromHeightPass(heightSnapshot).buffer,
-          heightSnapshot.width, heightSnapshot.height, heightSnapshot.dpr, composite.finish, this.finishHeightStale, beginTimestamp);
+          heightSnapshot.width, heightSnapshot.height, heightSnapshot.dpr, composite.finish,
+          this.finishFactorGeneration !== this.heightGeneration, beginTimestamp, this.recorder);
         rawColor = { ...rawColor, buffer: finished.buffer, byteLength: finished.byteLength };
         finishAllocations = finished.newAllocations;
         finishDispatches = finished.dispatches;
-        if (composite.finish.aoIntensity > 0) this.finishHeightStale = false;
+        if (composite.finish.aoIntensity > 0) this.finishFactorGeneration = this.heightGeneration;
       }
       const visibility = reconstructionSnapshot !== null
         ? presentationVisibilityBindingFromReconstructionPass(reconstructionSnapshot)
         : presentationVisibilityBindingFromShadowPass(shadowSnapshot);
-      let effectsAllocations = 0;
+      let effectsAllocations = 0, effectsDispatches = 0;
       this.effectsColor = null;
       if (active) {
+        const keys = this.retainedResultKeys(heightSnapshot.width, heightSnapshot.height, heightSnapshot.dpr,
+          parsedFrameHeader.materialCount, parsedFrameHeader.exposure, effects, composite.basePlane);
         const result = this.effectsPass.dispatch([
           rawColor.buffer, presentationObjectIdBindingFromHeightPass(heightSnapshot).buffer,
           lightingMaterialIdBindingFromHeightPass(heightSnapshot).buffer,
@@ -882,9 +991,11 @@ export class GpuScenePipeline {
           lightingNormalBindingFromNormalPass(normalSnapshot).buffer, bindings.materials.buffer, visibility.buffer,
         ], heightSnapshot.width, heightSnapshot.height, parsedFrameHeader.materialCount,
         heightSnapshot.dpr, parsedFrameHeader.exposure, effects, composite.shadowColor, composite.shadowAlpha,
-        finishDispatches > 0 ? undefined : beginTimestamp, composite.basePlane);
+        finishDispatches > 0 ? undefined : beginTimestamp, composite.basePlane,
+        { lightTermKey: keys.lightTerm, bloomKey: keys.bloomHorizontal, recorder: this.recorder });
         this.effectsColor = { ...rawColor, buffer: result.buffer, byteLength: result.byteLength };
         effectsAllocations = result.newAllocations;
+        effectsDispatches = result.dispatches;
       }
       presentation = this.presentationPass.present({
         color: this.effectsColor ?? rawColor,
@@ -899,6 +1010,7 @@ export class GpuScenePipeline {
         options: input.compositeOptions,
         debug: input.debugReadback === true,
         timestampWrites: (active || finishDispatches > 0) && timestamps ? { querySet: timestamps.querySet, endOfPassWriteIndex: timestamps.endOfPassWriteIndex } : timestamps,
+        recorder: this.recorder,
       });
       const hostMs = performance.now() - t0;
       records.push({
@@ -906,12 +1018,34 @@ export class GpuScenePipeline {
         hostMs,
         newAllocations: presentation.newAllocations + effectsAllocations + finishAllocations,
         bytesUploaded: (active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 160 : 80) : 0) + (finishDispatches > 0 ? 32 : 0),
-        dispatches: (active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 3 : 1) : 0) + finishDispatches,
-        submissions: (active ? (effects.bloomIntensity > 0 && effects.bloomRadius > 0 ? 3 : 2) : 1) + finishDispatches,
+        dispatches: effectsDispatches + finishDispatches,
+        // recorded into the frame encoder; the frame's single submission is
+        // attributed to the last executed stage below
+        submissions: 0,
       });
       this.retained.presentation = presentation;
     } else {
       presentation = skippedPresentation(this.retained.presentation);
+    }
+
+    // ONE submission for the whole frame: every executed stage was recorded
+    // into the shared encoder (limit-split chunks flushed earlier, in queue
+    // order). The timestamp resolve/copy rides along in the same command
+    // buffer; its readback is mapped after the submit.
+    if (this.recorder.pending) {
+      const flushStart = performance.now();
+      // The real GPUCommandEncoder also carries the query-resolve/copy commands.
+      timestampFrame.encodeResolve?.(this.recorder.encoder() as unknown as GpuTimestampCommandEncoderLike);
+      const flushed = this.recorder.flush();
+      const flushMs = performance.now() - flushStart;
+      const last = records.length > 0 ? records[records.length - 1] : null;
+      if (last !== null) {
+        records[records.length - 1] = {
+          ...last,
+          hostMs: last.hostMs + flushMs,
+          submissions: last.submissions + flushed,
+        };
+      }
     }
 
     // Only a fully successful frame updates the retained frame and the
@@ -931,6 +1065,11 @@ export class GpuScenePipeline {
     };
     this.lastKey = key;
     this.lastEncoded = scene;
+    if (this.validatedScene !== validated) revokeValidatedScene(this.validatedScene);
+    this.validatedScene = validated;
+    this.lastSceneBody = acquired.sceneBody;
+    this.lastGeometryGeneration = input.geometryGeneration;
+    this.lastInputDpr = input.dpr;
     const stagesEnd = performance.now();
     const { frame, totals } = this.profiler.commitFrame(records, report.retained, presented);
     const gpuTiming = timestampFrame.resolve();
@@ -958,6 +1097,7 @@ export class GpuScenePipeline {
        * reason (the InvalidationReason union is production semantics).
        */
       executionForcedFull: forceFull,
+      sceneSource: acquired.source,
       upload,
       height,
       normal,
@@ -970,6 +1110,180 @@ export class GpuScenePipeline {
       totals,
       hostPhases,
       gpuTiming,
+    };
+  }
+
+  /**
+   * Obtain this frame's encoded scene, scheduling key and invalidation
+   * report. Three sources (`sceneSource` in the frame stats):
+   *
+   * - `"frame-values"` — the caller's `geometryGeneration` matches the last
+   *   successful frame (and the DPR / logical extent are unchanged): ONLY
+   *   the header frame values are re-encoded from `input.scene`
+   *   (`writeFrameValues`, the encoder's own routine), compared byte for byte
+   *   against the retained header (`classifyFrameValueChange`, the same
+   *   regions `classifySceneChange` uses) and patched into the retained
+   *   bytes. No `encodeScene`, no body fingerprint, no scene diff, no full
+   *   validation; the key reuses the retained body fingerprint.
+   * - `"retained"` — the normal path found no geometry/viewport change: the
+   *   retained bytes object is kept and only the changed frame-value header
+   *   bytes and material values are copied into it (so identity-based
+   *   provenance stays valid and only those bytes are uploaded).
+   * - `"encoded"` — first frame or a geometry/viewport change: the fresh
+   *   encoding is validated once and uploaded in full.
+   *
+   * Every path validates the bytes the stages consume exactly once per frame
+   * (`validateSceneOnce` for a fresh encoding, `revalidatePatchedScene` for
+   * the patched fields) and hands the token to the stages.
+   */
+  private acquireScene(input: GpuScenePipelineInput): {
+    readonly scene: EncodedScene;
+    readonly validated: ValidatedSceneToken;
+    readonly key: FrameKey;
+    readonly report: InvalidationReport;
+    readonly source: "frame-values" | "retained" | "encoded";
+    readonly patchedRanges: readonly SceneByteRegion[];
+    readonly sceneBody: string;
+    readonly encodedAt: number;
+    readonly keyedAt: number;
+  } {
+    const repaint = input.repaint === true;
+    const retained = this.lastEncoded;
+    const retainedKey = this.lastKey;
+    const token = this.validatedScene;
+    const body = this.lastSceneBody;
+
+    // -- frame-value fast path (caller-guaranteed unchanged geometry) ------
+    if (
+      input.geometryGeneration !== undefined &&
+      input.geometryGeneration === this.lastGeometryGeneration &&
+      retained !== null &&
+      retainedKey !== null &&
+      token !== null &&
+      token.bytes === retained.bytes &&
+      body !== null &&
+      this.lastInputDpr === input.dpr &&
+      input.scene.width === token.header.logicalWidth &&
+      input.scene.height === token.header.logicalHeight
+    ) {
+      const scratch = this.headerScratch;
+      scratch.set(retained.bytes.subarray(0, HEADER_SIZE));
+      writeFrameValues(new DataView(scratch.buffer, scratch.byteOffset, scratch.byteLength), input.scene);
+      const sceneReasons = classifyFrameValueChange(retained.bytes, scratch);
+      const encodedAt = performance.now();
+      let validated = token;
+      let patchedRanges: readonly SceneByteRegion[] = [];
+      if (sceneReasons.length > 0) {
+        const span = changedFrameValueSpan(retained.bytes, scratch);
+        retained.bytes.set(scratch.subarray(span.offset, span.offset + span.byteLength), span.offset);
+        validated = revalidatePatchedScene(token, false);
+        patchedRanges = [span];
+      }
+      const key = computeFrameKey(retained, input, body);
+      const keyedAt = performance.now();
+      const report = reportInvalidationsForSceneReasons(key, retainedKey, sceneReasons, repaint);
+      return {
+        scene: retained, validated, key, report, source: "frame-values",
+        patchedRanges, sceneBody: body, encodedAt, keyedAt,
+      };
+    }
+
+    // -- normal path: full encode + exact classification -------------------
+    const encoded = encodeScene(input.scene, input.dpr);
+    const encodedAt = performance.now();
+    const sceneBody = fingerprintSceneBody(encoded.bytes);
+    let key = computeFrameKey(encoded, input, sceneBody);
+    const keyedAt = performance.now();
+    // The scheduler receives BOTH encoded byte buffers so the semantic
+    // scene classification runs on EXACT bytes, never the fingerprint alone.
+    let report = reportInvalidations(key, retainedKey, encoded.bytes, retained?.bytes ?? null, repaint);
+    // #32 hash-collision hardening: the stable scene fingerprint is only an
+    // ACCELERATOR for the skip/partial decisions; the exact bytes authorize
+    // them. A collision (fingerprint equal, bytes different) must never
+    // silently preserve wrong output, so it degrades to a conservative
+    // first-frame recompute.
+    if (
+      retainedKey !== null &&
+      retained !== null &&
+      key.scene === retainedKey.scene &&
+      !bytesEqual(retained.bytes, encoded.bytes)
+    ) {
+      this.lastKey = null;
+      key = computeFrameKey(encoded, input, sceneBody);
+      report = reportInvalidations(key, null, encoded.bytes, null, repaint);
+    }
+    const geometryChanged = report.reasons.some(
+      (reason) => reason === "first-frame" || reason === "viewport" || reason === "scene",
+    );
+    if (geometryChanged || retained === null || token === null || token.bytes !== retained.bytes) {
+      const validated = validateSceneOnce(encoded.bytes);
+      return {
+        scene: encoded, validated, key, report, source: "encoded",
+        patchedRanges: [], sceneBody, encodedAt, keyedAt,
+      };
+    }
+    // No geometry/viewport change: the exact classification proved every
+    // geometry byte (header geometry, surfaces, masks, mask pixels, material
+    // flags) and the byte length identical, so the retained bytes differ at
+    // most in the header frame values and the material VALUES. Copy exactly
+    // those into the retained object.
+    const patchedRanges: SceneByteRegion[] = [];
+    const sceneReasons = new Set<InvalidationReason>(report.reasons);
+    if (
+      sceneReasons.has("light-direction") || sceneReasons.has("light-intensity") ||
+      sceneReasons.has("light-angular-radius") || sceneReasons.has("light-color") ||
+      sceneReasons.has("environment")
+    ) {
+      const span = changedFrameValueSpan(retained.bytes, encoded.bytes);
+      retained.bytes.set(encoded.bytes.subarray(span.offset, span.offset + span.byteLength), span.offset);
+      patchedRanges.push(span);
+    }
+    const materialsChanged = sceneReasons.has("material-values");
+    if (materialsChanged) {
+      const layout = sceneSectionLayout(token.header);
+      const range = { offset: layout.materialsOffset, byteLength: layout.materialsByteLength };
+      retained.bytes.set(encoded.bytes.subarray(range.offset, range.offset + range.byteLength), range.offset);
+      patchedRanges.push(range);
+    }
+    const validated = patchedRanges.length > 0 ? revalidatePatchedScene(token, materialsChanged) : token;
+    return {
+      scene: retained, validated, key, report, source: "retained",
+      patchedRanges, sceneBody, encodedAt, keyedAt,
+    };
+  }
+
+
+  /**
+   * Retention keys of the geometry-only GPU results of the presentation
+   * stage (see `EmissiveEffectsRetention`). Each key names every NON-buffer
+   * input of its kernel; buffer identities are compared by the pass.
+   *
+   * | result                  | recomputed when                                        |
+   * |-------------------------|--------------------------------------------------------|
+   * | emissive light term     | height / normal / material generation, extent, DPR,    |
+   * |                         | material count, quality, illumination radius,          |
+   * |                         | illumination on/off, base plane on/off                 |
+   * | bloom horizontal pass   | height / material generation, extent, DPR, material    |
+   * |                         | count, bloom radius, threshold, exposure               |
+   */
+  private retainedResultKeys(
+    width: number,
+    height: number,
+    dpr: number,
+    materialCount: number,
+    exposure: number,
+    effects: { readonly quality: number; readonly lightRadius: number; readonly lightIntensity: number; readonly bloomRadius: number; readonly threshold: number },
+    basePlane: Parameters<typeof sanitizeBasePlane>[0],
+  ): { readonly lightTerm: string; readonly bloomHorizontal: string } {
+    const extent = `${width}x${height}@${dpr}:m${materialCount}`;
+    return {
+      lightTerm:
+        `h${this.heightGeneration}:n${this.normalGeneration}:g${this.materialGeneration}:${extent}` +
+        `:q${effects.quality}:r${effects.lightRadius}:on${effects.lightIntensity > 0 ? 1 : 0}` +
+        `:p${sanitizeBasePlane(basePlane) ? 1 : 0}`,
+      bloomHorizontal:
+        `h${this.heightGeneration}:g${this.materialGeneration}:${extent}` +
+        `:r${effects.bloomRadius}:t${effects.threshold}:e${Math.min(65504, exposure)}`,
     };
   }
 
@@ -1300,4 +1614,36 @@ function skippedPresentation(retained: PresentationPassStats): PresentationPassS
     allocationCount: retained.allocationCount,
     totalAllocationBytes: retained.totalAllocationBytes,
   };
+}
+
+/** Header frame-value regions (fixed offsets, see `writeFrameValues`). */
+const FRAME_VALUE_REGIONS: readonly SceneByteRegion[] = [
+  LIGHT_DIRECTION_REGION,
+  LIGHT_INTENSITY_REGION,
+  EXPOSURE_REGION,
+  LIGHT_ANGULAR_RADIUS_REGION,
+  ENVIRONMENT_REGION,
+  LIGHT_COLOR_REGION,
+];
+
+/**
+ * The smallest single byte span covering every header frame-value region
+ * whose bytes differ between `prev` and `next` (both hold a full 128-byte
+ * header). One span = one `writeBuffer`; bytes between changed regions are
+ * equal (or the reserved zero word), so copying them is a no-op. Falls back
+ * to the whole frame-value region when nothing differs (never used then).
+ */
+function changedFrameValueSpan(prev: Uint8Array, next: Uint8Array): SceneByteRegion {
+  let start = Number.POSITIVE_INFINITY;
+  let end = 0;
+  for (const region of FRAME_VALUE_REGIONS) {
+    if (!regionEqual(prev, next, region)) {
+      start = Math.min(start, region.offset);
+      end = Math.max(end, region.offset + region.byteLength);
+    }
+  }
+  if (end === 0) {
+    return { offset: FRAME_VALUES_OFFSET, byteLength: FRAME_VALUES_BYTE_LENGTH };
+  }
+  return { offset: start, byteLength: end - start };
 }

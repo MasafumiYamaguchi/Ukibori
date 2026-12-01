@@ -17,8 +17,17 @@ import type {
   GpuTextureLike,
 } from "ukibori-renderer";
 import { UkiboriDom } from "./dom-layer";
-import type { DomGpuSource } from "./dom-layer";
+import type { DomGpuSource, UkiboriDomOptions } from "./dom-layer";
 import { OverlayCanvas } from "./overlay";
+import { buildScene } from "./scene-builder";
+
+// Phase 1: observe every buildScene call (the real implementation still runs)
+// so the frame-value tests can assert that a light-only frame never rebuilds
+// or re-validates the scene.
+vi.mock("./scene-builder", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./scene-builder")>();
+  return { ...actual, buildScene: vi.fn(actual.buildScene) };
+});
 
 // ---------------------------------------------------------------------------
 // Full structural WebGPU mock (the GpuScenePipeline harness pattern): the
@@ -418,16 +427,17 @@ describe("UkiboriDom — async WebGPU backend (auto/cpu/webgpu)", () => {
     expect(state.gpuFrame!.frame.renderWidth).toBe(288);
     expect(state.gpuFrame!.frame.renderHeight).toBe(172);
     expect(state.gpuFrame!.frame.upload.bytesUploaded).toBeGreaterThan(0);
-    expect(state.gpuFrame!.frame.frame.submissions).toBe(6);
+    expect(state.gpuFrame!.frame.frame.submissions).toBe(1);
     expect(state.gpuFrame!.hostRenderMs).toBeGreaterThanOrEqual(0);
     expect(state.renderSize).toEqual({ width: 288, height: 172 });
 
-    // The full #31/#53 chain ran: 6 queue submissions (height/normal/shadow/
-    // reconstruction/lighting/presentation —the #53 hard frame runs the
-    // ring-rule refinement stage), the canvas was configured for direct
+    // The full #31/#53 chain ran (height/normal/shadow/reconstruction/
+    // lighting/presentation —the #53 hard frame runs the ring-rule
+    // refinement stage) recorded into ONE command encoder and ONE queue
+    // submission (phase 1), the canvas was configured for direct
     // presentation, and the backing store matches the render extent.
-    expect(device.encoders).toHaveLength(6);
-    expect(device.submits).toHaveLength(6);
+    expect(device.encoders).toHaveLength(1);
+    expect(device.submits).toHaveLength(1);
     const context = [...stub.contexts.values()][0];
     expect(context.configured).toHaveLength(1);
     expect(context.configured[0].format).toBe("rgba8unorm");
@@ -727,3 +737,206 @@ it("advances gpuRenderSerial exactly once per real pipeline render (retained fra
     expect(layer.debugState().gpuRenderSerial).toBe(3);
     layer.dispose();
   });
+
+// ---------------------------------------------------------------------------
+// Phase 1: frame-value frames reuse the retained scene geometry
+// ---------------------------------------------------------------------------
+
+describe("UkiboriDom — geometry generation / frame-value frames (phase 1)", () => {
+  type PipelineInternals = { lastEncoded: { bytes: Uint8Array } | null };
+  const encodedBytes = (layer: UkiboriDom): Uint8Array =>
+    (layer as unknown as { gpuPipeline: PipelineInternals }).gpuPipeline.lastEncoded!.bytes.slice();
+  const buildSceneMock = vi.mocked(buildScene);
+
+  async function gpuLayer(options: UkiboriDomOptions = {}): Promise<{ layer: UkiboriDom; device: MockFullDevice }> {
+    const device = new MockFullDevice();
+    const layer = await UkiboriDom.create({
+      backend: "auto",
+      gpu: makeSeam(device),
+      schedule: (cb) => cb(),
+      observe: false,
+      ...options,
+    });
+    expect(layer.debugState().backend).toBe("webgpu");
+    return { layer, device };
+  }
+
+  /**
+   * Reference: a FRESH layer that renders the given end state through the
+   * ordinary path (full buildScene + encode). The GPU consumes only the
+   * encoded scene bytes plus the option objects, so equal bytes mean the
+   * reused-geometry frame drives exactly the same GPU work (same pixels).
+   */
+  async function referenceBytes(options: UkiboriDomOptions, register: (layer: UkiboriDom) => void): Promise<Uint8Array> {
+    const { layer } = await gpuLayer(options);
+    register(layer);
+    layer.render();
+    expect(layer.debugState().gpuFrame!.frame.sceneSource).toBe("encoded");
+    const bytes = encodedBytes(layer);
+    layer.dispose();
+    return bytes;
+  }
+
+  it("a light-only frame skips buildScene and takes the pipeline's frame-value path", async () => {
+    stubGetContext();
+    const { layer } = await gpuLayer();
+    layer.register(button, BUTTON_OPTIONS);
+    const first = layer.debugState();
+    expect(first.gpuFrame!.frame.sceneSource).toBe("encoded");
+    expect(first.lastRenderPhases.sceneReused).toBe(false);
+    const generation = first.geometryGeneration;
+    expect(generation).toBeGreaterThan(0);
+
+    buildSceneMock.mockClear();
+    const builds = first.sceneBuildSerial;
+    layer.setLight({ x: 0.3, y: -0.5, z: 0.8 }, 1.4, 0.02, { r: 1, g: 0.9, b: 0.8 });
+    let state = layer.debugState();
+    expect(buildSceneMock).not.toHaveBeenCalled();
+    expect(state.sceneBuildSerial).toBe(builds);
+    expect(state.geometryGeneration).toBe(generation);
+    expect(state.lastRenderPhases.sceneReused).toBe(true);
+    expect(state.gpuFrame!.frame.sceneSource).toBe("frame-values");
+    expect(state.gpuFrame!.frame.invalidation.reasons).toEqual(
+      expect.arrayContaining(["light-direction", "light-intensity", "light-angular-radius", "light-color"]),
+    );
+    // Only header frame values are uploaded, never the surfaces again.
+    expect(state.gpuFrame!.frame.upload.bytesUploaded).toBeLessThan(256);
+
+    // Every other frame value (and the non-scene options) stays on the path.
+    layer.setIntensity(0.7);
+    layer.setEnvironment({ intensity: 0.3, specularIntensity: 0.4 });
+    layer.setExposure(1.3);
+    layer.setShadow({ bias: 0.4 });
+    layer.setCompositing({ shadowAlpha: 0.5 });
+    layer.setLightPosition({ x: 40, y: 30, z: 200 });
+    state = layer.debugState();
+    expect(buildSceneMock).not.toHaveBeenCalled();
+    expect(state.geometryGeneration).toBe(generation);
+    expect(state.gpuFrame!.frame.sceneSource).toBe("frame-values");
+
+    // Same GPU input as a fresh layer that builds the same end state.
+    const reference = await referenceBytes(
+      {
+        light: { direction: { x: 0.3, y: -0.5, z: 0.8 }, intensity: 0.7, angularRadius: 0.02, color: { r: 1, g: 0.9, b: 0.8 } },
+        environment: { intensity: 0.3, specularIntensity: 0.4 },
+        exposure: 1.3,
+      },
+      (fresh) => fresh.register(button, BUTTON_OPTIONS),
+    );
+    expect(encodedBytes(layer)).toEqual(reference);
+    layer.dispose();
+  });
+
+  it("geometry, mask (in-place edit), material, dpr, margin and base-plane changes rebuild and advance the generation", async () => {
+    stubGetContext();
+    const mask = { width: 40, height: 11, alpha: new Float32Array(40 * 11).fill(1) };
+    const maskEl = document.createElement("span");
+    host.appendChild(maskEl);
+    stubRectFor(maskEl, { left: 120, top: 260, width: 80, height: 22 });
+    const maskOptions = { id: "glyph", shape: { kind: "mask" as const, mask }, elevation: 2, thickness: 3, material: "silicone" };
+    // A measurable stage for the base-plane (floor region) cases.
+    stubRectFor(host, { left: 0, top: 0, width: 600, height: 400 });
+    let stageWidth = 600;
+    Object.defineProperty(host, "clientWidth", { configurable: true, get: () => stageWidth });
+    Object.defineProperty(host, "clientHeight", { configurable: true, get: () => 400 });
+    const { layer } = await gpuLayer({ overlay: { stage: host } });
+    layer.register(button, BUTTON_OPTIONS);
+
+    let generation = layer.debugState().geometryGeneration;
+    const expectRebuilt = (label: string) => {
+      const state = layer.debugState();
+      expect(buildSceneMock, label).toHaveBeenCalledTimes(1);
+      expect(state.geometryGeneration, label).toBe(generation + 1);
+      expect(state.lastRenderPhases.sceneReused, label).toBe(false);
+      expect(state.gpuFrame!.frame.sceneSource, label).not.toBe("frame-values");
+      generation = state.geometryGeneration;
+      buildSceneMock.mockClear();
+    };
+    buildSceneMock.mockClear();
+
+    layer.register(maskEl, maskOptions);
+    expectRebuilt("register");
+
+    // In-place MaskSource edit announced through updateSurface (same object).
+    for (let i = 0; i < 40 * 4; i++) mask.alpha[i] = 0.25;
+    layer.updateSurface("glyph", { shape: { kind: "mask", mask } });
+    expectRebuilt("in-place mask edit");
+    const reference = await referenceBytes({}, (fresh) => {
+      fresh.register(button, BUTTON_OPTIONS);
+      fresh.register(maskEl, maskOptions);
+    });
+    expect(encodedBytes(layer)).toEqual(reference);
+    buildSceneMock.mockClear();
+
+    // A light-only frame right after still reuses the (new) geometry.
+    layer.setLight({ x: 0, y: 0.6, z: 0.8 });
+    expect(buildSceneMock).not.toHaveBeenCalled();
+    expect(layer.debugState().gpuFrame!.frame.sceneSource).toBe("frame-values");
+
+    // Measured geometry (layout) change.
+    stubRectFor(button, { left: 104, top: 200, width: 160, height: 44 });
+    layer.invalidate("primary");
+    layer.render();
+    expectRebuilt("rect change");
+
+    layer.updateSurface("primary", { elevation: 6 });
+    expectRebuilt("surface option");
+
+    layer.setMaterials({ silicone: { baseColor: { r: 0.5, g: 0.2, b: 0.2 }, roughness: 0.4, metallic: 0 } });
+    expectRebuilt("materials");
+
+    layer.setDpr(2);
+    expectRebuilt("dpr");
+
+    layer.setMargin(20);
+    expectRebuilt("margin");
+
+    // An emissive margin change moves the region without any geometry flag.
+    layer.setCompositing({ emissive: { bloom: { intensity: 0.5, radius: 40 } } });
+    expectRebuilt("region (emissive margin)");
+
+    layer.setBasePlaneColor("#c0c4c8");
+    expectRebuilt("base plane");
+    expect(layer.debugState().region).toEqual({ x: 0, y: 0, w: 600, h: 400 });
+
+    // The floor (stage padding box) resized: the region changes even though
+    // only the light was set.
+    stageWidth = 640;
+    layer.setLight({ x: 0.1, y: 0.6, z: 0.8 });
+    expectRebuilt("floor region");
+
+    layer.unregister("glyph");
+    expectRebuilt("unregister");
+    layer.dispose();
+  });
+
+  it("the CPU reference path keeps rebuilding the scene on light-only frames", async () => {
+    stubGetContext();
+    const layer = await UkiboriDom.create({ backend: "cpu", schedule: (cb) => cb(), observe: false });
+    layer.register(button, BUTTON_OPTIONS);
+    buildSceneMock.mockClear();
+    layer.setLight({ x: 0.3, y: -0.5, z: 0.8 });
+    expect(buildSceneMock).toHaveBeenCalledTimes(1);
+    expect(layer.debugState().lastRenderPhases.sceneReused).toBe(false);
+    layer.dispose();
+  });
+
+  it("a delegated-ink color change rebuilds (material derived from computed CSS)", async () => {
+    stubGetContext();
+    const span = document.createElement("span");
+    span.textContent = "PLAY";
+    span.style.color = "rgb(255, 0, 0)";
+    host.appendChild(span);
+    stubRectFor(span, { left: 120, top: 260, width: 80, height: 22 });
+    const mask = { width: 40, height: 11, alpha: new Float32Array(40 * 11).fill(1) };
+    const { layer } = await gpuLayer();
+    layer.register(span, { id: "ink", shape: { kind: "mask", mask }, elevation: 2, thickness: 1, material: "silicone", delegateTextInk: true });
+    const generation = layer.debugState().geometryGeneration;
+    buildSceneMock.mockClear();
+    span.style.color = "rgb(0, 0, 255)";
+    layer.setLight({ x: 0.2, y: 0.1, z: 1 });
+    expect(buildSceneMock).toHaveBeenCalledTimes(1);
+    expect(layer.debugState().geometryGeneration).toBe(generation + 1);
+    layer.dispose();
+  });
+});

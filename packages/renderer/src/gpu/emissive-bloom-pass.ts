@@ -1,5 +1,7 @@
 import type { GpuComputeDeviceLike, GpuComputePipelineLike, GpuBindGroupLayoutLike } from './height-pass';
 import type { GpuBufferLike } from './uploader';
+import { BindGroupCache, endStage, stageEncoder } from './frame-recorder';
+import type { GpuFrameRecorder } from './frame-recorder';
 const SHARED = /* wgsl */ `
 struct Params { width:u32, height:u32, quality:u32, materialCount:u32,
  dpr:f32, exposure:f32, lightIntensity:f32, lightRadius:f32,
@@ -56,7 +58,14 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
  output[g]=bytes.r|(bytes.g<<8u)|(bytes.b<<16u)|(bytes.a<<24u);
 }
 `;
-/** Full-resolution separable Gaussian: no sparse-grid bands around silhouettes. */
+/**
+ * Full-resolution separable Gaussian: no sparse-grid bands around
+ * silhouettes. The horizontal pass reads only the material ids, the
+ * emission table and the params it uses (extent, DPR, radius, threshold,
+ * exposure, material count), so its result is retained while the caller's
+ * `horizontalKey` and the bound buffers are unchanged; the vertical pass
+ * (which composites over the per-frame color) always runs.
+ */
 export class EmissiveBloomPass {
   private horizontal: GpuBufferLike | null = null;
   private output: GpuBufferLike | null = null;
@@ -64,9 +73,11 @@ export class EmissiveBloomPass {
   private pipelines: Array<{
     pipeline: GpuComputePipelineLike;
     layout: GpuBindGroupLayoutLike;
+    groups: BindGroupCache;
   }> = [];
+  private horizontalSource: { key: string; materialIds: GpuBufferLike; materials: GpuBufferLike; target: GpuBufferLike } | null = null;
   constructor(private readonly device: GpuComputeDeviceLike) { }
-  dispatch(inputs: readonly GpuBufferLike[], width: number, height: number, params: Uint8Array) {
+  dispatch(inputs: readonly GpuBufferLike[], width: number, height: number, params: Uint8Array, horizontalKey?: string, recorder?: GpuFrameRecorder) {
     const bytes = width * height * 4;
     if (bytes * 4 > this.device.limits.maxStorageBufferBindingSize || bytes * 4 > (this.device.limits.maxBufferSize ?? Infinity))
       throw new RangeError('bloom intermediate exceeds device limits');
@@ -76,6 +87,7 @@ export class EmissiveBloomPass {
       this.output?.destroy();
       this.horizontal = this.device.createBuffer({ size: bytes * 4, usage: 128 });
       this.output = this.device.createBuffer({ size: bytes, usage: 140 });
+      this.horizontalSource = null;
       newAllocations += 2;
     }
     if (!this.params) {
@@ -88,21 +100,33 @@ export class EmissiveBloomPass {
         const outputBinding = index === 0 ? 2 : 4;
         const layout = this.device.createBindGroupLayout({ entries: Array.from({ length: outputBinding + 2 }, (_, binding) => ({ binding, visibility: 4, buffer: { type: binding > outputBinding ? 'uniform' as const : binding === outputBinding ? 'storage' as const : 'read-only-storage' as const } })) });
         const pipeline = this.device.createComputePipeline({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module: this.device.createShaderModule({ code }), entryPoint: 'main' } });
-        return { pipeline, layout };
+        return { pipeline, layout, groups: new BindGroupCache() };
       });
+    const retained = this.horizontalSource;
+    const runHorizontal = horizontalKey === undefined || retained === null || retained.key !== horizontalKey ||
+      retained.materialIds !== inputs[2] || retained.materials !== inputs[5] || retained.target !== this.horizontal;
+    if (runHorizontal) this.horizontalSource = null;
     const stages = [[inputs[2], inputs[5], this.horizontal, this.params], [this.horizontal, inputs[0], inputs[1], inputs[6], this.output!, this.params]];
-    const encoder = this.device.createCommandEncoder();
+    const encoder = stageEncoder(this.device, recorder, 'ukibori-emissive-bloom');
+    let dispatches = 0;
     stages.forEach((buffers, i) => {
-      const { pipeline, layout } = this.pipelines[i];
-      const group = this.device.createBindGroup({ layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) });
+      if (i === 0 && !runHorizontal) return;
+      const { pipeline, layout, groups } = this.pipelines[i];
+      const group = groups.get(this.device, { layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) });
       const pass = encoder.beginComputePass();
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
       pass.end();
+      dispatches++;
     });
-    this.device.queue.submit([encoder.finish()]);
-    return { buffer: this.output!, newAllocations, byteLength: bytes };
+    const submissions = endStage(this.device, recorder, encoder, false);
+    if (runHorizontal && horizontalKey !== undefined) {
+      this.horizontalSource = { key: horizontalKey, materialIds: inputs[2], materials: inputs[5], target: this.horizontal };
+    }
+    return { buffer: this.output!, newAllocations, byteLength: bytes, dispatches, submissions, horizontalRecomputed: runHorizontal };
   }
-  dispose() { this.horizontal?.destroy(); this.output?.destroy(); this.params?.destroy(); this.horizontal = this.output = this.params = null; this.pipelines = []; }
+  /** Forget the retained horizontal pass (the next dispatch recomputes it). */
+  discardRetained(): void { this.horizontalSource = null; }
+  dispose() { this.horizontal?.destroy(); this.output?.destroy(); this.params?.destroy(); this.horizontal = this.output = this.params = null; this.pipelines = []; this.horizontalSource = null; }
 }

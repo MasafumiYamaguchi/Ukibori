@@ -19,7 +19,10 @@ import { equalByteRanges } from "./byte-equality";
 import type { BandRegion } from "./tiles";
 import { assertBandRegion, planDispatchChunks } from "./tiles";
 import type { GpuTimestampQuerySetLike, GpuTimestampWritesLike } from "./timestamp-profiler";
-import { validateEncodedScene } from "./validate";
+import { validatedHeaderFor } from "./validate";
+import type { ValidatedSceneToken } from "./validate";
+import { endStage, stageEncoder } from "./frame-recorder";
+import type { GpuFrameRecorder } from "./frame-recorder";
 import {
   COMPOSE_CASTER_HEIGHT_WGSL,
   COMPOSE_COVERAGE_WGSL,
@@ -538,13 +541,14 @@ export class HeightPass {
        * pipeline's stage-level profiling is untouched.
        */
       readonly substageTimestamps?: HeightPassSubstageTimestamps;
+      /** Frame recorder: encode into the frame's shared encoder (no per-pass submit). */
+      readonly recorder?: GpuFrameRecorder;
+      /** Already-validated scene token (`validateSceneOnce`); else validated here. */
+      readonly validated?: ValidatedSceneToken;
     },
   ): HeightPassDispatchStats {
-    const validation = validateEncodedScene(scene.bytes);
-    if (!validation.ok || validation.header === undefined) {
-      throw new Error(`invalid encoded scene: ${validation.errors.join("; ")}`);
-    }
-    const header = validation.header;
+    const header = validatedHeaderFor(scene.bytes, options?.validated);
+    const recorder = options?.recorder;
     if (bindings.provenance !== scene.bytes) {
       throw new Error(
         "bindings provenance does not match the dispatched scene: " +
@@ -643,7 +647,7 @@ export class HeightPass {
     if (composeChunks === null) {
       // Historical frame: the SDF passes and all five compose passes share
       // exactly one encoder and one queue submission.
-      const encoder = this.device.createCommandEncoder({ label: "ukibori-height-pass" });
+      const encoder = stageEncoder(this.device, recorder, "ukibori-height-pass");
       if (runMaskSdf) {
         encodeMaskSdf(encoder, cached.sdfPipelines, sceneGroup, sdfGroup, sdfWorkgroups, substage, options?.timestampWrites);
         maskSdfPasses = 1;
@@ -669,8 +673,7 @@ export class HeightPass {
         pass.dispatchWorkgroups(composeWorkgroups);
         pass.end();
       }
-      this.device.queue.submit([encoder.finish()]);
-      submissions = 1;
+      submissions = endStage(this.device, recorder, encoder, false);
     } else {
       // Limit-split frame: the SDF stage runs ONCE in full (its own
       // submission; it ignores yOffset/regionEnd), then each row chunk
@@ -687,11 +690,10 @@ export class HeightPass {
       // first compose pass) and the end query on the last compose pass of
       // the LAST chunk.
       if (runMaskSdf) {
-        const encoder = this.device.createCommandEncoder({ label: "ukibori-height-pass" });
+        const encoder = stageEncoder(this.device, recorder, "ukibori-height-pass");
         encodeMaskSdf(encoder, cached.sdfPipelines, sceneGroup, sdfGroup, sdfWorkgroups, substage, options?.timestampWrites);
-        this.device.queue.submit([encoder.finish()]);
+        submissions += endStage(this.device, recorder, encoder, true);
         maskSdfPasses = 1;
-        submissions += 1;
       }
       for (let chunkIndex = 0; chunkIndex < composeChunks.length; chunkIndex++) {
         const chunk = composeChunks[chunkIndex];
@@ -699,7 +701,7 @@ export class HeightPass {
         const chunkYOffset = chunk.y0 * header.renderWidth;
         this.packUniform(totalMaskCells, chunkYOffset, chunkYOffset + chunk.texels);
         this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-        const encoder = this.device.createCommandEncoder({ label: "ukibori-height-pass" });
+        const encoder = stageEncoder(this.device, recorder, "ukibori-height-pass");
         for (let i = 0; i < COMPOSE_PASSES.length; i++) {
           const pass = encoder.beginComputePass(
             substage !== undefined
@@ -721,8 +723,7 @@ export class HeightPass {
           pass.dispatchWorkgroups(chunk.workgroups);
           pass.end();
         }
-        this.device.queue.submit([encoder.finish()]);
-        submissions += 1;
+        submissions += endStage(this.device, recorder, encoder, true);
       }
     }
 
@@ -765,6 +766,15 @@ export class HeightPass {
     };
     this.newAllocations = 0;
     return stats;
+  }
+
+  /**
+   * Forget the retained mask SDF workspace so the next dispatch regenerates
+   * it (called by the pipeline when a frame failed before its recorded work
+   * was submitted).
+   */
+  discardRetained(): void {
+    this.retainedMasks = null;
   }
 
   /** Stable read-only snapshot; throws before the first successful dispatch. */

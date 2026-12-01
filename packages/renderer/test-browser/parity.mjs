@@ -50,6 +50,8 @@ import { runDynamicMaterialParity } from "./dynamic-material-parity.mjs";
 import { runBasePlaneParity } from "./base-plane-parity.mjs";
 import { runLargeMaskSdfParity } from "./large-mask-sdf-parity.mjs";
 import { runTileSkipShadowParity } from "./tile-skip-shadow-parity.mjs";
+import { runFrameValuesParity } from "./frame-values-parity.mjs";
+import { runEmissiveEffectsParity } from "./emissive-effects-parity.mjs";
 import { createOracle } from "./oracle.mjs";
 
 const RESULT_EL = document.getElementById("result");
@@ -799,6 +801,8 @@ async function runFixture(device, fixture) {
           ? api.lightingVisibilityBindingFromReconstructionPass(reconstructionSnapshotForLighting)
           : api.lightingVisibilityBindingFromShadowPass(shadowSnapshot),
         options: fixture.lightingOptions,
+        // the #28 debug fields are compared against the oracle below
+        debugOutputs: true,
       });
       const lightingSnapshot = lightingPass.getSnapshot();
       const [diffuseGpu, specularGpu, colorBytes] = await Promise.all([
@@ -1125,6 +1129,8 @@ async function runBenchmark(device) {
       normal: api.lightingNormalBindingFromNormalPass(normalSnapshot),
       visibility: api.lightingVisibilityBindingFromShadowPass(shadowSnapshot),
       options,
+      // the verification below compares the #28 debug fields too
+      debugOutputs: true,
     });
     await device.queue.onSubmittedWorkDone();
   };
@@ -3945,6 +3951,13 @@ async function main() {
     detail.push(`large-mask SDF parity: ${JSON.stringify(summaryData.largeMaskSdf)}`);
     summaryData.tileSkipShadow = await runTileSkipShadowParity(api, device);
     detail.push(`tile-skip shadow parity: ${JSON.stringify(summaryData.tileSkipShadow)}`);
+    summaryData.frameValues = await runFrameValuesParity(api, device);
+    detail.push(`frame-value fast path / retained results parity: ${JSON.stringify(summaryData.frameValues)}`);
+    // the emissive effects kernels (split light term / apply, retained bloom
+    // horizontal pass) against the CPU oracle; also run by the optional
+    // native Dawn runner (test:emissive:webgpu)
+    summaryData.emissiveEffects = await runEmissiveEffectsParity(api, device);
+    detail.push(`emissive effects parity: ${JSON.stringify(summaryData.emissiveEffects)}`);
     summaryData.retainedMasks = await runRetainedMaskParity(api, device);
     summaryData.dynamicMaterial = await runDynamicMaterialParity(api, device);
     detail.push(`#75 base-plane parity: ${JSON.stringify(await runBasePlaneParity(api, device))}`);

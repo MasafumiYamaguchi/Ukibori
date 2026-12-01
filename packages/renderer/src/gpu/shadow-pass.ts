@@ -16,7 +16,10 @@ import type { GpuBufferLike, SceneBindings } from "./uploader";
 import type { BandRegion } from "./tiles";
 import { assertBandRegion, planDispatchChunks } from "./tiles";
 import type { GpuTimestampWritesLike } from "./timestamp-profiler";
-import { validateEncodedScene } from "./validate";
+import { validatedHeaderFor } from "./validate";
+import type { ValidatedSceneToken } from "./validate";
+import { BindGroupCache, endStage, stageEncoder } from "./frame-recorder";
+import type { GpuFrameRecorder } from "./frame-recorder";
 import { heightInputsMatchScene } from "./height-inputs";
 import {
   COMPUTE_STAGE_VISIBILITY,
@@ -269,6 +272,16 @@ export interface ShadowPassInput {
   readonly region?: BandRegion;
   /** Optional real GPU timestamp-query writes for this compute pass. */
   readonly timestampWrites?: GpuTimestampWritesLike;
+  /**
+   * Frame recorder: encode into the frame's shared command encoder instead
+   * of submitting a per-pass encoder (`GpuScenePipeline` single submission).
+   */
+  readonly recorder?: GpuFrameRecorder;
+  /**
+   * Proof that `scene.bytes` was already strictly validated this frame
+   * (`validateSceneOnce`); an absent/untrusted token re-validates here.
+   */
+  readonly validated?: ValidatedSceneToken;
 }
 
 /** Stable read-only output binding for later lighting/presentation. */
@@ -345,9 +358,16 @@ export interface ShadowPassDispatchStats {
   /**
    * queue.submit calls performed by this dispatch: 1 on the historical
    * single-submission path, more when the band was limit-split into
-   * sequential row chunks (`planDispatchChunks`).
+   * sequential row chunks (`planDispatchChunks`). 0 when the work was
+   * recorded into a frame recorder (the pipeline submits the frame once).
    */
   readonly submissions: number;
+  /**
+   * Caster tile-bound builds encoded by this dispatch: 1 when the bounds
+   * were (re)built from the caster-height field, 0 when the retained bounds
+   * were reused (same height field). Absent on skipped-stage reports.
+   */
+  readonly tileBoundBuilds?: number;
 }
 
 /**
@@ -462,6 +482,24 @@ export class ShadowPass {
   private lastDpr = 0;
   private lastProvenance: HeightPassProvenance | null = null;
   private cached: CachedShadowPipeline | null = null;
+  private readonly marchGroup = new BindGroupCache();
+  private readonly tileGroupCache = new BindGroupCache();
+  /**
+   * The caster tile-max bounds depend ONLY on the caster-height field (and
+   * its extent): they are rebuilt when the HeightPass provenance token (one
+   * per height dispatch, so a new token == a new height field), the caster
+   * buffer or the bounds allocation changed, and retained otherwise (light,
+   * option and angular-radius changes never touch them).
+   */
+  private tileMaxSource: {
+    readonly provenance: HeightPassProvenance;
+    readonly casterHeight: GpuBufferLike;
+    readonly tileMax: GpuBufferLike;
+    readonly width: number;
+    readonly height: number;
+  } | null = null;
+  /** tile-bound builds performed by the last dispatch (0 when retained) */
+  private lastTileBuilds = 0;
 
   constructor(private readonly device: GpuComputeDeviceLike) {}
 
@@ -475,11 +513,7 @@ export class ShadowPass {
    */
   dispatch(input: ShadowPassInput): ShadowPassDispatchStats {
     const scene = input.scene;
-    const validation = validateEncodedScene(scene.bytes);
-    if (!validation.ok || validation.header === undefined) {
-      throw new Error(`invalid encoded scene: ${validation.errors.join("; ")}`);
-    }
-    const header = validation.header;
+    const header = validatedHeaderFor(scene.bytes, input.validated);
     if (input.bindings.provenance !== scene.bytes) {
       throw new Error(
         "bindings provenance does not match the dispatched scene: " +
@@ -494,7 +528,7 @@ export class ShadowPass {
     this.assertSurfacesSection(header.surfaceCount, input.bindings);
     this.assertExtent(header, scene.bytes, input);
 
-    const parsed = parseHeader(scene.bytes);
+    const parsed = header;
     const texelCount = header.renderWidth * header.renderHeight;
     const sceneDiagonal = Math.hypot(header.renderWidth / header.dpr, header.renderHeight / header.dpr);
     const lightXYLength = Math.hypot(parsed.lightDirection.x, parsed.lightDirection.y);
@@ -582,7 +616,7 @@ export class ShadowPass {
     const tileMax = this.allocation("casterTileMax");
 
     const cached = this.ensurePipeline();
-    const group = this.device.createBindGroup({
+    const group = this.marchGroup.get(this.device, {
       label: "ukibori-shadow-pass",
       layout: cached.layout,
       entries: [
@@ -619,7 +653,7 @@ export class ShadowPass {
         },
       ],
     });
-    const tileGroup = this.device.createBindGroup({
+    const tileGroup = this.tileGroupCache.get(this.device, {
       label: "ukibori-shadow-tile-max",
       layout: cached.tileLayout,
       entries: [
@@ -640,7 +674,19 @@ export class ShadowPass {
     // The build reads only width/height from the uniform, which every chunk
     // packs identically. A compute pass makes each dispatch its own usage
     // scope, so the march dispatch that follows observes the build's writes.
+    const retainedTiles = this.tileMaxSource;
+    const buildTiles =
+      retainedTiles === null ||
+      retainedTiles.provenance !== input.casterHeight.provenance ||
+      retainedTiles.casterHeight !== input.casterHeight.buffer ||
+      retainedTiles.tileMax !== tileMax ||
+      retainedTiles.width !== header.renderWidth ||
+      retainedTiles.height !== header.renderHeight;
+    // A failed encode/submit must never leave bounds that were not rebuilt
+    // marked as current.
+    if (buildTiles) this.tileMaxSource = null;
     const encodeTileBuild = (pass: GpuComputePassEncoderLike): void => {
+      if (!buildTiles) return;
       pass.setPipeline(cached.tilePipeline);
       pass.setBindGroup(0, tileGroup);
       pass.dispatchWorkgroups(tileWorkgroups);
@@ -661,7 +707,7 @@ export class ShadowPass {
       // Historical frame: one params write + one encoder + one submission.
       this.packUniform(header, parsed, options, stepCount, caster, yOffset, regionEnd, angularRadius, sampleCount, sampleDirVariants, decimation, outWidth);
       this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-      const encoder = this.device.createCommandEncoder({ label: "ukibori-shadow-pass" });
+      const encoder = stageEncoder(this.device, input.recorder, "ukibori-shadow-pass");
       const pass = encoder.beginComputePass(
         input.timestampWrites === undefined
           ? undefined
@@ -672,8 +718,7 @@ export class ShadowPass {
       pass.setBindGroup(0, group);
       pass.dispatchWorkgroups(dispatchCountX);
       pass.end();
-      this.device.queue.submit([encoder.finish()]);
-      submissions = 1;
+      submissions = endStage(this.device, input.recorder, encoder, false);
     } else {
       // Limit-split frame: queue operations execute in issue order, so each
       // chunk's params write lands after the previous submission and before
@@ -701,7 +746,7 @@ export class ShadowPass {
           outWidth,
         );
         this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-        const encoder = this.device.createCommandEncoder({ label: "ukibori-shadow-pass" });
+        const encoder = stageEncoder(this.device, input.recorder, "ukibori-shadow-pass");
         const pass = encoder.beginComputePass(
           chunkTimestampDescriptor(input.timestampWrites, chunkIndex === 0, chunkIndex === chunks.length - 1),
         );
@@ -713,10 +758,19 @@ export class ShadowPass {
         pass.setBindGroup(0, group);
         pass.dispatchWorkgroups(chunk.workgroups);
         pass.end();
-        this.device.queue.submit([encoder.finish()]);
-        submissions += 1;
+        submissions += endStage(this.device, input.recorder, encoder, true);
       }
     }
+    if (buildTiles) {
+      this.tileMaxSource = {
+        provenance: input.casterHeight.provenance,
+        casterHeight: input.casterHeight.buffer,
+        tileMax,
+        width: header.renderWidth,
+        height: header.renderHeight,
+      };
+    }
+    this.lastTileBuilds = buildTiles ? 1 : 0;
 
     this.lastDispatch = {
       renderWidth: header.renderWidth,
@@ -747,9 +801,19 @@ export class ShadowPass {
       // partial band.
       workgroupCountX: dispatchCountX,
       submissions,
+      tileBoundBuilds: this.lastTileBuilds,
     };
     this.newAllocations = 0;
     return stats;
+  }
+
+  /**
+   * Forget the retained caster tile bounds so the next dispatch rebuilds
+   * them (called by the pipeline when a frame failed before its recorded
+   * work was submitted).
+   */
+  discardRetained(): void {
+    this.tileMaxSource = null;
   }
 
   /** Stable read-only snapshot; throws before the first successful dispatch. */
@@ -786,6 +850,9 @@ export class ShadowPass {
     }
     this.allocations.clear();
     this.allocationSizes.clear();
+    this.marchGroup.clear();
+    this.tileGroupCache.clear();
+    this.tileMaxSource = null;
     this.newAllocations = 0;
     this.lastDispatch = null;
     this.lastOptions = null;

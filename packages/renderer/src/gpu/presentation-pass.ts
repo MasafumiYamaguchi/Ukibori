@@ -1,3 +1,5 @@
+import { BindGroupCache, endStage, stageEncoder } from "./frame-recorder";
+import type { GpuFrameRecorder } from "./frame-recorder";
 import { GPU_USAGE_COPY_DST, GPU_USAGE_STORAGE, HEADER_SIZE } from "./layout";
 import type { GpuBufferLike } from "./uploader";
 import type { GpuTimestampWritesLike } from "./timestamp-profiler";
@@ -303,6 +305,12 @@ export interface PresentationPassInput {
   readonly debug?: boolean;
   /** Optional real GPU timestamp-query writes for this render pass. */
   readonly timestampWrites?: GpuTimestampWritesLike;
+  /**
+   * Frame recorder: encode the render pass into the frame's shared encoder
+   * (the pipeline submits the whole frame once). Without it the pass
+   * submits its own encoder (the standalone / `present()` path).
+   */
+  readonly recorder?: GpuFrameRecorder;
 }
 
 export interface PresentationPassStats {
@@ -449,6 +457,7 @@ export class PresentationPass {
   private hostEncodeMs = 0;
   /** the context this pass configured (unconfigured on dispose) */
   private lastContext: GpuCanvasContextLike | null = null;
+  private readonly groupCache = new BindGroupCache();
 
   constructor(private readonly device: GpuPresentationDeviceLike) {
     // Fail closed on device loss: reject presentation without touching a
@@ -492,7 +501,7 @@ export class PresentationPass {
 
     const cached = this.ensurePipeline(canvasFormat);
     const texelBytes = texelCount * 4;
-    const group = this.device.createBindGroup({
+    const group = this.groupCache.get(this.device, {
       label: "ukibori-presentation-pass",
       layout: cached.layout,
       entries: [
@@ -536,7 +545,7 @@ export class PresentationPass {
     // Per-call host encode time: render-pass encoding through the queue
     // submission (GPU execution and test readback are never included).
     const encodeStart = performance.now();
-    const encoder = this.device.createCommandEncoder({ label: "ukibori-presentation-pass" });
+    const encoder = stageEncoder(this.device, input.recorder, "ukibori-presentation-pass");
     const pass = encoder.beginRenderPass({
       label: "ukibori-presentation-pass",
       ...(input.timestampWrites === undefined
@@ -555,7 +564,7 @@ export class PresentationPass {
     pass.setBindGroup(0, group);
     pass.draw(3);
     pass.end();
-    this.device.queue.submit([encoder.finish()]);
+    endStage(this.device, input.recorder, encoder, false);
     this.hostEncodeMs = performance.now() - encodeStart;
 
     this.workSubmitted += 1;
@@ -632,6 +641,7 @@ export class PresentationPass {
     for (const buffer of this.allocations.values()) {
       buffer.destroy();
     }
+    this.groupCache.clear();
     this.allocations.clear();
     this.allocationSizes.clear();
     this.newAllocations = 0;

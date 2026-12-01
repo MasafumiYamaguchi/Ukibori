@@ -380,6 +380,13 @@ export interface DomDebugState {
    * statistics only). Phases that did not run in that call are 0.
    */
   lastRenderPhases: DomRenderPhases;
+  /**
+   * Phase 1: generation of the retained scene geometry handed to the GPU
+   * pipeline (`GpuScenePipelineInput.geometryGeneration`). It advances on
+   * every `buildScene`; a frame whose light / environment / exposure alone
+   * changed keeps it.
+   */
+  geometryGeneration: number;
 }
 
 /** Host wall-clock ms of one dom-layer `render()` call, by phase. */
@@ -390,7 +397,11 @@ export interface DomRenderPhases {
   measureMs: number;
   /** scene-region / light-position resolution after the skip check */
   regionMs: number;
-  /** `buildScene()` (same as `lastSceneBuildMs` when it ran) */
+  /**
+   * `buildScene()` (same as `lastSceneBuildMs` when it ran), or on a GPU
+   * frame-value frame (`sceneReused`) the replacement of the retained
+   * scene's light / environment / exposure
+   */
   sceneBuildMs: number;
   /** the active backend: `GpuScenePipeline.render()` or the CPU reference path */
   backendMs: number;
@@ -400,4 +411,11 @@ export interface DomRenderPhases {
   totalMs: number;
   /** true when the call returned through the unchanged-geometry skip */
   skipped: boolean;
+  /**
+   * Phase 1: true when the frame reused the retained scene geometry and only
+   * replaced the frame values (no `buildScene`; GPU path only). The pipeline
+   * then reports `sceneSource: "frame-values"` unless its own retained state
+   * was invalidated (e.g. a failed previous frame).
+   */
+  sceneReused: boolean;
 }
