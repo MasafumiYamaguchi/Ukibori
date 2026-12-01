@@ -23,7 +23,38 @@ describe("surface-local resin grain", () => {
     expect(grainRoughness(0.01, 1, 2, { ...grain, scale: 0.25 })).toBe(Math.fround(0.01));
     expect(grainRoughness(0.5, 5, 7, grain, 2)).toBe(grainRoughness(0.5, 10, 14, { ...grain, scale: 8 }, 1));
     expect(sanitizeGrain({ strength: 0 })).toBeUndefined();
-    expect(sanitizeGrain({ scale: NaN, strength: Infinity, seed: NaN })).toEqual({ scale: 3, strength: Math.fround(0.3), seed: 0 });
+    expect(sanitizeGrain({ scale: NaN, strength: Infinity, seed: NaN })).toEqual({ scale: 3, strength: Math.fround(0.3), seed: 0, stretch: 1, axis: "x" });
+  });
+  it("stretches cells along one axis without changing isotropic output", () => {
+    const iso = sanitizeGrain({ scale: 4, seed: 42 })!;
+    expect(iso).toMatchObject({ stretch: 1, axis: "x" });
+    expect(sanitizeGrain({ stretch: 0.2 })!.stretch).toBe(1);
+    expect(sanitizeGrain({ stretch: 1e9, axis: "y" })).toMatchObject({ stretch: 1024, axis: "y" });
+    const brushedX = sanitizeGrain({ scale: 4, seed: 42, stretch: 8 })!;
+    const brushedY = sanitizeGrain({ scale: 4, seed: 42, stretch: 8, axis: "y" })!;
+    // A cell stretched 8x along x samples like an isotropic cell at x / 8.
+    expect(grainRoughness(0.5, 20, 7, brushedX)).toBe(grainRoughness(0.5, 2.5, 7, iso));
+    expect(grainRoughness(0.5, 7, 20, brushedY)).toBe(grainRoughness(0.5, 7, 2.5, iso));
+    // Variation along the brushing axis is slower than across it.
+    const change = (dx: number, dy: number) => {
+      let total = 0;
+      for (let i = 0; i < 256; i++) total += Math.abs(grainRoughness(0.5, 3 + (i + 1) * dx, 5 + (i + 1) * dy, brushedX) - grainRoughness(0.5, 3 + i * dx, 5 + i * dy, brushedX));
+      return total;
+    };
+    expect(change(1, 0) * 4).toBeLessThan(change(0, 1));
+  });
+  it("encodes stretch in the material record and validates it", () => {
+    const brushed = (grain: object) => createScene({ ...scene(true), materials: { resin: { baseColor: { r: 0.3, g: 0.35, b: 0.4 }, roughness: 0.4, metallic: 0, grain } } });
+    const at = (grain: object) => { const e = encodeScene(brushed(grain), 1); const l = sceneSectionLayout(parseHeader(e.bytes));
+      expect(validateEncodedScene(e.bytes).ok).toBe(true); return { e, value: new DataView(e.bytes.buffer).getFloat32(l.materialsOffset + 60, true), offset: l.materialsOffset + 60 }; };
+    expect(at({ scale: 4, strength: 0.8, seed: 19 }).value).toBe(0);
+    expect(at({ scale: 4, strength: 0.8, seed: 19, stretch: 12 }).value).toBe(12);
+    const y = at({ scale: 4, strength: 0.8, seed: 19, stretch: 12, axis: "y" });
+    expect(y.value).toBe(-12);
+    for (const bad of [0.5, 1, 4096, NaN]) {
+      const changed = y.e.bytes.slice(); new DataView(changed.buffer).setFloat32(y.offset, bad, true);
+      expect(validateEncodedScene(changed).ok).toBe(false);
+    }
   });
   it("changes shading while preserving geometry, ownership, normals and cast shadow", () => {
     const a = scene(), b = scene(true);

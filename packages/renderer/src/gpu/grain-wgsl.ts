@@ -13,7 +13,10 @@ fn grainHash(x: u32, y: u32, seed: u32) -> f32 {
 }
 fn grainLerp(a: f32, b: f32, t: f32) -> f32 { return a + (b - a) * t; }
 fn grainRoughness(m: MaterialRecord, local: vec2<f32>, dpr: f32) -> f32 {
-  let q = local / m.grainScale;
+  // Multiplying by 1.0 is exact, so isotropic grain keeps its previous bits.
+  let stretch = abs(m.grainStretch);
+  let cellSize = m.grainScale * vec2<f32>(select(1.0, stretch, m.grainStretch > 0.0), select(1.0, stretch, m.grainStretch < 0.0));
+  let q = local / cellSize;
   let p = q - floor(q / 4096.0) * 4096.0;
   let cell = vec2<u32>(floor(p));
   let next = (cell + vec2<u32>(1u)) % vec2<u32>(4096u);

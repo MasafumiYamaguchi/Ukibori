@@ -24,15 +24,29 @@ body { font-family: Inter, system-ui, sans-serif; }
 .rough-a .cta { position: absolute; right: 56px; bottom: 50px; padding: 14px 28px; font-size: 14px; font-weight: 600; color: #3a342c; text-decoration: none; }
 
 /* B */
-.rough-b { background: #0b0e12; color: #c9d3de; }
+.rough-b { background: #07090c; color: #c9d3de; }
 .rough-b .kicker { color: #6f7e8e; }
-.rough-b .lede { position: absolute; left: 44px; top: 86px; margin: 0; font-size: 54px; line-height: 1.02; font-weight: 800; letter-spacing: -0.03em; color: #eef3f8; }
-.rough-b .chassis { position: absolute; left: 50%; margin-left: -400px; bottom: 60px; width: 800px; height: 250px; padding: 26px 34px; }
-.rough-b .badge { display: inline-block; font: 800 26px/1 Inter, system-ui, sans-serif; letter-spacing: 0.3em; color: #d9b36a; white-space: nowrap; }
-.rough-b .keys { position: absolute; left: 34px; right: 34px; bottom: 30px; display: grid; grid-template-columns: repeat(8, 1fr); gap: 16px; }
-.rough-b .key-cell { display: flex; flex-direction: column; align-items: center; gap: 14px; }
-.rough-b .led { width: 44px; height: 9px; }
-.rough-b .key { width: 100%; height: 104px; border: 0; padding: 0; cursor: pointer; }
+.rough-b .lede { position: absolute; left: 44px; top: 78px; margin: 0; font-size: 50px; line-height: 1.02; font-weight: 800; letter-spacing: -0.03em; color: #eef3f8; }
+.rough-b .panel { position: absolute; left: 50%; margin-left: -460px; bottom: 44px; width: 920px; height: 318px; }
+.rough-b .chassis { position: absolute; inset: 0; border-radius: 20px; }
+.rough-b .screw { position: absolute; width: 14px; height: 14px; border-radius: 7px; }
+.rough-b .screw.tl { left: 14px; top: 14px; } .rough-b .screw.tr { right: 14px; top: 14px; }
+.rough-b .screw.bl { left: 14px; bottom: 14px; } .rough-b .screw.br { right: 14px; bottom: 14px; }
+.rough-b .badge { position: absolute; left: 44px; top: 30px; font: 800 17px/1 Inter, system-ui, sans-serif; letter-spacing: 0.34em; color: #2a2e34; white-space: nowrap; }
+.rough-b .grille { position: absolute; right: 44px; top: 22px; width: 108px; height: 60px; }
+.rough-b .display { position: absolute; left: 44px; top: 70px; width: 236px; height: 64px; border-radius: 8px; }
+.rough-b .readout { position: absolute; left: 44px; top: 70px; width: 236px; height: 64px; text-align: center; font: 600 26px/64px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.12em; color: #7dffc8; white-space: nowrap; }
+.rough-b .knobs { position: absolute; left: 44px; top: 160px; width: 236px; display: flex; justify-content: space-around; }
+.rough-b .knob-cell { position: relative; width: 82px; display: flex; flex-direction: column; align-items: center; gap: 10px; font-size: 10px; font-weight: 600; letter-spacing: 0.2em; color: #20242a; }
+.rough-b .knob-skirt { position: absolute; left: 0; top: 0; width: 82px; height: 82px; border-radius: 41px; }
+.rough-b .knob { position: relative; margin: 9px 0; width: 64px; height: 64px; border-radius: 32px; cursor: grab; }
+.rough-b .knob:focus-visible { outline: 2px solid #7fe3ff; outline-offset: 12px; }
+.rough-b .knob-dot { position: absolute; width: 6px; height: 6px; border-radius: 3px; }
+.rough-b .well { position: absolute; left: 316px; right: 36px; bottom: 34px; height: 186px; border-radius: 14px; }
+.rough-b .keys { position: absolute; left: 334px; right: 54px; bottom: 50px; height: 154px; display: grid; grid-template-columns: repeat(8, 1fr); gap: 12px; }
+.rough-b .key-cell { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.rough-b .led { width: 30px; height: 7px; border-radius: 4px; flex: none; }
+.rough-b .key { width: 100%; flex: 1; border: 0; padding: 0; border-radius: 9px; background: #a9a59b; cursor: pointer; }
 .rough-b .key:focus-visible { outline: 2px solid #7fe3ff; outline-offset: 3px; }
 
 /* C */
@@ -54,9 +68,6 @@ body { font-family: Inter, system-ui, sans-serif; }
 
 /* The physical path measures corner radius from CSS. */
 .rough-a .peg, .rough-a .cta, .rough-c .round { border-radius: 999px; }
-.rough-b .chassis { border-radius: 22px; }
-.rough-b .key { border-radius: 10px; background: #15181d; }
-.rough-b .led { border-radius: 4px; }
 .rough-c .card { border-radius: 28px; }
 
 /* Hand-set fills for the CSS half; the physical half suppresses them. */

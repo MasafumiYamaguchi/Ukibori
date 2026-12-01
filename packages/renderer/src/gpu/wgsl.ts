@@ -121,7 +121,7 @@ struct MaterialRecord {
   grainScale: f32,         // 48 (0 when disabled)
   grainStrength: f32,      // 52
   grainSeed: u32,          // 56
-  _grainPad: u32,          // 60
+  grainStretch: f32,       // 60 (0 isotropic, +n along x, -n along y)
 }                          // size 64, align 16
 `;
 

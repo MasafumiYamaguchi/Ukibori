@@ -261,7 +261,7 @@ fn baseMaterial() -> MaterialRecord {
   m.grainScale = 0.0;
   m.grainStrength = 0.0;
   m.grainSeed = 0u;
-  m._grainPad = 0u;
+  m.grainStretch = 0.0;
   return m;
 }
 

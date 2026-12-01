@@ -225,4 +225,6 @@ bloom, and owned-receiver continuity.
 
 物理Materialに`grain: { scale: 3, strength: 0.3, seed: 42 }`を指定できます。`scale`はCSS px相当の粒の幅、`strength`はroughnessの変動幅、`seed`はu32です。既定は無効です。Surfaceの左上を基準に模様を固定し、移動しても追従します。縮小時は解像できない変動を弱めます。
 
+`stretch`（1〜1024）と`axis`（`"x"` / `"y"`）を加えると粒が一方向に伸び、金属ではヘアライン加工のような筋になります。
+
 初版はroughnessだけを変更します。height・normal・silhouette・caster・cast shadowは変えません。床面は対象外です。CPUとWebGPUで同じ座標・seedを使い、CSS fallbackは粒を省略します。[材質の契約](dynamic-surfaces/material.md)と[計測・検証結果](dynamic-surfaces/README.md)に条件を記録しています。

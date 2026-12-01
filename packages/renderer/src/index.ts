@@ -503,5 +503,5 @@ export { sanitizeEmissiveEffects, emissiveEffectsActive, scaleEmissiveEffects, r
 export type { EmissiveEffectsOptions, EffectiveEmissiveEffects, EmissiveEffectFields } from "./emissive-effects";
 export { EmissiveEffectsPass } from "./gpu/emissive-effects-pass";
 
-export { sanitizeGrain, grainRoughness } from "./grain";
-export type { GrainMaterial, EffectiveGrain } from "./grain";
+export { sanitizeGrain, grainRoughness, GRAIN_STRETCH_MAX } from "./grain";
+export type { GrainMaterial, GrainAxis, EffectiveGrain } from "./grain";

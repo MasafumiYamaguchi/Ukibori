@@ -305,7 +305,11 @@ it("R3 scales grain cell width once for DPR and preserves dimensionless strength
     grain: { scale: 3, strength: 0.5, seed: 42 } };
   for (const dpr of [0.75, 1, 1.5, 2]) {
     const scene = buildScene({ registry, region: REGION, dpr, light: LIGHT, materials: { silicone: material } });
-    expect(scene.materials!.silicone.grain).toEqual({ scale: 3 * dpr, strength: 0.5, seed: 42 });
+    expect(scene.materials!.silicone.grain).toEqual({ scale: 3 * dpr, strength: 0.5, seed: 42, stretch: 1, axis: "x" });
+    const brushed = buildScene({ registry, region: REGION, dpr, light: LIGHT,
+      materials: { silicone: { ...material, grain: { ...material.grain, stretch: 16, axis: "y" as const } } } });
+    // The stretch is a ratio, so only the cell width follows the DPR.
+    expect(brushed.materials!.silicone.grain).toEqual({ scale: 3 * dpr, strength: 0.5, seed: 42, stretch: 16, axis: "y" });
   }
   expect(material.grain.scale).toBe(3);
 });

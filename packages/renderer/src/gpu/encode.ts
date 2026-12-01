@@ -1,4 +1,4 @@
-import { sanitizeGrain } from "../grain";
+import { encodeGrainStretch, sanitizeGrain } from "../grain";
 import type { EffectiveGrain } from "../grain";
 import { NO_OWNER } from "../compose";
 import { resolveMaterial } from "../material";
@@ -300,6 +300,7 @@ export function encodeScene(scene: Scene, dpr: number): EncodedScene {
       writeF32(view, record + 48, m.grain.scale);
       writeF32(view, record + 52, m.grain.strength);
       writeU32(view, record + 56, m.grain.seed);
+      writeF32(view, record + 60, encodeGrainStretch(m.grain));
     }
     for (let c = 0; c < 3; c++) writeF32(view, record + MATERIAL_OFFSET_EMISSIVE + c * 4, m.emissive[c]);
   }

@@ -96,46 +96,92 @@ function Sundial() {
 
 /* ── B: Night hardware ──────────────────────────────────────────────────── */
 
+const INSET = { kind: "smooth", mode: "inset" } as const;
+const DOME = { kind: "concave", mode: "raised" } as const;
+const TOP = 8;
+
+/** A grid of round holes as one path, for the speaker grille. */
+function grillePath(columns: number, rows: number, pitch: number, r: number): string {
+  let d = "";
+  for (let y = 0; y < rows; y++) for (let x = 0; x < columns; x++) {
+    const cx = pitch / 2 + x * pitch, cy = pitch / 2 + y * pitch;
+    d += `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${r * 2} 0a${r} ${r} 0 1 0 ${-r * 2} 0Z`;
+  }
+  return d;
+}
+const GRILLE = { kind: "svgPath" as const, d: grillePath(9, 5, 12, 3.4), viewBox: [0, 0, 108, 60] as const };
+
 function Key({ index, on, toggle }: { index: number; on: boolean; toggle: () => void }) {
   const [pressed, setPressed] = useState(false);
-  const p = useSurfaceProgress(pressed ? 1 : on ? 0.35 : 0, { durationMs: 110 });
+  const p = useSurfaceProgress(pressed ? 1 : on ? 0.3 : 0, { durationMs: 110 });
+  const accent = index % 4 === 3;
   return <div className="key-cell">
-    <Surface sceneId={`led-${index}`} className="led" material={on ? (index % 4 === 3 ? "coral" : "cyan") : "dark"}
-      elevation={7} thickness={2} bevelWidth={1.5} radius={4} aria-hidden="true" />
-    <Surface as="button" type="button" sceneId={`key-${index}`} className="key" material="keycap"
-      elevation={7} thickness={9 - 6 * p} bevelWidth={5} radius={10} aria-pressed={on}
+    <Surface sceneId={`led-${index}`} className="led" material={on ? (accent ? "amber" : "cyan") : "dark"}
+      elevation={TOP - 4} thickness={2} bevelWidth={1.5} aria-hidden="true" />
+    <Surface as="button" type="button" sceneId={`key-${index}`} className="key" material={accent ? "capAccent" : "cap"}
+      elevation={TOP - 4} thickness={14 - 7 * p} bevelWidth={9} aria-pressed={on}
       aria-label={`Step ${index + 1}`} onClick={toggle}
       onPointerDown={() => setPressed(true)} onPointerUp={() => setPressed(false)} onPointerLeave={() => setPressed(false)} />
   </div>;
 }
 
+function Knob({ id, label, angle }: { id: string; label: string; angle: number }) {
+  const rad = (angle - 90) * Math.PI / 180;
+  return <div className="knob-cell">
+    <Surface sceneId={`${id}-skirt`} className="knob-skirt" material="keycapDark" elevation={TOP} thickness={3} bevelWidth={3} aria-hidden="true" />
+    <Surface sceneId={id} className="knob" material="alu" elevation={TOP + 3} thickness={16} bevelWidth={7}
+      role="slider" aria-label={label} aria-valuenow={angle} tabIndex={0} />
+    <Surface sceneId={`${id}-dot`} className="knob-dot" material="amber" elevation={TOP + 19} thickness={1} bevelWidth={1} aria-hidden="true"
+      style={{ left: `calc(50% + ${Math.cos(rad) * 21}px - 3px)`, top: `calc(41px + ${Math.sin(rad) * 21}px - 3px)` }} />
+    <span>{label}</span>
+  </div>;
+}
+
 function Night() {
-  const { light, ref } = usePointerLight(0.5);
+  const { light, ref } = usePointerLight(0.55);
   const [steps, setSteps] = useState(() => [true, false, false, true, false, true, false, true]);
+  const dark = { r: 0.02, g: 0.02, b: 0.02 };
   const materials: Record<string, Material> = {
-    chassis: { baseColor: { r: 0.075, g: 0.085, b: 0.1 }, roughness: 0.42, metallic: 0, grain: { scale: 2, strength: 0.25, seed: 7 } },
-    keycap: { baseColor: { r: 0.05, g: 0.055, b: 0.065 }, roughness: 0.55, metallic: 0 },
-    brass: { baseColor: { r: 0.83, g: 0.62, b: 0.28 }, roughness: 0.3, metallic: 1 },
-    dark: { baseColor: { r: 0.02, g: 0.02, b: 0.02 }, roughness: 0.6, metallic: 0 },
-    cyan: { baseColor: { r: 0.02, g: 0.02, b: 0.02 }, roughness: 0.5, metallic: 0, emissive: { r: 0.15, g: 3.2, b: 6 } },
-    coral: { baseColor: { r: 0.02, g: 0.02, b: 0.02 }, roughness: 0.5, metallic: 0, emissive: { r: 6, g: 0.9, b: 0.25 } },
+    chassis: { baseColor: { r: 0.42, g: 0.44, b: 0.47 }, roughness: 0.44, metallic: 1, grain: { scale: 1.4, strength: 0.7, seed: 7, stretch: 48 } },
+    well: { baseColor: { r: 0.012, g: 0.014, b: 0.018 }, roughness: 0.85, metallic: 0 },
+    alu: { baseColor: { r: 0.9, g: 0.91, b: 0.92 }, roughness: 0.3, metallic: 1, grain: { scale: 1.2, strength: 0.4, seed: 3, stretch: 24, axis: "y" } },
+    cap: { baseColor: { r: 0.62, g: 0.6, b: 0.55 }, roughness: 0.42, metallic: 0 },
+    capAccent: { baseColor: { r: 0.8, g: 0.2, b: 0.03 }, roughness: 0.38, metallic: 0 },
+    keycapDark: { baseColor: { r: 0.03, g: 0.032, b: 0.036 }, roughness: 0.5, metallic: 0 },
+    glass: { baseColor: { r: 0.004, g: 0.006, b: 0.008 }, roughness: 0.55, metallic: 0 },
+    dark: { baseColor: dark, roughness: 0.6, metallic: 0 },
+    cyan: { baseColor: dark, roughness: 0.5, metallic: 0, emissive: { r: 0.15, g: 3.2, b: 6 } },
+    amber: { baseColor: dark, roughness: 0.5, metallic: 0, emissive: { r: 6, g: 1.6, b: 0.12 } },
+    readout: { baseColor: dark, roughness: 0.5, metallic: 0, emissive: { r: 0.2, g: 2.6, b: 1.2 } },
   };
-  return <Shell id="b" title="B — 夜の機材" note="暗い床に金属と発光。キーは本物の button で、押すと沈み、LED が周囲を照らす。触れる実物感。">
+  return <Shell id="b" title="B — 夜の機材" note="アルマイトの筐体、削り出しのノブ、沈むキー。光を動かすとハイライトが金属の上を走る。">
     <div ref={ref} className="stage-wrap">
-      <Ukibori backend={backend} materials={materials} light={light} intensity={2.4}
-        lightColor={{ r: 0.85, g: 0.92, b: 1 }} environment={{ intensity: 0.1 }} angularRadius={0.04}
+      <Ukibori backend={backend} materials={materials} light={light} intensity={2.6}
+        lightColor={{ r: 1, g: 0.96, b: 0.9 }} environment={{ intensity: 0.28, diffuseIntensity: 0.3, specularIntensity: 1 }} angularRadius={0.04}
         shadow={{ samples: 8, reconstruction: { enabled: true } }}
-        compositing={{ emissive: { illumination: { intensity: 2.6, radius: 150 }, bloom: { intensity: 1, radius: 34, threshold: 1 }, quality: 4 } }}
-        basePlaneColor="#1b2027" margin={0} className="stage" style={{ background: "#1b2027" }}>
+        compositing={{ emissive: { illumination: { intensity: 2.2, radius: 120 }, bloom: { intensity: 0.9, radius: 30, threshold: 1 }, quality: 4 } }}
+        basePlaneColor="#0c0e12" margin={0} className="stage" style={{ background: "#0c0e12" }}>
         <p className="kicker">UKIBORI — 2.5D PHYSICAL UI FOR REACT</p>
         <p className="lede">Real buttons.<br />Real light.</p>
-        <Surface sceneId="chassis" className="chassis" material="chassis" elevation={0} thickness={7} bevelWidth={6} radius={22}>
-          <UkiboriText text="UKIBORI" className="badge" material="brass" elevation={7} thickness={2.5} />
+        {/* Scene order matters: the chassis registers first, insets carve it, raised parts follow. */}
+        <div className="panel">
+          <Surface sceneId="chassis" className="chassis" material="chassis" elevation={0} thickness={TOP} bevelWidth={5} aria-hidden="true" />
+          <Surface sceneId="well" className="well" material="well" elevation={TOP} thickness={4} bevelWidth={4} profile={INSET} aria-hidden="true" />
+          <Surface sceneId="display" className="display" material="glass" elevation={TOP} thickness={3} bevelWidth={3} profile={INSET} aria-hidden="true" />
+          <Surface sceneId="grille" className="grille" shape={GRILLE} material="well" elevation={TOP} thickness={5} profile={INSET} aria-hidden="true" />
+          <UkiboriText text="UKIBORI R-1" className="badge" material="chassis" elevation={TOP} thickness={1.6} profile={INSET} />
+          {["tl", "tr", "bl", "br"].map(corner => <Surface key={corner} sceneId={`screw-${corner}`} className={`screw ${corner}`}
+            material="alu" elevation={TOP - 1} thickness={3} bevelWidth={7} profile={DOME} aria-hidden="true" />)}
+          <UkiboriText text="120 BPM" className="readout" material="readout" elevation={TOP - 3} thickness={0.6} />
+          <div className="knobs">
+            <Knob id="knob-cutoff" label="CUTOFF" angle={-40} />
+            <Knob id="knob-decay" label="DECAY" angle={70} />
+          </div>
           <div className="keys" role="group" aria-label="Step sequencer">
             {steps.map((on, index) => <Key key={index} index={index} on={on}
               toggle={() => setSteps(current => current.map((value, i) => i === index ? !value : value))} />)}
           </div>
-        </Surface>
+        </div>
       </Ukibori>
     </div>
   </Shell>;

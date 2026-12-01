@@ -377,7 +377,11 @@ export function validateEncodedScene(bytes: Uint8Array): ValidationResult {
       check(Number.isFinite(grainScale) && grainScale >= 0 && grainScale <= 10000, `${label} invalid grain scale`);
       check(Number.isFinite(grainStrength) && grainStrength >= 0 && grainStrength <= 1, `${label} invalid grain strength`);
       check(grainStrength > 0 ? grainScale >= Math.fround(0.0001) : grainScale === 0 && readU32(record + 56) === 0, `${label} inconsistent grain parameters`);
-      for (const offset of [28, 44, 60]) {
+      const grainStretch = readF32(record + 60);
+      check(grainStrength > 0
+        ? grainStretch === 0 && readU32(record + 60) === 0 || Math.abs(grainStretch) > 1 && Math.abs(grainStretch) <= 1024
+        : readU32(record + 60) === 0, `${label} invalid grain stretch`);
+      for (const offset of [28, 44]) {
         check(readU32(record + offset) === 0, `${label} reserved byte at ${offset} must be 0`);
       }
     }

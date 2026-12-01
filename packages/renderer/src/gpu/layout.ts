@@ -234,7 +234,7 @@ export const ALPHA_FORMAT_U8 = 1;
  * | 48     | 4    | grainScale (f32; 0 when disabled)       |
  * | 52     | 4    | grainStrength (f32 in [0,1])            |
  * | 56     | 4    | grainSeed (u32)                         |
- * | 60     | 4    | reserved (0)                            |
+ * | 60     | 4    | grainStretch (f32; 0 isotropic, +n x, -n y) |
  *
  * The table is packed in FIRST-APPEARANCE order across `scene.surfaces`,
  * matching `composeHeightField`'s material-id semantics, with each ref

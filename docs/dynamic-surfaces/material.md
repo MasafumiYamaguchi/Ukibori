@@ -17,6 +17,12 @@ u32(seed, cell x, cell y) → smooth value noise → roughness
 
 整数hashはu32の乗算・XOR・shiftを使い、CPUは`Math.imul`、WGSLはu32演算で対応させる。セル間をsmoothstepで補間する。4096セルごとに周期化し、整数変換の範囲を制限する。CPUのサンプル計算もf32へ丸める。
 
+## 粒を一方向に伸ばす（ヘアライン）
+
+`grain: { scale: 1.4, strength: 0.7, stretch: 48 }` のように`stretch`を指定すると、粒のセルを`axis`（`"x"`または`"y"`、既定は`"x"`）方向へその倍率だけ伸ばす。金属材質と組み合わせると、ヘアライン加工のような平行な筋になる。`stretch`は1〜1024の比率で、既定の1は従来の等方的な粒と同じ出力になる。`scale`は筋の太さ（短辺）を表し、解像できない粒の減衰もこの短辺で判定する。
+
+変更するのは引き続きroughnessだけで、height・normal・影には影響しない。GPUではMaterialRecordのoffset 60（従来は予約済みの0）に、等方なら0、x方向なら`+stretch`、y方向なら`-stretch`を格納する。斜めや同心円状の筋には対応しない。
+
 ## 解像できない粒は弱める
 
 有効なセル幅を `q = scale × renderDpr` texelとすると、変動幅へ `clamp((q − 1) / 3, 0, 1)` を掛ける。1 texel以下で変化を消し、4 texel以上で指定された変化を保つ。DPR・qualityを下げると同じCSSサイズでも細部が弱まる。これは初版の低域化方針であり、異方性フィルタや画像mipmapは導入していない。
