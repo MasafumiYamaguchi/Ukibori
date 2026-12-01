@@ -30,26 +30,28 @@ body { font-family: Inter, system-ui, sans-serif; }
 .rough-b .panel { position: absolute; left: 50%; margin-left: -450px; top: 214px; width: 900px; height: 216px; }
 .rough-b .body { position: absolute; inset: 0; border-radius: 5px; }
 .rough-b .seam { position: absolute; }
-.rough-b .seam.h { left: 0; right: 0; top: 80px; height: 1.5px; }
-.rough-b .seam.v1 { left: 94px; top: 0; height: 80px; width: 1.5px; }
-.rough-b .seam.v2 { left: 278px; top: 0; bottom: 0; width: 1.5px; }
-.rough-b .seam.v3 { left: 450px; top: 0; bottom: 0; width: 1.5px; }
-.rough-b .seam.v4 { left: 622px; top: 0; height: 80px; width: 1.5px; }
+.rough-b .seam.h { left: 0; right: 0; top: 80px; height: 1px; }
+.rough-b .seam.v1 { left: 94px; top: 0; height: 80px; width: 1px; }
+.rough-b .seam.v2 { left: 278px; top: 0; bottom: 0; width: 1px; }
+.rough-b .seam.v3 { left: 450px; top: 0; bottom: 0; width: 1px; }
+.rough-b .seam.v4 { left: 622px; top: 0; height: 80px; width: 1px; }
 .rough-b .badge { position: absolute; left: 14px; top: 16px; font-size: 8px; font-weight: 600; letter-spacing: 0.16em; color: #8b9098; }
 .rough-b .display { position: absolute; left: 110px; top: 27px; width: 152px; height: 28px; border-radius: 2px; }
 .rough-b .readout { position: absolute; left: 110px; top: 27px; width: 152px; text-align: center; font: 500 15px/28px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.18em; color: #f2f2f2; white-space: nowrap; }
 .rough-b .grille { position: absolute; left: 650px; top: 20px; width: 224px; height: 40px; }
-.rough-b .knobs { position: absolute; left: 20px; top: 108px; width: 240px; display: flex; justify-content: space-between; }
-.rough-b .knob-cell { position: relative; width: 44px; display: flex; flex-direction: column; align-items: center; gap: 14px; font-size: 7px; font-weight: 600; letter-spacing: 0.18em; color: #8b9098; }
-.rough-b .knob { width: 44px; height: 44px; border-radius: 22px; cursor: grab; }
-.rough-b .knob:focus-visible { outline: 2px solid #e2470f; outline-offset: 4px; }
-.rough-b .knob-cap { position: absolute; left: 5px; top: 5px; width: 34px; height: 34px; border-radius: 17px; pointer-events: none; }
-.rough-b .knob-mark { position: absolute; width: 4px; height: 4px; border-radius: 2px; pointer-events: none; }
+.rough-b .knobs { position: absolute; left: 14px; top: 94px; width: 252px; display: flex; justify-content: space-between; }
+.rough-b .knob-cell { position: relative; width: 72px; height: 104px; font-size: 7px; font-weight: 600; letter-spacing: 0.18em; color: #8b9098; }
+.rough-b .knob-cell span { position: absolute; left: 0; right: 0; bottom: 6px; text-align: center; }
+.rough-b .knob-part { position: absolute; left: 0; top: 0; width: 72px; height: 72px; pointer-events: none; }
+.rough-b .knob-part.knob { pointer-events: auto; border-radius: 36px; cursor: grab; }
+.rough-b .knob:focus-visible { outline: 2px solid #e2470f; outline-offset: -8px; }
 .rough-b .recess { position: absolute; left: 474px; top: 128px; width: 404px; height: 64px; border-radius: 4px; }
 .rough-b .keys { position: absolute; left: 482px; top: 100px; width: 388px; height: 84px; display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; }
-.rough-b .key-cell { display: flex; flex-direction: column; align-items: center; justify-content: space-between; }
-.rough-b .led { width: 5px; height: 5px; border-radius: 3px; flex: none; margin-top: 6px; }
-.rough-b .key { width: 100%; height: 48px; border: 0; padding: 0; border-radius: 4px; background: #1b1c1e; cursor: pointer; }
+.rough-b .key-cell { position: relative; }
+.rough-b .led-well { position: absolute; left: 50%; margin-left: -4px; top: 4px; width: 8px; height: 8px; border-radius: 4px; }
+.rough-b .led { position: absolute; left: 50%; margin-left: -2.5px; top: 5.5px; width: 5px; height: 5px; border-radius: 3px; }
+.rough-b .key-dish { position: absolute; left: 3px; right: 3px; bottom: 3px; height: 42px; border-radius: 3px; pointer-events: none; }
+.rough-b .key { position: absolute; left: 0; bottom: 0; width: 100%; height: 48px; border: 0; padding: 0; border-radius: 4px; background: #1b1c1e; cursor: pointer; }
 .rough-b .key:focus-visible { outline: 2px solid #e2470f; outline-offset: 2px; }
 
 /* C */

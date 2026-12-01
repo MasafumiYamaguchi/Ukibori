@@ -150,27 +150,79 @@ function grillePath(columns: number, rows: number, pitch: number, r: number): st
 const GRILLE = { kind: "svgPath" as const, d: grillePath(24, 5, 8, 1.7), viewBox: [0, 0, 192, 40] as const };
 const ACCENT_KEY = 2;
 
+/* Knob artwork. Every part is an SVG path in a 100-unit box centred on (50, 50);
+   rotation is baked into the coordinates because the physical layer does not
+   follow CSS transforms. */
+const BOX = [0, 0, 100, 100] as const;
+const polar = (r: number, degrees: number) => {
+  const a = (degrees - 90) * Math.PI / 180;
+  return `${(50 + Math.cos(a) * r).toFixed(2)} ${(50 + Math.sin(a) * r).toFixed(2)}`;
+};
+/** Knurled grip: a ring of flat-topped teeth. */
+function knurlPath(teeth: number, outer: number, inner: number): string {
+  const step = 360 / teeth;
+  let d = "";
+  for (let i = 0; i < teeth; i++) {
+    const a = i * step;
+    d += `${i === 0 ? "M" : "L"}${polar(outer, a)}L${polar(outer, a + step * 0.42)}L${polar(inner, a + step * 0.58)}L${polar(inner, a + step)}`;
+  }
+  return `${d}Z`;
+}
+/** A radial bar from r0 to r1, `width` wide, pointing at `degrees`. */
+function barPath(degrees: number, r0: number, r1: number, width: number): string {
+  const a = (degrees - 90) * Math.PI / 180, nx = -Math.sin(a) * width / 2, ny = Math.cos(a) * width / 2;
+  const at = (r: number, sign: number) => `${(50 + Math.cos(a) * r + nx * sign).toFixed(2)} ${(50 + Math.sin(a) * r + ny * sign).toFixed(2)}`;
+  return `M${at(r0, 1)}L${at(r1, 1)}L${at(r1, -1)}L${at(r0, -1)}Z`;
+}
+/** Scale ticks engraved around the knob, longer at both ends and the centre. */
+function ticksPath(count: number, from: number, to: number): string {
+  let d = "";
+  for (let i = 0; i < count; i++) {
+    const major = i === 0 || i === count - 1 || i === (count - 1) / 2;
+    d += barPath(from + (to - from) * i / (count - 1), 39, major ? 48 : 45, major ? 1.8 : 1.2);
+  }
+  return d;
+}
+const circle = (r: number) => `M${50 - r} 50a${r} ${r} 0 1 0 ${r * 2} 0a${r} ${r} 0 1 0 ${-r * 2} 0Z`;
+const KNURL = { kind: "svgPath" as const, d: knurlPath(32, 31, 28.6), viewBox: BOX };
+const TICKS = { kind: "svgPath" as const, d: ticksPath(11, -135, 135), viewBox: BOX };
+const FLANGE = { kind: "svgPath" as const, d: circle(32.2), viewBox: BOX };
+const CROWN = { kind: "svgPath" as const, d: circle(27), viewBox: BOX };
+const DISH = { kind: "svgPath" as const, d: circle(18), viewBox: BOX };
+const LINEAR = { kind: "linear", mode: "raised" } as const;
+const DISHED = { kind: "smooth", mode: "inset" } as const;
+
 function Key({ index, on, toggle }: { index: number; on: boolean; toggle: () => void }) {
   const [pressed, setPressed] = useState(false);
   const p = useSurfaceProgress(pressed ? 1 : on ? 0.3 : 0, { durationMs: 110 });
+  const height = 9 - 5 * p;
+  const material = index === ACCENT_KEY ? "orange" : "black";
   return <div className="key-cell">
+    <Surface sceneId={`led-well-${index}`} className="led-well" material="hole" elevation={TOP} thickness={1.6} bevelWidth={1.5} profile={INSET} aria-hidden="true" />
     <Surface sceneId={`led-${index}`} className="led" material={on ? "ledOn" : "ledOff"}
-      elevation={TOP - 1} thickness={1} bevelWidth={1} aria-hidden="true" />
-    <Surface as="button" type="button" sceneId={`key-${index}`} className="key" material={index === ACCENT_KEY ? "orange" : "black"}
-      elevation={TOP - 3} thickness={9 - 5 * p} bevelWidth={2.5} aria-pressed={on}
+      elevation={TOP - 1.6} thickness={1} bevelWidth={1} aria-hidden="true" />
+    <Surface as="button" type="button" sceneId={`key-${index}`} className="key" material={material}
+      elevation={TOP - 3} thickness={height} bevelWidth={2} profile={LINEAR} aria-pressed={on}
       aria-label={`Step ${index + 1}`} onClick={toggle}
       onPointerDown={() => setPressed(true)} onPointerUp={() => setPressed(false)} onPointerLeave={() => setPressed(false)} />
+    {/* A shallow dish carved into the key top; it rides with the key. */}
+    <Surface sceneId={`key-dish-${index}`} className="key-dish" material={material}
+      elevation={TOP - 3 + height} thickness={0.9} bevelWidth={9} profile={DISHED} aria-hidden="true" />
   </div>;
 }
 
 function Knob({ id, label, angle, accent = false }: { id: string; label: string; angle: number; accent?: boolean }) {
-  const rad = (angle - 90) * Math.PI / 180;
+  const grip = accent ? "orange" : "knurl";
+  const pointer = { kind: "svgPath" as const, d: barPath(angle, 4, 26, 3), viewBox: BOX };
+  const part = { className: "knob-part", "aria-hidden": true } as const;
   return <div className="knob-cell">
-    <Surface sceneId={id} className="knob" material={accent ? "orange" : "knurl"} elevation={TOP} thickness={30} bevelWidth={2}
+    <Surface sceneId={`${id}-ticks`} {...part} shape={TICKS} material="seam" elevation={TOP} thickness={1} profile={INSET} />
+    <Surface sceneId={`${id}-flange`} {...part} shape={FLANGE} material="seam" elevation={TOP} thickness={1.5} bevelWidth={1} />
+    <Surface sceneId={id} className="knob-part knob" shape={KNURL} material={grip} elevation={TOP + 1.5} thickness={24} bevelWidth={1}
       role="slider" aria-label={label} aria-valuenow={angle} tabIndex={0} />
-    {!accent && <Surface sceneId={`${id}-cap`} className="knob-cap" material="black" elevation={TOP + 30} thickness={1.5} bevelWidth={1.5} aria-hidden="true" />}
-    <Surface sceneId={`${id}-mark`} className="knob-mark" material={accent ? "black" : "white"} elevation={TOP + 31.5} thickness={0.8} bevelWidth={0.5} aria-hidden="true"
-      style={{ left: `calc(50% + ${Math.cos(rad) * 9}px - 2px)`, top: `calc(22px + ${Math.sin(rad) * 9}px - 2px)` }} />
+    <Surface sceneId={`${id}-crown`} {...part} shape={CROWN} material={accent ? "orange" : "crown"} elevation={TOP + 25.5} thickness={2.5} bevelWidth={2.5} profile={LINEAR} />
+    {!accent && <Surface sceneId={`${id}-dish`} {...part} shape={DISH} material="black" elevation={TOP + 28} thickness={1.4} bevelWidth={2} profile={INSET} />}
+    <Surface sceneId={`${id}-pointer`} {...part} shape={pointer} material="white" elevation={accent ? TOP + 28 : TOP + 26.6} thickness={accent ? 0.8 : 1} bevelWidth={0.5} />
     <span>{label}</span>
   </div>;
 }
@@ -183,7 +235,8 @@ function Night() {
     body: { baseColor: { r: 0.66, g: 0.67, b: 0.69 }, roughness: 0.55, metallic: 0, grain: { scale: 1.3, strength: 0.22, seed: 7 } },
     seam: { baseColor: { r: 0.42, g: 0.43, b: 0.45 }, roughness: 0.7, metallic: 0 },
     recess: { baseColor: { r: 0.55, g: 0.56, b: 0.58 }, roughness: 0.6, metallic: 0 },
-    knurl: { baseColor: { r: 0.8, g: 0.81, b: 0.83 }, roughness: 0.34, metallic: 1, grain: { scale: 1.2, strength: 0.5, seed: 3, stretch: 40, axis: "y" } },
+    crown: { baseColor: { r: 0.74, g: 0.75, b: 0.77 }, roughness: 0.3, metallic: 0 },
+    knurl: { baseColor: { r: 0.6, g: 0.61, b: 0.63 }, roughness: 0.36, metallic: 0 },
     black: { baseColor: { r: 0.018, g: 0.018, b: 0.02 }, roughness: 0.5, metallic: 0 },
     white: { baseColor: { r: 0.9, g: 0.9, b: 0.9 }, roughness: 0.5, metallic: 0 },
     orange: { baseColor: { r: 0.9, g: 0.2, b: 0.02 }, roughness: 0.42, metallic: 0 },
@@ -198,15 +251,17 @@ function Night() {
       <Ukibori backend={backend} materials={materials} light={light} lightPosition={position} intensity={1.9}
         environment={{ intensity: 0.6, specularIntensity: 0.12 }} angularRadius={0.018}
         shadow={{ samples: 8, maxDistance: 320, reconstruction: { enabled: true } }}
-        compositing={{ emissive: { illumination: { intensity: 0.5, radius: 26 }, bloom: { intensity: 0.25, radius: 8, threshold: 1 }, quality: 4 } }}
+        compositing={{ emissive: { illumination: { intensity: 0.12, radius: 20 }, bloom: { intensity: 0.25, radius: 8, threshold: 1 }, quality: 4 } }}
         basePlaneColor="#bcc0c6" margin={0} className="stage" style={{ background: "#bcc0c6" }}>
         <p className="kicker">UKIBORI — 2.5D PHYSICAL UI FOR REACT</p>
         <p className="lede">Real buttons. Real light.</p>
         {/* Scene order matters: the body registers first, insets carve it, raised parts follow. */}
         <div className="panel">
-          <Surface sceneId="body" className="body" material="body" elevation={0} thickness={TOP} bevelWidth={1.5} aria-hidden="true" />
+          <Surface sceneId="body" className="body" material="body" elevation={0} thickness={TOP - 2} bevelWidth={1} aria-hidden="true" />
+          {/* The top face meets the sides in a 45-degree chamfer that catches the light. */}
+          <Surface sceneId="body-top" className="body" material="body" elevation={TOP - 2} thickness={2} bevelWidth={2} profile={LINEAR} aria-hidden="true" />
           {["h", "v1", "v2", "v3", "v4"].map(line => <Surface key={line} sceneId={`seam-${line}`} className={`seam ${line}`}
-            material="seam" elevation={TOP} thickness={1.2} bevelWidth={1} profile={INSET} aria-hidden="true" />)}
+            material="seam" elevation={TOP} thickness={1} bevelWidth={0.6} profile={INSET} aria-hidden="true" />)}
           <Surface sceneId="recess" className="recess" material="recess" elevation={TOP} thickness={3} bevelWidth={2} profile={INSET} aria-hidden="true" />
           <Surface sceneId="display" className="display" material="glass" elevation={TOP} thickness={1.5} bevelWidth={1.5} profile={INSET} aria-hidden="true" />
           <Surface sceneId="grille" className="grille" shape={GRILLE} material="hole" elevation={TOP} thickness={4} profile={INSET} aria-hidden="true" />
