@@ -50,6 +50,7 @@ React層は薄いlifecycle/API層であり、rendererのセマンティクスを
 ### `<Surface>`
 
 実セマンティック要素をenhanceします。`id`はmounted lifetimeで安定(既定は`useId()`)。prop更新はretained `updateSurface`パス(**unregister/registerしない**ためscene挿入/塗り順が安定)。
+マスクの `alpha` や素材の表をその場で書き換えた場合、WebGPU 経路では光だけが変わるフレームに反映されません。`UkiboriDom.updateSurface(id, { shape })` で同じマスクを渡し直すか、`setMaterials` を呼んでください(`<Surface>` と `UkiboriText` は毎回新しいマスクを渡すので不要)。
 
 - 物理props: `shape`(`{ kind: "roundedRect", radius }` | `{ kind: "mask", mask }` | `{ kind: "svgPath", d, viewBox, fillRule? }`、radius省略時はCSS `border-radius`を計測) / `elevation`(絶対scene z, #13) / `thickness` / `bevelWidth` / `profile` / `material`(renderer ref: silicone / matte / metal) / `castsShadow` / `receivesShadow`
 
