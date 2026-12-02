@@ -83,7 +83,7 @@ export async function runBasePlaneParity(api, device) {
       for (const emission of [0, 6]) for (const bloom of [false, true]) {
         const { scene, basePlane } = basePlaneFixture(api, { background, emission, soft: mode !== 'hard' });
         const emissive = { illumination: { radius: 40, intensity: 2 }, ...(bloom ? { bloom: { radius: 8, intensity: 0.5 } } : {}), quality: 4 };
-        const input = { scene, dpr, compositeOptions: { basePlane, emissive }, shadowOptions: { samples: 8, resolution: 'full', reconstruction: { enabled: mode === 'reconstructed' } } };
+        const input = { scene, dpr, compositeOptions: { basePlane, emissive }, shadowOptions: { samples: 8, reconstruction: { enabled: mode === 'reconstructed' } } };
         pipeline.render(input);
         const f = await fields(), color = api.shadePreparedFields(scene, f, { basePlane }).color;
         const actual = await image(), expected = api.renderEmissiveEffects(scene, { ...f, color }, api.sanitizeEmissiveEffects(emissive), undefined, undefined, dpr, basePlane);

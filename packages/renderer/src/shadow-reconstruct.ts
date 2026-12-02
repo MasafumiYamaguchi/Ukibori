@@ -96,7 +96,7 @@ import { VISIBILITY_SPEC } from "./types";
  * ## Units / DPR contract (single conversion point)
  *
  * `radius` and `heightGate` are SCENE-UNIT lengths exactly like
- * `stepSize` / `bias` / `maxDistance`: the renderer never knows a display
+ * `bias` / `maxDistance`: the renderer never knows a display
  * DPR, so the CSS-space policy (defaults, [0, 4] radius clamp) is owned by
  * the DOM layer (`scaleShadowOptions`), which maps CSS px -> scene units ONCE
  * (radius * displayDpr, gate * displayDpr) before the renderer ever sees the
@@ -254,7 +254,7 @@ export interface ShadowReconstructionOptions {
    */
   enabled?: boolean;
   /**
-   * Filter radius in SCENE UNITS (like `stepSize`/`bias`; the DOM maps the
+   * Filter radius in SCENE UNITS (like `bias`/`maxDistance`; the DOM maps the
    * public CSS-px value through the display DPR exactly once). Default 2
    * scene units; converted to integer texels once (`round(radius * dpr)`,
    * capped by `MAX_RECONSTRUCTION_RADIUS_TEXELS`).

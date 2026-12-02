@@ -213,6 +213,7 @@ soft の値は 1/255 に量子化した被覆率の平均で、GPU は f32 で�
 |---|---|---|---|
 | v1 導入 | ヘッダーのみ (`catalogVersion` 12 → 13、`policyTable` に `goldenQuantum` と新しい許容誤差) | なし (digest は不変) | 一致方針 v1 |
 | フェーズ 3-1 | 影のスイープ化。ヘッダー (`catalogVersion` 13 → 14: 半解像度の fixture 8 件を既定のソフトスイープの fixture 6 件に置き換え、`visibility-reconstructed` の説明から半解像度を削除) | `shadow-reconstruction-hard-thin-caster` の visibility / specular / lightingColor (他の 30 fixture は digest 不変) | sampling: 旧レイマーチは 0.5 単位ごとの連続位置で 2 次元の双線形補間を読み、幅 1 texel の遮蔽物の縁の傾斜も拾っていた。スイープは主軸方向に texel 中心だけを読むので、影の先端の列が 1 texel 動いた。旧方式との差: visibility 8/384 texel が 0↔1 (最大 1、平均 0.021)、specular 最大 4.9e-3 (平均 1.0e-4)、lightingColor 24/1536 チャンネル (最大 24 段、平均 0.375 段) |
+| 影のオプション削除 | ヘッダー (`catalogVersion` 14 → 15: fixture の影のオプションから削除済みの `stepSize` / `resolution` の指定を外した) | `shadow-reconstruction-hard-thin-caster` の全バッファ (digest に含まれる fixture のパラメータから `stepSize` が消えたため。他の 30 fixture は digest 不変) | contract: 値は変わらない。新しいコードで計算したバッファを旧パラメータで hash すると 31 fixture・258 バッファすべて旧 digest と一致し、probes も不変 |
 
 ## v2: 操作中の軽い段 (フェーズ 3-2)
 

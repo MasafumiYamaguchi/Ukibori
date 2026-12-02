@@ -463,8 +463,6 @@ function markdownReport(docs) {
     [
       ["shadowSamples", (c) => c.parameters.shadowSamples],
       ["maxDistance", (c) => c.parameters.maxDistance],
-      ["stepSize", (c) => c.parameters.stepSize],
-      ["theoreticalMaxSteps", (c) => c.parameters.theoreticalMaxSteps],
       ["steps", (c) => c.metrics.shadowSteps],
     ],
   );
@@ -473,17 +471,17 @@ function markdownReport(docs) {
     lines.push("");
     lines.push(
       "The travel axis is the CONFIGURED march budget (the sanitized maxDistance " +
-        "the pass packs): short 40 / medium 120 / long 300 scene units at stepSize 0.5. " +
+        "the pass packs): short 40 / medium 120 / long 300 scene units. " +
         "The dispatch step counts differ by construction; the MEASURED GPU cost can " +
         "saturate when scene bounds / early exits bound the effective ray travel " +
         "(configured budget != executed work).",
     );
     lines.push("");
-    lines.push("| Travel | Shadow samples | maxDistance | stepSize | Theoretical max steps | Shadow GPU ms | Dispatch step count |");
-    lines.push("|---|---|---|---|---|---|---|");
+    lines.push("| Travel | Shadow samples | maxDistance | Shadow GPU ms | Dispatch step count |");
+    lines.push("|---|---|---|---|---|");
     for (const r of travelRows) {
       lines.push(
-        `| ${r.label} | ${r.shadowSamples} | ${r.maxDistance} | ${r.stepSize} | ${r.theoreticalMaxSteps} | ${fmt(r.value)} | ${r.steps} |`,
+        `| ${r.label} | ${r.shadowSamples} | ${r.maxDistance} | ${fmt(r.value)} | ${r.steps} |`,
       );
     }
     lines.push("");

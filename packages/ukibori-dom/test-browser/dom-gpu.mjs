@@ -835,7 +835,7 @@ function runSvgGearScenario() {
         };
       });
       const visibility = lightScene(shadowScene, {
-        shadow: { stepSize: 0.25, bias: 0.1 },
+        shadow: { bias: 0.1 },
       }).visibility;
       for (const [index, pair] of pairs.entries()) {
         const toothHeight = shadowHeight.get(pair.toothSource[0], pair.toothSource[1], 0);

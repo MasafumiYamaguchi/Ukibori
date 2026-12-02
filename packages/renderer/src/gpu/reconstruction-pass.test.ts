@@ -165,12 +165,8 @@ function slabScene(angularRadius: number, samples: number): Scene {
   });
 }
 
-/**
- * Full height+shadow chain on one mock, returning the recon input fields.
- * The historical contract tests run the FULL-resolution soft raster; the
- * half-resolution upsample tests pass `"half"`.
- */
-function dispatchChain(mock: MockDevice, scene: Scene, resolution: "half" | "full" = "full") {
+/** Full height+shadow chain on one mock, returning the recon input fields. */
+function dispatchChain(mock: MockDevice, scene: Scene) {
   const encoded = encodeScene(scene, 1);
   const uploader = new SceneUploader(mock);
   uploader.upload(encoded);
@@ -185,7 +181,7 @@ function dispatchChain(mock: MockDevice, scene: Scene, resolution: "half" | "ful
     height: heightFields.height,
     casterHeight: heightFields.casterHeight,
     objectId: heightFields.objectId,
-    options: { samples: 8, resolution },
+    options: { samples: 8 },
   });
   const shadow = shadowPass.getSnapshot();
   return {

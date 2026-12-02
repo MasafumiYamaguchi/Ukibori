@@ -20,9 +20,9 @@ import type { Region } from "./types";
  * the CSS-space scene (every length x dpr, light direction unchanged). All
  * length-valued pipeline parameters must be mapped through the SAME
  * transform, otherwise dpr would change the physical result. The renderer's
- * shadow pass (#17) takes `stepSize` / `bias` / `maxDistance` in SCENE units,
- * so the DOM layer scales them by dpr (including the renderer's defaults for
- * step/bias, which the layer therefore makes explicit). `maxDistance` is
+ * shadow pass (#17) takes `bias` / `maxDistance` in SCENE units,
+ * so the DOM layer scales them by dpr (including the renderer's default
+ * bias, which the layer therefore makes explicit). `maxDistance` is
  * omitted when not configured: the renderer default is derived from the
  * (already dpr-scaled) scene diagonal, so it is invariant on its own.
  */
@@ -125,19 +125,14 @@ export function sanitizeDpr(dpr: number | undefined): number {
   return typeof dpr === "number" && Number.isFinite(dpr) && dpr >= 1 ? dpr : 1;
 }
 
-/** CSS-space shadow march step (deprecated since phase 3-1: the renderer ignores it). */
-export const DEFAULT_SHADOW_STEP_SIZE = 0.5;
 /** CSS-space self-shadow bias (renderer default 0.5 scene units at dpr 1). */
 export const DEFAULT_SHADOW_BIAS = 0.5;
 
 export interface ScaledShadowOptions {
-  stepSize: number;
   bias: number;
   maxDistance?: number;
   /** #41 area-light sample count, forwarded UNSCALED */
   samples?: 1 | 4 | 8 | 16;
-  /** shadow raster resolution, forwarded UNSCALED (deprecated: ignored by the renderer) */
-  resolution?: "half" | "full";
   /** #43 reconstruction options mapped to scene units (see `scaleShadowOptions`) */
   reconstruction?: { enabled?: boolean; radius: number; heightGate: number };
 }
@@ -154,10 +149,10 @@ export interface ScaledShadowOptions {
 /**
  * Map CSS-space shadow options (#17/#41/#43) through the dpr similarity transform.
  *
- * The renderer's shadow pass interprets `stepSize` / `bias` / `maxDistance`
+ * The renderer's shadow pass interprets `bias` / `maxDistance`
  * in SCENE units, and the scene is dpr-scaled by `buildScene`. To keep the
  * cast-shadow geometry identical in CSS space at any dpr, every configured
- * LENGTH is multiplied by dpr AND the renderer's defaults for step/bias are
+ * LENGTH is multiplied by dpr AND the renderer's default bias is
  * materialized here (0.5 CSS px) instead of being left to the renderer —
  * the renderer default is a fixed scene-unit value, so it would silently
  * shrink with dpr. `maxDistance` is only forwarded when configured; the
@@ -184,18 +179,14 @@ export interface ScaledShadowOptions {
  */
 export function scaleShadowOptions(
   options: {
-    stepSize?: number;
     bias?: number;
     maxDistance?: number;
     samples?: 1 | 4 | 8 | 16;
-    resolution?: "half" | "full";
     reconstruction?: { enabled?: boolean; radius?: number; heightGate?: number };
   },
   dpr: number,
 ): ScaledShadowOptions {
   const d = sanitizeDpr(dpr);
-  const stepSize =
-    (isFiniteStrictPositive(options.stepSize) ? options.stepSize! : DEFAULT_SHADOW_STEP_SIZE) * d;
   const bias =
     (isFiniteNonNegative(options.bias) ? options.bias! : DEFAULT_SHADOW_BIAS) * d;
   const maxDistance = isFiniteStrictPositive(options.maxDistance)
@@ -214,11 +205,9 @@ export function scaleShadowOptions(
     : RECONSTRUCTION_HEIGHT_GATE;
   const heightGate = rawGate * d;
   return {
-    stepSize,
     bias,
     ...(maxDistance !== undefined ? { maxDistance } : {}),
     ...(options.samples !== undefined ? { samples: options.samples } : {}),
-    ...(options.resolution !== undefined ? { resolution: options.resolution } : {}),
     reconstruction: {
       ...(options.reconstruction?.enabled !== undefined
         ? { enabled: options.reconstruction.enabled }

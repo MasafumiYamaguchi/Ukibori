@@ -250,7 +250,7 @@ const TALL_SCENE: SceneInput = {
   light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1 },
 };
 
-const BOUNDED_SHADOW = { maxDistance: 20, stepSize: 0.5, bias: 0.5 };
+const BOUNDED_SHADOW = { maxDistance: 20, bias: 0.5 };
 
 function tallScene(): Scene {
   return createScene({ ...TALL_SCENE });
@@ -770,7 +770,7 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
       ],
       light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1 },
     });
-    const zeroOptions = { maxDistance: 15, stepSize: 0.5, bias: 0.5 };
+    const zeroOptions = { maxDistance: 15, bias: 0.5 };
     const { device, pipeline } = setup();
     pipeline.render({ debugLightingOutputs: true, scene: zeroBase, dpr: 1, shadowOptions: zeroOptions, tileSize: 32 });
     const edited = createScene({
@@ -800,7 +800,6 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
   const SOFT_RECON_SHADOW = {
     ...BOUNDED_SHADOW,
     samples: 8 as const,
-    resolution: "full" as const,
     reconstruction: { enabled: true, radius: 2 },
   };
   // Phase 3-1: only the hard refinement (1-texel ring) runs on partial
@@ -868,7 +867,6 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
     const shadowOptions = {
       ...BOUNDED_SHADOW,
       samples: 8 as const,
-      resolution: "full" as const,
       reconstruction: { enabled: false },
     };
     const renderDisabled = (scene: Scene) =>
@@ -965,7 +963,6 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
     const disabledOpts = {
       ...BOUNDED_SHADOW,
       samples: 8 as const,
-      resolution: "full" as const,
       reconstruction: { enabled: false },
     };
     const stats = pipeline.render({ debugLightingOutputs: true, scene: moved, dpr: 1, shadowOptions: disabledOpts, tileSize: 32 });

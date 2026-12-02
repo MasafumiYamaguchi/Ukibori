@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createScene } from "../scene";
 import type { Scene } from "../scene";
+import type { ShadowOptions } from "../shadow";
 import { encodeScene, parseHeader } from "./encode";
 import { HEADER_SIZE, SURFACE_STRIDE } from "./layout";
 import { SceneUploader } from "./uploader";
@@ -315,25 +316,30 @@ describe("sanitizeShadowOptions — effective f32 option sanitization", () => {
     expect(o.bias).toBe(0.5);
     expect(o.maxDistance).toBe(Math.fround(Math.hypot(100, 80) / 0.5));
     expect(o.samples).toBe(4);
-    // deprecated options are reported as constants
-    expect(o.stepSize).toBe(0.5);
-    expect(o.resolution).toBe("full");
+    expect(Object.keys(o).sort()).toEqual(["bias", "maxDistance", "samples"]);
     expect(sanitizeShadowOptions({}, { ...ctx, lightXYLength: 0 }).maxDistance).toBe(Math.fround(Math.hypot(100, 80)));
   });
 
   it("f32-rounds representable values and falls back on invalid ones", () => {
-    const o = sanitizeShadowOptions({ bias: 0.1, maxDistance: 33.3, samples: 16, stepSize: 0.1, resolution: "half" }, ctx);
+    const o = sanitizeShadowOptions({ bias: 0.1, maxDistance: 33.3, samples: 16 }, ctx);
     expect(o.bias).toBe(Math.fround(0.1));
     expect(o.maxDistance).toBe(Math.fround(33.3));
     expect(o.samples).toBe(16);
-    expect(o.stepSize).toBe(0.5);
-    expect(o.resolution).toBe("full");
     const fallback = sanitizeShadowOptions({ bias: -1, maxDistance: Number.NaN, samples: 3 }, ctx);
     expect(fallback.bias).toBe(0.5);
     expect(fallback.maxDistance).toBe(Math.fround(Math.hypot(100, 80) / 0.5));
     expect(fallback.samples).toBe(4);
     expect(sanitizeShadowOptions({ maxDistance: 0 }, ctx).maxDistance).toBe(Math.fround(Math.hypot(100, 80) / 0.5));
     expect(sanitizeShadowOptions({ maxDistance: 1e300 }, ctx).maxDistance).toBe(Math.fround(Math.hypot(100, 80) / 0.5));
+  });
+
+  it("does not accept the removed ray-march step / half-resolution options (type level)", () => {
+    // @ts-expect-error the ray-march step option was removed (phase 3-1 sweeps)
+    const step: ShadowOptions = { stepSize: 0.5 };
+    // @ts-expect-error the half-resolution soft raster option was removed
+    const half: ShadowOptions = { resolution: "half" };
+    expect(Object.keys(sanitizeShadowOptions(step, ctx)).sort()).toEqual(["bias", "maxDistance", "samples"]);
+    expect(Object.keys(sanitizeShadowOptions(half, ctx)).sort()).toEqual(["bias", "maxDistance", "samples"]);
   });
 });
 

@@ -34,7 +34,7 @@ import {
   VISIBILITY_POLICY,
 } from "./parity-policy.mjs";
 
-export const CATALOG_VERSION = 14;
+export const CATALOG_VERSION = 15;
 
 // #48 adversarial ShadowPass fixtures.  The real-WebGPU parity harness uses
 // this explicit set as a runtime gate (rather than relying on fixture names
@@ -662,9 +662,7 @@ export function createCatalog(api) {
         })],
         light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius },
       }),
-      // (`resolution` is deprecated and ignored since phase 3-1; kept as the
-      // historical fixture input)
-      shadowOptions: { samples, resolution: "full" },
+      shadowOptions: { samples },
     };
   }
 
@@ -723,7 +721,7 @@ export function createCatalog(api) {
           ...lightOverrides,
         },
       }),
-      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 4 } },
+      shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 4 } },
     };
   }
 
@@ -902,9 +900,7 @@ export function createCatalog(api) {
         })],
         light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius },
       }),
-      // (`resolution` is deprecated and ignored since phase 3-1; kept as the
-      // historical fixture input)
-      shadowOptions: { samples, resolution: "full" },
+      shadowOptions: { samples },
     };
   }
 
@@ -977,8 +973,8 @@ export function createCatalog(api) {
       height: 16,
       field: synthHeight(16, 16, (x) => 0.55 * x),
       optionSets: [
-        { stepSize: 0.5, bias: 0, maxDistance: 100 },
-        { stepSize: 0.5, bias: 2, maxDistance: 100 },
+        { bias: 0, maxDistance: 100 },
+        { bias: 2, maxDistance: 100 },
       ],
       scene: shadowScene(16, 16, [
         // dummy casting surface: hasCasters = 1 (the shader marches using the
@@ -1029,7 +1025,7 @@ export function createCatalog(api) {
         elevation: 4,
         thickness: 6,
       }),
-    ], LIGHT_FROM_RIGHT, { stepSize: 0.5, bias: 0.5, maxDistance: 16 });
+    ], LIGHT_FROM_RIGHT, { bias: 0.5, maxDistance: 16 });
   }
 
   /**
@@ -1047,7 +1043,7 @@ export function createCatalog(api) {
         thickness: 6,
         shape: { kind: "roundedRect", radius: 1 },
       }),
-    ], LIGHT_FROM_LEFT, { stepSize: 0.25, bias: 0.5, maxDistance: 20 });
+    ], LIGHT_FROM_LEFT, { bias: 0.5, maxDistance: 20 });
   }
 
   /**
@@ -1065,7 +1061,7 @@ export function createCatalog(api) {
         elevation: 6,
         thickness: 6,
       }),
-    ], LIGHT_FROM_RIGHT, { stepSize: 0.5, bias: 0.5, maxDistance: 16 });
+    ], LIGHT_FROM_RIGHT, { bias: 0.5, maxDistance: 16 });
   }
 
   /**
@@ -1082,7 +1078,7 @@ export function createCatalog(api) {
         elevation: 1,
         thickness: 1,
       }),
-    ], { x: 1, y: 0, z: -0.2 }, { stepSize: 0.5, bias: 0, maxDistance: 4 });
+    ], { x: 1, y: 0, z: -0.2 }, { bias: 0, maxDistance: 4 });
   }
 
   /** Dense-frame hard/soft pair used to gate the AABB path on a real adapter. */
@@ -1097,7 +1093,7 @@ export function createCatalog(api) {
         shape: { kind: "roundedRect", radius: 4 },
         profile: { kind: "bevel" },
       }),
-    ], LIGHT_FROM_RIGHT, { stepSize: 0.5, bias: 0.5, maxDistance: 32, samples, resolution: "full" });
+    ], LIGHT_FROM_RIGHT, { bias: 0.5, maxDistance: 32, samples });
     return {
       ...base,
       scene: createScene({
@@ -1232,12 +1228,12 @@ export function createCatalog(api) {
       dpr: 1,
     },
     {
-      ...twoLevelScene(LIGHT_FROM_RIGHT, { stepSize: 0.25, bias: 0.25, maxDistance: 6 }),
+      ...twoLevelScene(LIGHT_FROM_RIGHT, { bias: 0.25, maxDistance: 6 }),
       name: "shadow-custom-options-a",
       dpr: 1,
     },
     {
-      ...twoLevelScene(LIGHT_FROM_RIGHT, { stepSize: 1, bias: 0, maxDistance: 20 }),
+      ...twoLevelScene(LIGHT_FROM_RIGHT, { bias: 0, maxDistance: 20 }),
       name: "shadow-custom-options-b",
       dpr: 1,
     },
@@ -1388,10 +1384,10 @@ export function createCatalog(api) {
       reconstructionOptions: { enabled: true, radius: 2 },
       reconstructionMode: 1,
     },
-    // non-dyadic step: pins the explicit f32-multiple march series
-    // (t = f32(k * stepSize)) end-to-end on the real GPU
+    // historically the non-dyadic ray-march step fixture (the step option was
+    // removed with the ray march; the id is kept)
     {
-      ...twoLevelScene(LIGHT_FROM_RIGHT, { stepSize: 0.1, bias: 0.25, maxDistance: 10 }),
+      ...twoLevelScene(LIGHT_FROM_RIGHT, { bias: 0.25, maxDistance: 10 }),
       name: "shadow-non-binary-step-0.1",
       dpr: 1,
     },
@@ -1408,67 +1404,67 @@ export function createCatalog(api) {
     shadowPrefixSynthFixture(
       "shadow-prefix-dz-positive-before-boundary",
       { x: 3, y: 0, z: 4 },
-      { stepSize: 0.5, bias: 0, maxDistance: 12 },
+      { bias: 0, maxDistance: 12 },
       { maxHeight: 1.59 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-dz-positive-after-boundary",
       { x: 3, y: 0, z: 4 },
-      { stepSize: 0.5, bias: 0, maxDistance: 12 },
+      { bias: 0, maxDistance: 12 },
       { maxHeight: 1.61 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-dz-zero",
       { x: 1, y: 0, z: 0 },
-      { stepSize: 0.5, bias: 0, maxDistance: 32 },
+      { bias: 0, maxDistance: 32 },
       { maxHeight: 4 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-dz-negative",
       { x: 3, y: 0, z: -4 },
-      { stepSize: 0.5, bias: 0, maxDistance: 12 },
+      { bias: 0, maxDistance: 12 },
       { maxHeight: 4 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-receiver-above-height",
       { x: 1, y: 0, z: 0 },
-      { stepSize: 0.5, bias: 0, maxDistance: 32 },
+      { bias: 0, maxDistance: 32 },
       { maxHeight: 4, receiverHeight: 5 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-small-positive-dz",
       { x: 1, y: 0, z: 1e-7 },
-      { stepSize: 0.3, bias: 0, maxDistance: 32 },
+      { bias: 0, maxDistance: 32 },
       { maxHeight: 4 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-large-valid-stepcount",
       { x: 1, y: 0, z: 0 },
-      { stepSize: 0.5, bias: 0, maxDistance: 4096 },
+      { bias: 0, maxDistance: 4096 },
       { maxHeight: 0, casterX0: 100, casterX1: 101, casterY0: 0, casterY1: 0 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-nondyadic-0.1",
       { x: 3, y: 0, z: 4 },
-      { stepSize: 0.1, bias: 0.25, maxDistance: 12 },
+      { bias: 0.25, maxDistance: 12 },
       { maxHeight: 4 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-nondyadic-0.3",
       { x: 4, y: 0, z: 3 },
-      { stepSize: 0.3, bias: 0.25, maxDistance: 12 },
+      { bias: 0.25, maxDistance: 12 },
       { maxHeight: 4 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-height-equality",
       { x: 3, y: 0, z: 4 },
-      { stepSize: 0.5, bias: 0, maxDistance: 12 },
+      { bias: 0, maxDistance: 12 },
       { maxHeight: 1.6 },
     ),
     shadowPrefixSynthFixture(
       "shadow-prefix-xy-height-same-step",
       { x: 4, y: 0, z: 3 },
-      { stepSize: 1, bias: 0, maxDistance: 24 },
+      { bias: 0, maxDistance: 24 },
       { maxHeight: 2.4, casterX0: 5, casterX1: 8 },
     ),
   ];
@@ -1943,11 +1939,7 @@ export function createCatalog(api) {
     // (128 * 0.25 = 32, 128 * 0.5 = 64, 128 * 0.75 = 96), so NO texel ever
     // lands on a halfway quantization boundary —the fixture stays portable
     // across WebGPU backends instead of depending on a rounding tie-break.
-    // resolution "full" deliberately DIFFERS from the renderer default
-    // ("half", which would upsample into non-dyadic values): if the
-    // fixture's shadowOptions stopped being forwarded to pipeline.render,
-    // the canvas would silently fall back to the half-resolution upsample
-    // and this fixture would fail. (samples=4 is now also the default.)
+    // (samples=4 is also the default.)
     // #43: the pipeline reconstructs the soft field by DEFAULT, which would
     // break this fixture's integral-product portability argument (recon
     // quotients are non-dyadic); this fixture tests the RAW dyadic field
@@ -1957,7 +1949,7 @@ export function createCatalog(api) {
     {
       name: "present-soft-shadow-custom-tint-alpha",
       ...softShadowScene(Math.fround(0.25), 4, 6),
-      shadowOptions: { samples: 4, resolution: "full", reconstruction: { enabled: false } },
+      shadowOptions: { samples: 4, reconstruction: { enabled: false } },
       dpr: 1,
       compositeOptions: { shadowColor: [200, 40, 220], shadowAlpha: 0.5 },
     },

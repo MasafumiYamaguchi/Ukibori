@@ -1685,7 +1685,7 @@ async function runReconstructionBenchmark(device) {
   };
   try {
     const shadowPass = new api.ShadowPass(device);
-    const shadowInput = { scene: encoded, bindings, ...inputs, options: { samples: RECON_BENCH_SAMPLES, resolution: "full" } };
+    const shadowInput = { scene: encoded, bindings, ...inputs, options: { samples: RECON_BENCH_SAMPLES } };
     shadowPass.dispatch(shadowInput);
     const shadowSnapshot = shadowPass.getSnapshot();
     const rawVisibilityBinding = {
@@ -2088,7 +2088,7 @@ async function runRetainedParity(device) {
  */
 function partialParityScene(edit) {
   const light = { direction: { x: 0, y: 0.1, z: 0.995 }, intensity: 1 };
-  const shadowOptions = { maxDistance: 40, stepSize: 0.5, bias: 0.5 };
+  const shadowOptions = { maxDistance: 40, bias: 0.5 };
   const panel = {
     id: "panel",
     position: { x: 0, y: 0 },
@@ -3211,7 +3211,7 @@ async function runRetainedMaterialChangeParity(device) {
       materials: { matte: red },
       light: { direction: { x: 0, y: 0.1, z: 0.995 }, intensity: 1 },
     });
-  const shadowOptions = { maxDistance: 40, stepSize: 0.5, bias: 0.5 };
+  const shadowOptions = { maxDistance: 40, bias: 0.5 };
   let pipeline = null;
   let canvas = null;
   try {
@@ -3359,7 +3359,7 @@ async function runLightColorParity(device) {
       materials: { matte: { baseColor: { r: 0.5, g: 0.5, b: 0.5 }, roughness: 0.5, metallic: 0 } },
       light: { direction: { x: 0, y: 0.1, z: 0.995 }, intensity: 1 },
     });
-  const shadowOptions = { maxDistance: 40, stepSize: 0.5, bias: 0.5 };
+  const shadowOptions = { maxDistance: 40, bias: 0.5 };
   let pipeline = null;
   let canvas = null;
   try {
@@ -3589,7 +3589,7 @@ async function runTileBenchmark(device) {
         },
       ],
     });
-  const shadowOptions = { maxDistance: 40, stepSize: 0.5, bias: 0.5 };
+  const shadowOptions = { maxDistance: 40, bias: 0.5 };
   const edits = {
     small: (scene) =>
       api.createScene({

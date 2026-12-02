@@ -121,7 +121,7 @@ export async function runCompositeParity(api, device) {
         const { scene, basePlane } = make(false);
         const compositeOptions = { ...(basePlane ? { basePlane } : {}), ...(finish ? { finish } : {}), ...(emissive ? { emissive } : {}), shadowColor: [20, 30, 50], shadowAlpha: 0.4 };
         const lightingOptions = pointLight ? { pointLight } : undefined;
-        const shadowOptions = { samples: 8, resolution: 'full' };
+        const shadowOptions = { samples: 8 };
         const label = `${name}/dpr${dpr}/${pointLight ? 'point' : 'dir'}/${JSON.stringify(finish ?? null)}/${JSON.stringify(emissive ?? null)}`;
         render({ scene, dpr, compositeOptions, lightingOptions, shadowOptions });
         const f = await fields();

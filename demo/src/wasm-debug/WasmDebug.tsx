@@ -47,7 +47,7 @@ const LARGE: SceneCfg = { width: 480, height: 300 };
 const SCENES: Record<string, SceneCfg> = { small: SMALL, large: LARGE };
 const DEFAULT_ITERATIONS = 5;
 
-const BENCH_OPTIONS = { shadow: { maxDistance: 18, stepSize: 0.5, bias: 0.5 } };
+const BENCH_OPTIONS = { shadow: { maxDistance: 18, bias: 0.5 } };
 
 /**
  * Build a representative scene. `variant` toggles geometry + light so two

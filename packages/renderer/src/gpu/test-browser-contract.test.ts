@@ -174,12 +174,12 @@ describe("parity.mjs + oracle.mjs — #27 shadow fixtures and harness hardening"
     }
   });
 
-  it("pins the +/-y edge-exit lights and the non-dyadic 0.1 step", () => {
+  it("pins the +/-y edge-exit lights and the historical non-dyadic step fixture", () => {
     // the y-lights must point along +y/-y so rays exit the bottom/top edge
     expect(catalogSource).toContain("twoLevelScene({ x: 0, y: 1, z: 1 })");
     expect(catalogSource).toContain("twoLevelScene({ x: 0, y: -1, z: 1 })");
-    // the 0.1 step pins the explicit f32-multiple march series
-    expect(catalogSource).toContain('stepSize: 0.1, bias: 0.25, maxDistance: 10');
+    expect(catalogSource).toContain('name: "shadow-non-binary-step-0.1"');
+    expect(catalogSource).toContain("bias: 0.25, maxDistance: 10 }");
   });
 
   it("exempts only the three intentional equality fixtures from the perturbation pre-check", () => {

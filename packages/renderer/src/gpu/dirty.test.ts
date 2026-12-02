@@ -496,13 +496,6 @@ describe("#43 geometry + global shadow/reconstruction change composition", () =>
   });
 
   it("keeps shadow-options alongside a geometry change (samples/bias/maxDistance)", () => {
-    // the deprecated stepSize / resolution options are ignored (phase 3-1)
-    for (const [prevOpts, nextOpts] of [
-      [{ stepSize: 0.5 }, { stepSize: 0.25 }],
-      [{ resolution: "half" }, { resolution: "full" }],
-    ] as const) {
-      expect(diffFrames(base, prevOpts, moved, nextOpts).reasons).not.toContain("shadow-options");
-    }
     for (const [prevOpts, nextOpts] of [
       [{ samples: 4 }, { samples: 16 }],
       [{ bias: 0.5 }, { bias: 1 }],

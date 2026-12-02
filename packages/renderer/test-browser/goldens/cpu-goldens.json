@@ -1,6 +1,6 @@
 {
   "format": "ukibori-cpu-goldens-v1",
-  "catalogVersion": 14,
+  "catalogVersion": 15,
   "policyTable": [
     {
       "buffer": "encodedHeader",
@@ -4925,7 +4925,6 @@
         },
         "options": {
           "shadow": {
-            "stepSize": 0.5,
             "bias": 0.5,
             "maxDistance": 16
           }
@@ -4937,7 +4936,7 @@
           "policy": "height",
           "tolerance": 0.0001,
           "kind": "f32",
-          "digest": "200661092e5d946dee7df2f605b75d26cdfe851681b6df5aa038d708287db4c6",
+          "digest": "c2a57f5842f5c8cbdb4450f246bdabb13b3c2912a3ba4e8b09b28f3e3a079076",
           "probes": [
             {
               "x": 0,
@@ -4967,7 +4966,7 @@
           "policy": "coverage",
           "tolerance": 0,
           "kind": "u32",
-          "digest": "d55497f2516d98d75f57d711b54f8d89b5a764e614ddbd31c9ea8d773dbb84fb",
+          "digest": "0e6a59451af9f24aac1d18aefdb04f6b8103c75647d811d0445f351f71f27431",
           "probes": [
             {
               "x": 0,
@@ -4997,7 +4996,7 @@
           "policy": "objectId",
           "tolerance": 0,
           "kind": "u32",
-          "digest": "c356816abfb17b99db6fa18c9db7ea7621e23bac6c27b89b5f6a4455896b1468",
+          "digest": "aab015b28a633c2fed84951ed98c80b6b15ab93ebcbf6f3a2d678e7d3b8bbbc2",
           "probes": [
             {
               "x": 0,
@@ -5027,7 +5026,7 @@
           "policy": "materialId",
           "tolerance": 0,
           "kind": "u32",
-          "digest": "b36efd6f1df004bb768b51c3c8975b65bfa4617ae10c4213abcdbda4ff245d0a",
+          "digest": "af31a24a06da3e34fdeeebcdde0dd6579534158642f8165eca672f57ac3c3c97",
           "probes": [
             {
               "x": 0,
@@ -5057,7 +5056,7 @@
           "policy": "casterHeight",
           "tolerance": 0.0001,
           "kind": "f32",
-          "digest": "2f293819cb4f8dc48ddc34ea5c89cad847ec3a9995afa2a3345a803df1534f5d",
+          "digest": "a7f214a1baf37f712756f45380c73e300b414c0d44c1661c0a8b042146bfb467",
           "probes": [
             {
               "x": 0,
@@ -5087,7 +5086,7 @@
           "policy": "normal",
           "tolerance": 0.0001,
           "kind": "f32",
-          "digest": "af641fcae3a663f7e2751f2de6690c26879530d4e2368ec695e1f77e6b509f33",
+          "digest": "234046cde60feaea0b5b962910293012e3b45eb74daf99bdd6b2c5f68fe77fb6",
           "probes": [
             {
               "x": 0,
@@ -5111,7 +5110,7 @@
           "policy": "visibility",
           "tolerance": 0,
           "kind": "f32",
-          "digest": "102a16f53753d778b07256d39318a1e2924cb720d8e0d165612145b6b7d78c8d",
+          "digest": "059ce1bbfb4c3a5fbe479bb13f346b71c4864b40c888408e0087e1791cc378be",
           "probes": [
             {
               "x": 0,
@@ -5141,7 +5140,7 @@
           "policy": "diffuse",
           "tolerance": 0.001,
           "kind": "f32",
-          "digest": "e2e36ba4e44d25bd07342d2d319afd7abe6774fa65de55312d11b713ba5b5ea0",
+          "digest": "4a9a68a9ac11a0cc0109a1f9a51d94aa73d7447bed89fefe16f4c49533c4a61f",
           "probes": [
             {
               "x": 0,
@@ -5171,7 +5170,7 @@
           "policy": "specular",
           "tolerance": 0.001,
           "kind": "f32",
-          "digest": "428ff65497bd7d15518c0d08349680edcddb5fa11bae5b1a3face9ab6e135fb7",
+          "digest": "c4e6967fbe09a8b3a1199eeed527896f930ac5fe83235937b70ea868b1e5c122",
           "probes": [
             {
               "x": 0,
@@ -5201,7 +5200,7 @@
           "policy": "lightingColor",
           "tolerance": 1,
           "kind": "u8",
-          "digest": "f188247607cb1bb6c4d0c597c52bd55a518f6d8a2b93beb8d9aea52728fac883",
+          "digest": "e4fc27cf7c41851f5836e32efee88a85b892c2c37edbc5a09ca5c2c9a9532c61",
           "probes": [
             {
               "x": 0,

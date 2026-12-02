@@ -357,7 +357,6 @@ export {
   sanitizeShadowSamples,
 } from "./shadow-sampling";
 export type {
-  ShadowResolution,
   ShadowSweepDirection,
   ShadowSweepFramePlan,
   ShadowSweepPlan,

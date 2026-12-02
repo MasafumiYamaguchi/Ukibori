@@ -499,7 +499,7 @@ describe("#43 partial-recompute halo propagation (CPU semantics)", () => {
       dpr: 1,
       renderWidth: 64,
       renderHeight: 128,
-      shadowOptions: { samples: SOFT_SAMPLES, maxDistance: 6, stepSize: 0.5, bias: 0.5 },
+      shadowOptions: { samples: SOFT_SAMPLES, maxDistance: 6, bias: 0.5 },
       tileSize: 8,
     });
     expect(plan.mode).toBe("partial");

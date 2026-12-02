@@ -1083,8 +1083,8 @@ describe("UkiboriDom — DOM integration", () => {
 
   it("setShadow fully replaces the option state (no stale merged fields)", () => {
     const layer = new UkiboriDom({ schedule: (cb) => cb(), observe: false });
-    layer.setShadow({ stepSize: 0.5, bias: 0.4, maxDistance: 120 });
-    expect(layer.debugShadowOptions()).toEqual({ stepSize: 0.5, bias: 0.4, maxDistance: 120 });
+    layer.setShadow({ samples: 8, bias: 0.4, maxDistance: 120 });
+    expect(layer.debugShadowOptions()).toEqual({ samples: 8, bias: 0.4, maxDistance: 120 });
     // A later call WITHOUT maxDistance must remove it — nothing is merged.
     layer.setShadow({ bias: 0.2 });
     expect(layer.debugShadowOptions()).toEqual({ bias: 0.2 });

@@ -70,13 +70,6 @@ export const DEFAULT_SHADOW_SAMPLES = 4;
  */
 export const SHADOW_SWEEP_ELEVATIONS = 4;
 
-/**
- * Deprecated (phase 3-1): the shadow raster is always the render extent; the
- * half-resolution soft raster no longer exists. Kept so `ShadowOptions`
- * stays source compatible.
- */
-export type ShadowResolution = "half" | "full";
-
 interface XYZ {
   x: number;
   y: number;

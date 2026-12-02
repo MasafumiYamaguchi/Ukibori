@@ -84,15 +84,6 @@ describe("computeVisibility on the two-level fixture", () => {
     expect(ctx.bias).not.toBe(0.1); // f64 differs; the f32 value matches a WGSL uniform
   });
 
-  it("accepts and ignores the deprecated stepSize option", () => {
-    const scene = sceneWithLight(LIGHT_FROM_RIGHT);
-    const height = twoLevelHeight();
-    const base = computeVisibility(scene, height);
-    for (const stepSize of [1e-40, 0.1, 0.5, 3, NaN]) {
-      expect(Array.from(computeVisibility(scene, height, { stepSize }).data)).toEqual(Array.from(base.data));
-    }
-  });
-
   it("reaches occluders that require t > the scene diagonal (default maxDistance = diagonal / |L.xy|)", () => {
     // tall occluder 13 units from the receiver (0.5, 8.5); |L.xy| = 0.5 so
     // t ≈ 26 at the occluder, beyond the scene diagonal (~22.6)
@@ -118,7 +109,7 @@ describe("computeVisibility on the two-level fixture", () => {
     const height = new HostBuffer({ width: 16, height: 16, channels: 1, format: "f32" });
     height.set(1, 0, 0, 0.1 + 0.2);
     const scene = sceneWithLight({ x: 1, y: 0, z: 0 });
-    const ray = traceShadowRay(scene, height, 0.5, 0.5, { bias: 0.3, stepSize: 0.5 });
+    const ray = traceShadowRay(scene, height, 0.5, 0.5, { bias: 0.3 });
     expect(ray.occluded).toBe(false);
   });
 

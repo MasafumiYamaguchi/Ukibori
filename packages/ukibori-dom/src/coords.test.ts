@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SHADOW_BIAS,
-  DEFAULT_SHADOW_STEP_SIZE,
   computeRegion,
   renderTargetSize,
   sanitizeDpr,
@@ -76,42 +75,31 @@ describe("sanitizeDpr", () => {
 });
 
 describe("scaleShadowOptions", () => {
-  it("materializes the renderer defaults for step/bias at 0.5 CSS px", () => {
+  it("materializes the renderer default bias at 0.5 CSS px", () => {
     expect(scaleShadowOptions({}, 1)).toEqual({
-      stepSize: 0.5,
       bias: 0.5,
       reconstruction: { radius: 2, heightGate: 0.5 },
     });
-    expect(DEFAULT_SHADOW_STEP_SIZE).toBe(0.5);
     expect(DEFAULT_SHADOW_BIAS).toBe(0.5);
   });
 
   it("scales every configured length by dpr (same CSS-space march)", () => {
-    const scaled = scaleShadowOptions({ stepSize: 0.75, bias: 0.4, maxDistance: 120 }, 2);
+    const scaled = scaleShadowOptions({ bias: 0.4, maxDistance: 120 }, 2);
     expect(scaled).toEqual({
-      stepSize: 1.5,
       bias: 0.8,
       maxDistance: 240,
       reconstruction: { radius: 4, heightGate: 1 },
     });
     // At dpr 1 the values pass through unchanged.
-    expect(scaleShadowOptions({ stepSize: 0.75, bias: 0.4, maxDistance: 120 }, 1)).toEqual({
-      stepSize: 0.75,
+    expect(scaleShadowOptions({ bias: 0.4, maxDistance: 120 }, 1)).toEqual({
       bias: 0.4,
       maxDistance: 120,
       reconstruction: { radius: 2, heightGate: 0.5 },
     });
   });
 
-  it("forwards resolution unscaled and only when specified", () => {
-    expect(scaleShadowOptions({ resolution: "full" }, 2).resolution).toBe("full");
-    expect(scaleShadowOptions({ resolution: "half" }, 3).resolution).toBe("half");
-    expect("resolution" in scaleShadowOptions({}, 2)).toBe(false);
-  });
-
   it("omits maxDistance when not configured (renderer derives it from the scaled diagonal)", () => {
     expect(scaleShadowOptions({}, 3)).toEqual({
-      stepSize: 1.5,
       bias: 1.5,
       reconstruction: { radius: 6, heightGate: 1.5 },
     });
@@ -119,8 +107,7 @@ describe("scaleShadowOptions", () => {
   });
 
   it("falls back to the CSS-space defaults for invalid configured values", () => {
-    expect(scaleShadowOptions({ stepSize: -1, bias: NaN, maxDistance: 0 }, 2)).toEqual({
-      stepSize: 1,
+    expect(scaleShadowOptions({ bias: NaN, maxDistance: 0 }, 2)).toEqual({
       bias: 1,
       reconstruction: { radius: 4, heightGate: 1 },
     });
@@ -136,7 +123,6 @@ describe("scaleShadowOptions", () => {
     // (0.5 CSS px) are ALWAYS materialized in scene units (the renderer's
     // own scene-unit default would shrink with dpr if left to it).
     expect(scaleShadowOptions({}, 1)).toEqual({
-      stepSize: 0.5,
       bias: 0.5,
       reconstruction: { radius: 2, heightGate: 0.5 },
     });

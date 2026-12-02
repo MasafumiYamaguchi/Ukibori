@@ -41,7 +41,7 @@ import {
   sanitizeAngularRadius,
   sanitizeShadowSamples,
 } from "../shadow-sampling";
-import type { ShadowResolution, ShadowSweepFramePlan } from "../shadow-sampling";
+import type { ShadowSweepFramePlan } from "../shadow-sampling";
 import {
   SHADOW_DECIMATED_WORKGROUP_SIZE,
   SHADOW_FINALIZE_WGSL,
@@ -98,8 +98,7 @@ import {
  *
  * `sanitizeShadowOptions` maps the options to finite f32 values: `bias`
  * (default 0.5, >= 0), `maxDistance` (default `sceneDiagonal / |L.xy|`),
- * `samples` ({1,4,8,16}, default 4). `stepSize` and `resolution` are
- * deprecated and ignored (reported as 0.5 / "full").
+ * `samples` ({1,4,8,16}, default 4).
  *
  * ## Retention
  *
@@ -136,7 +135,6 @@ const DEFAULT_MAX_WORKGROUPS = 65535;
 /** Smallest legal allocation for pass-owned buffers. */
 const MIN_PASS_ALLOCATION_BYTES = 16;
 
-const DEPRECATED_STEP_SIZE = 0.5;
 const DEFAULT_BIAS = 0.5;
 
 /** Host binding view of a #25 scalar field output (narrow structural type). */
@@ -163,14 +161,10 @@ export interface ShadowFieldBinding {
 
 /** Effective (sanitized + f32-rounded) shadow options actually dispatched. */
 export interface ShadowEffectiveOptions {
-  /** deprecated: always 0.5 (the sweep has no step option) */
-  readonly stepSize: number;
   readonly bias: number;
   readonly maxDistance: number;
   /** sanitized area-light sample count ({1,4,8,16}; default 4): azimuth sweeps */
   readonly samples: number;
-  /** deprecated: always "full" (the field is always render resolution) */
-  readonly resolution: ShadowResolution;
 }
 
 /** Sanitization context. */
@@ -298,11 +292,9 @@ export function sanitizeShadowOptions(
     ctx.lightXYLength > 1e-6 ? ctx.sceneDiagonal / ctx.lightXYLength : ctx.sceneDiagonal,
   );
   return {
-    stepSize: DEPRECATED_STEP_SIZE,
     bias: sanitizeF32NonNegative(options.bias, DEFAULT_BIAS),
     maxDistance: sanitizeF32StrictPositive(options.maxDistance, defaultMaxDistance),
     samples: sanitizeShadowSamples(options.samples),
-    resolution: "full",
   };
 }
 

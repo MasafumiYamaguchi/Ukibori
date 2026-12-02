@@ -25,7 +25,7 @@ const api = hasBundle ? await import(new URL(`file://${bundlePath}`).href) : nul
 
 const WIDTH = 640;
 const HEIGHT = 360;
-const SHADOW_OPTIONS = { maxDistance: 40, stepSize: 0.5, bias: 0.5 };
+const SHADOW_OPTIONS = { maxDistance: 40, bias: 0.5 };
 
 describe("presentation shader width contract", () => {
   it("embeds the configured width as the indexing stride (P1)", () => {

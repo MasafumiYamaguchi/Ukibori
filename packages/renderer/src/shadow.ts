@@ -12,7 +12,7 @@ import {
   sweepLineFraction,
   sweepLineOffset,
 } from "./shadow-sampling";
-import type { ShadowResolution, ShadowSweepFramePlan, ShadowSweepPlan } from "./shadow-sampling";
+import type { ShadowSweepFramePlan, ShadowSweepPlan } from "./shadow-sampling";
 
 /**
  * Cast shadows by height-field SWEEPS (phase 3-1) — the CPU reference of the
@@ -83,11 +83,6 @@ import type { ShadowResolution, ShadowSweepFramePlan, ShadowSweepPlan } from "./
 
 export interface ShadowOptions {
   /**
-   * Deprecated (phase 3-1): accepted and ignored. The sweep always advances
-   * one render texel per step; there is no ray-march step any more.
-   */
-  stepSize?: number;
-  /**
    * Maximum shadow reach along the light direction in scene units (default:
    * sceneDiagonal / |L.xy|, i.e. unbounded). An occluder farther than
    * `maxDistance * |L.xy|` horizontally does not shadow a receiver.
@@ -110,11 +105,6 @@ export interface ShadowOptions {
    * the option is accepted and ignored there.
    */
   reconstruction?: ShadowReconstructionOptions;
-  /**
-   * Deprecated (phase 3-1): accepted and ignored. The visibility field is
-   * always computed at the render resolution.
-   */
-  resolution?: ShadowResolution;
 }
 
 /** Shadow-pass options including the ownership/caster buffers (#18 castsShadow/receivesShadow). */

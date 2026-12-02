@@ -60,7 +60,7 @@ const DEFAULT_SCENE: SceneCfg = {
 // Bounded shadow maxDistance keeps the #32 down-light halo small enough
 // that a small local edit takes the partial path (the default scene-
 // diagonal maxDistance would legitimately force the full path).
-const DEMO_SHADOW = { maxDistance: 18, stepSize: 0.5, bias: 0.5 };
+const DEMO_SHADOW = { maxDistance: 18, bias: 0.5 };
 
 function makeScene(cfg: SceneCfg) {
   return createScene({

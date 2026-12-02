@@ -353,8 +353,8 @@ async function suiteStage() {
   try {
     const series = await benchUpdateFrame(
       pipeline,
-      { scene: primer, dpr: 1, shadowOptions: { samples: 8, maxDistance: 200, stepSize: 0.5, bias: 0.5 } },
-      { scene, dpr: 1, shadowOptions: { samples: 8, maxDistance: 200, stepSize: 0.5, bias: 0.5 } },
+      { scene: primer, dpr: 1, shadowOptions: { samples: 8, maxDistance: 200, bias: 0.5 } },
+      { scene, dpr: 1, shadowOptions: { samples: 8, maxDistance: 200, bias: 0.5 } },
     );
     const first = series[0];
     const snapshot = snapshotWorkgroups(pipeline);
@@ -571,7 +571,7 @@ async function suiteResolution() {
         {
           scene,
           dpr: 1,
-          shadowOptions: { samples: 4, maxDistance: 300, stepSize: 0.5, bias: 0.5 },
+          shadowOptions: { samples: 4, maxDistance: 300, bias: 0.5 },
         },
       );
       const first = series[0];
@@ -876,8 +876,8 @@ async function suiteShadow() {
       try {
         const series = await benchUpdateFrame(
           pipeline,
-          { scene: primer, dpr: 1, shadowOptions: { samples: 4, maxDistance: 200, stepSize: 0.5, bias: 0.5 } },
-          { scene, dpr: 1, shadowOptions: { samples, maxDistance: 200, stepSize: 0.5, bias: 0.5 } },
+          { scene: primer, dpr: 1, shadowOptions: { samples: 4, maxDistance: 200, bias: 0.5 } },
+          { scene, dpr: 1, shadowOptions: { samples, maxDistance: 200, bias: 0.5 } },
         );
         const snap = pipeline.getSnapshot();
         pushCase(
@@ -919,7 +919,6 @@ async function suiteShadow() {
 //   long   = 300
 // (within the renderer's sanitized maxDistance range)
   const TRAVEL_MAX_DISTANCE = { short: 40, medium: 120, long: 300 };
-  const TRAVEL_STEP_SIZE = 0.5;
   for (const travel of ["short", "medium", "long"]) {
     const { canvas, context, canvasFormat } = makeCanvas();
     const pipeline = new api.GpuScenePipeline(device, context, canvasFormat);
@@ -929,16 +928,15 @@ async function suiteShadow() {
     );
     const maxDistance = TRAVEL_MAX_DISTANCE[travel];
     const primerMaxDistance = TRAVEL_MAX_DISTANCE[travel === "short" ? "long" : "short"];
-    const theoreticalMaxSteps = Math.ceil(maxDistance / TRAVEL_STEP_SIZE);
     try {
       const series = await benchUpdateFrame(
         pipeline,
         {
           scene: primer,
           dpr: 1,
-          shadowOptions: { samples: 8, maxDistance: primerMaxDistance, stepSize: TRAVEL_STEP_SIZE },
+          shadowOptions: { samples: 8, maxDistance: primerMaxDistance },
         },
-        { scene, dpr: 1, shadowOptions: { samples: 8, maxDistance, stepSize: TRAVEL_STEP_SIZE } },
+        { scene, dpr: 1, shadowOptions: { samples: 8, maxDistance } },
       );
       const snap = pipeline.getSnapshot();
       pushCase(
@@ -947,8 +945,6 @@ async function suiteShadow() {
           suite: "shadow",
           travel,
           maxDistance,
-          stepSize: TRAVEL_STEP_SIZE,
-          theoreticalMaxSteps,
           // the ray sample count per texel, kept SEPARATE from the
           // statistical benchmark sample count (`samples` below)
           shadowSamples: 8,
@@ -981,28 +977,28 @@ async function suiteShadow() {
       scene: shadowDenseCasterScene,
       sceneFamily: SCENE_FAMILIES.shadowDenseCaster,
       angularRadius: 0.15,
-      shadowOptions: { samples: 8, maxDistance: 200, stepSize: 0.5, bias: 0.5 },
+      shadowOptions: { samples: 8, maxDistance: 200, bias: 0.5 },
     },
     {
       id: "near-blocker",
       scene: shadowNearBlockerScene,
       sceneFamily: SCENE_FAMILIES.shadowNearBlocker,
       angularRadius: 0,
-      shadowOptions: { samples: 1, maxDistance: 200, stepSize: 0.5, bias: 0.5 },
+      shadowOptions: { samples: 1, maxDistance: 200, bias: 0.5 },
     },
     {
       id: "max-height-fast-exit",
       scene: shadowMaxHeightFastExitScene,
       sceneFamily: SCENE_FAMILIES.shadowMaxHeightFastExit,
       angularRadius: 0,
-      shadowOptions: { samples: 1, maxDistance: 300, stepSize: 0.5, bias: 0.5 },
+      shadowOptions: { samples: 1, maxDistance: 300, bias: 0.5 },
     },
     {
       id: "dense-overlap",
       scene: shadowDenseOverlapScene,
       sceneFamily: SCENE_FAMILIES.shadowDenseOverlap,
       angularRadius: 0.15,
-      shadowOptions: { samples: 8, maxDistance: 200, stepSize: 0.5, bias: 0.5 },
+      shadowOptions: { samples: 8, maxDistance: 200, bias: 0.5 },
     },
   ];
   for (const worst of worstCases) {
@@ -1034,7 +1030,6 @@ async function suiteShadow() {
           shadowSamples: worst.shadowOptions.samples,
           angularRadius: worst.angularRadius,
           maxDistance: worst.shadowOptions.maxDistance,
-          stepSize: worst.shadowOptions.stepSize,
           bias: worst.shadowOptions.bias,
           warmups: WARMUP,
           samples: SAMPLES,
@@ -1082,14 +1077,12 @@ async function suiteReconstruction() {
       const caseOptions = {
         samples: 8,
         maxDistance: 200,
-        stepSize: 0.5,
         bias: 0.5,
         reconstruction: { enabled: true, radius },
       };
       const primerOptions = {
         samples: 8,
         maxDistance: 200,
-        stepSize: 0.5,
         bias: 0.5,
         reconstruction: { enabled: true, radius: primerRadius },
       };
@@ -1141,7 +1134,7 @@ async function suiteReconstruction() {
     const hardScene = sceneFor(() => simpleRoundedRectScene({ width: WIDTH, height: HEIGHT }));
     const { canvas, context, canvasFormat } = makeCanvas();
     const pipeline = new api.GpuScenePipeline(device, context, canvasFormat);
-    const activeOptions = { samples: 8, maxDistance: 200, stepSize: 0.5, bias: 0.5, reconstruction: { enabled: true, radius: 2 } };
+    const activeOptions = { samples: 8, maxDistance: 200, bias: 0.5, reconstruction: { enabled: true, radius: 2 } };
     try {
       const series = await benchUpdateFrame(
         pipeline,
@@ -1555,7 +1548,7 @@ const PARTIAL_GROW_EDITS = [1, 2, 4, 7];
 
 async function suitePartial() {
   const base = sceneFor(() => partialEditScene({ width: WIDTH, height: HEIGHT }));
-  const shadowOptions = { maxDistance: 40, stepSize: 0.5, bias: 0.5 };
+  const shadowOptions = { maxDistance: 40, bias: 0.5 };
   const casesSpec = [
     ...PARTIAL_MOVE_EDITS.map((edit) => ({ id: `move-${edit}`, edit, grow: 0 })),
     ...PARTIAL_GROW_EDITS.map((grow) => ({ id: `grow-${grow}`, edit: 0, grow })),
@@ -1854,7 +1847,6 @@ async function runDynamicLightCase({
           ? "production-default-sceneDiagonal/lightXYLength"
           : "explicit-microbenchmark",
         effectiveMaxDistance: snap.shadowPass.options.maxDistance,
-        effectiveStepSize: snap.shadowPass.options.stepSize,
         reconstructionRadius: shadowOptions.reconstruction.radius,
         warmups: WARMUP,
         samples: SAMPLES,
@@ -1877,7 +1869,6 @@ async function runDynamicLightCase({
         surfaceCount: measuredScene.surfaces.length,
         casterCount: casting.length,
         effectiveMaxDistance: snap.shadowPass.options.maxDistance,
-        effectiveStepSize: snap.shadowPass.options.stepSize,
         displayDpr,
         pipelineDpr,
         acceptance,
@@ -1899,7 +1890,6 @@ async function suiteDynamicLight() {
     shadowOptions: {
       samples: 8,
       maxDistance: 200,
-      stepSize: 0.5,
       bias: 0.5,
       reconstruction: { enabled: true, radius: 2 },
     },
@@ -1914,7 +1904,6 @@ async function suiteDynamicLight() {
     pipelineDpr: 1,
     shadowOptions: {
       samples: 8,
-      stepSize: 1,
       bias: 1,
       reconstruction: { enabled: true, radius: 4 },
     },
@@ -1935,7 +1924,7 @@ async function suiteDynamicLight() {
  * for GPU completion so the measured host time never includes back-pressure.
  */
 async function suiteFrameValues() {
-  const shadowOptions = { samples: 8, stepSize: 1, bias: 1, reconstruction: { enabled: true, radius: 4 } };
+  const shadowOptions = { samples: 8, bias: 1, reconstruction: { enabled: true, radius: 4 } };
   // (1) the production-shaped dynamic-light scene (small encoding), and
   // (2) a mask-heavy scene whose ~2.4 MB f32 mask payload matches the size
   //     of the demo's A rough (where encode/fingerprint/diff dominate).

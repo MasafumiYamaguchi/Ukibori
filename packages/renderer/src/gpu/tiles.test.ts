@@ -97,7 +97,7 @@ function diff(a: Uint8Array, b: Uint8Array) {
   return diffEncodedScenes(a, b);
 }
 
-const smallShadowOptions = { maxDistance: 20, stepSize: 0.5, bias: 0.5 };
+const smallShadowOptions = { maxDistance: 20, bias: 0.5 };
 
 // ---------------------------------------------------------------------------
 // Tile grid: indexing, edge clipping, deterministic bin membership
@@ -859,7 +859,7 @@ describe("#32 binSurfaceIndices — conservative candidate bins", () => {
       dpr: 1,
       renderWidth: 100,
       renderHeight: 200,
-      shadowOptions: { maxDistance: 15, stepSize: 0.5, bias: 0.5 },
+      shadowOptions: { maxDistance: 15, bias: 0.5 },
       tileSize: 32,
     });
     expect(plan.mode).toBe("partial");
@@ -1065,7 +1065,7 @@ describe("#43 planPartialScene — soft scenes use the sampled-union halo", () =
     return encodeScene(softScene(input), 1).bytes;
   }
 
-  const softOptions = { maxDistance: 24, stepSize: 0.5, bias: 0.5, samples: 8 as const };
+  const softOptions = { maxDistance: 24, bias: 0.5, samples: 8 as const };
 
   it("plans a strictly wider dirty rect than the center-only expansion", () => {
     const prevBytes = softEncoded({});

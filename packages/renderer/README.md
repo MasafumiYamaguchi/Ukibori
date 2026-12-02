@@ -275,7 +275,8 @@ height + caster height -> sweeps along the light's horizontal direction -> visib
   the caster field at the major texel center, linear along the minor axis.
   Defaults: `bias = 0.5`, `maxDistance` unbounded (`sceneDiagonal / |L.xy|`);
   a finite `maxDistance` becomes an exact window (van Herk / Gil-Werman).
-  `stepSize` is deprecated and ignored.
+  (The former ray-march step and half-resolution shadow options were
+  removed.)
 - Soft shadows (#41): a light with `angularRadius > 0` is sampled with
   `samples` sweeps across the disk (equal-area strips; default 4), each
   evaluating `SHADOW_SWEEP_ELEVATIONS` (4) slopes along the light at once;

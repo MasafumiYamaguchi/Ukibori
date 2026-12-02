@@ -223,11 +223,6 @@ export interface SurfaceImage {
  * back to the defaults (bias 0.5 CSS px; maxDistance derived from the scene
  * diagonal). `samples` (#41) is a COUNT — it is forwarded UNSCALED. */
 export interface DomShadowOptions {
-  /**
-   * Deprecated (phase 3-1): accepted and ignored. Shadows are computed by
-   * sweeps that advance one device pixel per step; there is no march step.
-   */
-  stepSize?: number;
   /** Maximum shadow reach along the light (CSS px; default: unbounded). */
   maxDistance?: number;
   bias?: number;
@@ -238,11 +233,6 @@ export interface DomShadowOptions {
    * back to the renderer default (4). 1 = hard shadows.
    */
   samples?: 1 | 4 | 8 | 16;
-  /**
-   * Deprecated (phase 3-1): accepted and ignored. The shadow is always
-   * computed at the render resolution.
-   */
-  resolution?: "half" | "full";
   /**
    * #43 edge-aware penumbra reconstruction of the SOFT visibility field.
    *

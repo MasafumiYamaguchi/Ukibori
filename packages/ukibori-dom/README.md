@@ -75,9 +75,9 @@ scroll offsets. Consequences:
   the texel size and whose CSS size equals the region size (DPR-crisp);
 - **DPR invariance of the shadow pass**: the scene is the dpr-scaled
   similarity image of the CSS-space scene, so every length-valued shadow
-  parameter (#17 `stepSize` / `bias` / `maxDistance`) is mapped through the
-  same transform (`scaleShadowOptions`). The renderer's step/bias defaults
-  are materialized at 0.5 CSS px so they cannot silently shrink with dpr;
+  parameter (#17 `bias` / `maxDistance`) is mapped through the
+  same transform (`scaleShadowOptions`). The renderer's bias default
+  is materialized at 0.5 CSS px so they cannot silently shrink with dpr;
   `maxDistance` is forwarded only when configured (the renderer default is
   derived from the already-scaled scene diagonal). A dpr 1 vs dpr 2
   regression proves the same CSS-space shadow geometry;

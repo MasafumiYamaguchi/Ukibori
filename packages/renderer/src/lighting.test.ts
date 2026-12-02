@@ -488,10 +488,10 @@ describe("#43 lightScene reconstruction consumption (CPU oracle semantics)", () 
       };
     };
     // soft + enabled (phase 3-1): the sweep visibility is consumed RAW (the
-    // soft bilateral filter no longer runs; `resolution` is ignored)
+    // soft bilateral filter no longer runs)
     const softScene = sceneWith(0.2);
     const soft = lightScene(softScene, {
-      shadow: { samples: 8, resolution: "half", reconstruction: { enabled: true, radius: 2 } },
+      shadow: { samples: 8, reconstruction: { enabled: true, radius: 2 } },
     });
     const softRaw = rawFor(softScene);
     const { width, height } = soft.visibility!.spec;
@@ -537,7 +537,7 @@ describe("#43 lightScene reconstruction consumption (CPU oracle semantics)", () 
 
     // disabled: visibility stays the raw field of the same soft scene
     const disabled = lightScene(softScene, {
-      shadow: { samples: 8, resolution: "full", reconstruction: { enabled: false } },
+      shadow: { samples: 8, reconstruction: { enabled: false } },
     });
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
@@ -550,7 +550,7 @@ describe("#43 lightScene reconstruction consumption (CPU oracle semantics)", () 
       [softScene, softRaw.raw, 8],
     ] as const) {
       const radiusZero = lightScene(scene, {
-        shadow: { samples, resolution: "full", reconstruction: { enabled: true, radius: 0 } },
+        shadow: { samples, reconstruction: { enabled: true, radius: 0 } },
       });
       for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
