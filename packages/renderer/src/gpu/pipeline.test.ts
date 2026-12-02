@@ -320,7 +320,7 @@ describe("GpuScenePipeline —full-chain orchestrator", () => {
     expect(stats.renderHeight).toBe(80);
     expect(stats.dpr).toBe(1);
     expect(stats.upload.allocationCount).toBe(5);
-    expect(stats.height.composePasses).toBe(5);
+    expect(stats.height.composePasses).toBe(2);
     expect(stats.normal.allocationCount).toBe(2);
     expect(stats.shadow.allocationCount).toBe(4); // uniform, output, coverage planes, packed height pairs
     // phase 2-2: no lighting compute pass (and no lighting color buffer) by
@@ -461,15 +461,15 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.retained).toBe(false);
     expect(device.submits).toHaveLength(1);
     // per-frame profile: one dispatch per compute pass (height = sdf(0) +
-    // compose(5); normal/shadow/reconstruction = 1 each; phase 2-2: the
+    // compose(2); normal/shadow/reconstruction = 1 each; phase 2-2: the
     // lighting is computed inside the composite render pass) and ONE
     // queue.submit for the whole frame (upload only writeBuffer -> 0)
-    expect(stats.frame.dispatchCount).toBe(8);
+    expect(stats.frame.dispatchCount).toBe(5);
     expect(stats.frame.submissions).toBe(1);
     expect(stats.frame.bytesUploaded).toBeGreaterThan(0);
     expect(stats.frame.newAllocations).toBeGreaterThan(0);
     expect(stats.totals.frames).toBe(1);
-    expect(stats.totals.dispatches).toBe(8);
+    expect(stats.totals.dispatches).toBe(5);
     expect(stats.totals.submissions).toBe(1);
     // all durations are labeled host (wall-clock) values
     for (const stage of ["upload", "height", "normal", "shadow", "lighting", "presentation"] as const) {
@@ -550,7 +550,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(stats.invalidation.executed).toHaveLength(7);
     expect(stats.invalidation.retained).toBe(false);
     expect(stats.upload.bytesUploaded).toBeGreaterThan(0);
-    expect(stats.height.composePasses).toBe(5);
+    expect(stats.height.composePasses).toBe(2);
     expect(device.submits.length).toBe(2);
   });
 
@@ -689,7 +689,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     expect(recovered.invalidation.reasons).toEqual(["first-frame"]);
     expect(recovered.invalidation.executed).toHaveLength(7);
     expect(recovered.upload.bytesUploaded).toBeGreaterThan(0);
-    expect(recovered.height.composePasses).toBe(5);
+    expect(recovered.height.composePasses).toBe(2);
     const snapshot = pipeline.getSnapshot();
     // every downstream stage shares the fresh per-dispatch provenance
     expect(snapshot.normalPass.provenance).toBe(snapshot.heightPass.provenance);
@@ -700,7 +700,7 @@ describe("GpuScenePipeline —#31 dirty-pass scheduling and retained resources",
     const replayA = pipeline.render({ scene: sceneA(), dpr: 1 });
     expect(replayA.invalidation.executed).toHaveLength(7);
     expect(replayA.upload.bytesUploaded).toBeGreaterThan(0);
-    expect(replayA.height.composePasses).toBe(5);
+    expect(replayA.height.composePasses).toBe(2);
     expect(pipeline.getSnapshot().heightPass.provenance).not.toBe(snapshot.heightPass.provenance);
   });
 
@@ -1055,7 +1055,7 @@ describe("debugForceFull benchmark seam (#46)", () => {
     expect(device.submits.length).toBeGreaterThan(submitsBefore);
     expect(device.writes.length).toBeGreaterThan(writesBefore);
     expect(stats.upload.bytesUploaded).toBeGreaterThan(0);
-    expect(stats.height.composePasses).toBe(5);
+    expect(stats.height.composePasses).toBe(2);
     expect(stats.normal.workgroupCountX).toBeGreaterThan(0);
     expect(stats.shadow.workgroupCountX).toBeGreaterThan(0);
     // phase 2-2: the lighting runs inside the composite render pass

@@ -24,11 +24,8 @@ import type { ValidatedSceneToken } from "./validate";
 import { endStage, stageEncoder } from "./frame-recorder";
 import type { GpuFrameRecorder } from "./frame-recorder";
 import {
-  COMPOSE_CASTER_HEIGHT_WGSL,
-  COMPOSE_COVERAGE_WGSL,
-  COMPOSE_HEIGHT_WGSL,
-  COMPOSE_MATERIAL_ID_WGSL,
-  COMPOSE_OBJECT_ID_WGSL,
+  COMPOSE_ATTRIBUTES_WGSL,
+  COMPOSE_OWNERS_WGSL,
   HEIGHT_PASS_PARAMS_BYTE_LENGTH,
   MASK_META_CANDIDATE_BASE,
   MASK_META_FULL_SENTINEL,
@@ -61,24 +58,29 @@ import {
  * ## Passes and the per-stage storage limit
  *
  * `maxStorageBuffersPerShaderStage` has a SPEC MINIMUM of 8, so the
- * composition stage is split into FIVE output-specific compute passes:
+ * five outputs cannot be written by one stage (the owner search alone
+ * reads five storage buffers). The composition is TWO compute passes that
+ * resolve each texel's owners exactly once:
  *
  * - mask-SDF stage (only when the scene has masks): THREE compute passes
  *   (seed rows, seed columns, bounded refine; see `MASK_SDF_WGSL`) sharing
  *   one layout: 5 scene storage + maskMeta + maskWorkspace +
  *   maskSeedScratch = 8. They run back-to-back in one encoder and count as
  *   ONE `maskSdfPasses` (the SDF was regenerated this frame)
- * - compose passes x5 (height f32, coverage u32, objectId u32,
- *   materialId u32, casterHeight f32), one per output allocation: 5 scene
- *   storage + maskMeta + maskWorkspace + exactly ONE output storage = 8,
- *   plus the uniform (uniforms do not count toward the limit)
+ * - owners pass (`COMPOSE_OWNERS_WGSL`): one candidate loop resolves the
+ *   deterministic full owner AND the caster-only owner (casting raised
+ *   surfaces plus every inset modifier, the `casterOwnerAt` rules, so a
+ *   non-casting top surface never hides a lower casting surface) and writes
+ *   height f32, objectId u32 and casterHeight f32. Storage: scene subset
+ *   {header, surfaces, masks} + maskMeta + maskWorkspace + 3 outputs = 8
+ * - attributes pass (`COMPOSE_ATTRIBUTES_WGSL`): derives coverage u32 and
+ *   materialId u32 from that objectId, with no owner search. Storage: scene
+ *   subset {header, surfaces, materials} + objectId + 2 outputs = 6
  *
- * Every full-field compose pass recomputes the deterministic owner from the
- * same pure scene+texel function, so all four full outputs agree; the
- * caster-height pass independently recomputes a CASTER-ONLY owner (surfaces
- * with the ABI `FLAG_CASTS_SHADOW` bit only, see `casterOwnerAt`), so a
- * non-casting top surface never hides a lower casting surface;
- * `getSnapshot().lastDispatch.composePasses` is 5. Each output lives in its
+ * The uniform does not count toward the limit. The outputs are bit-identical
+ * to the five historical per-output passes (`COMPOSE_*_WGSL`, proven on a
+ * real adapter by `test-browser/fused-compose-parity.mjs`);
+ * `getSnapshot().lastDispatch.composePasses` is 2. Each output lives in its
  * own allocation; all outputs are `STORAGE | COPY_SRC | COPY_DST`, never
  * mapped, and exposed through the stable read-only snapshot for later
  * passes (#26/#27 and beyond).
@@ -142,7 +144,7 @@ const U32_MAX = 0xffffffff;
 /**
  * Storage buffers per shader stage required by this pass: the spec minimum
  * of `maxStorageBuffersPerShaderStage` (8). The SDF stage (seed scratch
- * included) and every compose stage use exactly 8.
+ * included) and the owners pass use exactly 8, the attributes pass 6.
  */
 const REQUIRED_STORAGE_BUFFERS_PER_STAGE = 8;
 
@@ -306,7 +308,7 @@ export interface HeightPassLastDispatch {
   readonly totalMaskCells: number;
   /** 1 when regenerated, 0 when retained or mask-free. */
   readonly maskSdfPasses: number;
-  /** 5: height, coverage, objectId, materialId, casterHeight — one compute pass per output */
+  /** 2: the owners pass (height, objectId, casterHeight) and the attributes pass (coverage, materialId) */
   readonly composePasses: number;
 }
 
@@ -444,18 +446,21 @@ type AllocationName =
   | "outMaterialId"
   | "outCasterHeight";
 
-/** Compose passes in dispatch order; one per output allocation. */
-const COMPOSE_PASSES: ReadonlyArray<{
-  readonly name: AllocationName;
-  readonly module: string;
-  readonly format: HeightPassOutputFormat;
-}> = [
-  { name: "outHeight", module: COMPOSE_HEIGHT_WGSL, format: "f32" },
-  { name: "outCoverage", module: COMPOSE_COVERAGE_WGSL, format: "u32" },
-  { name: "outObjectId", module: COMPOSE_OBJECT_ID_WGSL, format: "u32" },
-  { name: "outMaterialId", module: COMPOSE_MATERIAL_ID_WGSL, format: "u32" },
-  { name: "outCasterHeight", module: COMPOSE_CASTER_HEIGHT_WGSL, format: "f32" },
+/** The five output allocations (one per field), in snapshot order. */
+const OUTPUT_ALLOCATIONS: readonly AllocationName[] = [
+  "outHeight",
+  "outCoverage",
+  "outObjectId",
+  "outMaterialId",
+  "outCasterHeight",
 ];
+
+/**
+ * Compose passes per dispatched band: the owners pass (one owner search,
+ * writes height/objectId/casterHeight) then the attributes pass (derives
+ * coverage/materialId from that objectId).
+ */
+const COMPOSE_PASS_COUNT = 2;
 
 const SCENE_BINDING_MIN_SIZES: ReadonlyArray<readonly [number, number]> = [
   [0, HEADER_SIZE],
@@ -465,13 +470,28 @@ const SCENE_BINDING_MIN_SIZES: ReadonlyArray<readonly [number, number]> = [
   [4, MATERIAL_STRIDE],
 ];
 
+/** Scene bindings the owners pass reads: sceneHeader, surfaces, masks. */
+const OWNERS_SCENE_BINDINGS: readonly number[] = [0, 1, 2];
+/** Scene bindings the attributes pass reads: sceneHeader, surfaces, materials. */
+const ATTRIBUTES_SCENE_BINDINGS: readonly number[] = [0, 1, 4];
+
 interface CachedPipelines {
   sceneLayout: GpuBindGroupLayoutLike;
   sdfLayout: GpuBindGroupLayoutLike;
-  composeLayout: GpuBindGroupLayoutLike;
+  ownersSceneLayout: GpuBindGroupLayoutLike;
+  ownersLayout: GpuBindGroupLayoutLike;
+  attributesSceneLayout: GpuBindGroupLayoutLike;
+  attributesLayout: GpuBindGroupLayoutLike;
   /** seed rows, seed columns, bounded refine (`MASK_SDF_ENTRY_POINTS` order) */
   sdfPipelines: readonly GpuComputePipelineLike[];
+  /** owners pass, attributes pass (dispatch order) */
   composePipelines: readonly GpuComputePipelineLike[];
+}
+
+/** Per-dispatch bind groups of the two compose passes, in dispatch order. */
+interface ComposeBindGroups {
+  readonly scene: readonly GpuBindGroupLike[];
+  readonly pass: readonly GpuBindGroupLike[];
 }
 
 export class HeightPass {
@@ -505,7 +525,7 @@ export class HeightPass {
    * execution then performs only GPU uploads and compute submission (no
    * map, no readback).
    *
-   * `options.region` (#32) restricts the five compose passes to the
+   * `options.region` (#32) restricts the two compose passes to the
    * inclusive texel rows `[y0, y1]` (a full-width dispatch band). Mask SDF
    * is retained independently; when invalidated it runs in full. Each compose pass dispatches
    * `ceil(bandTexels / WORKGROUP_SIZE)` workgroups and the in-shader index
@@ -639,37 +659,37 @@ export class HeightPass {
     const cached = this.ensurePipelines();
     const sceneGroup = this.createSceneBindGroup(bindings, cached.sceneLayout);
     const sdfGroup = this.createSdfBindGroup(cached.sdfLayout);
-    const composeGroups = this.createComposeBindGroups(cached.composeLayout);
+    const composeGroups = this.createComposeBindGroups(bindings, cached);
 
     let maskSdfPasses = 0;
     let submissions = 0;
     const substage = options?.substageTimestamps;
     if (composeChunks === null) {
-      // Historical frame: the SDF passes and all five compose passes share
+      // Historical frame: the SDF passes and both compose passes share
       // exactly one encoder and one queue submission.
       const encoder = stageEncoder(this.device, recorder, "ukibori-height-pass");
       if (runMaskSdf) {
         encodeMaskSdf(encoder, cached.sdfPipelines, sceneGroup, sdfGroup, sdfWorkgroups, substage, options?.timestampWrites);
         maskSdfPasses = 1;
       }
-      for (let i = 0; i < COMPOSE_PASSES.length; i++) {
+      for (let i = 0; i < COMPOSE_PASS_COUNT; i++) {
         const pass = encoder.beginComputePass(
           substage !== undefined
             ? substageTimestampDescriptor(
                 substage,
                 substage.composeBeginIndex,
                 i === 0,
-                i === COMPOSE_PASSES.length - 1,
+                i === COMPOSE_PASS_COUNT - 1,
               )
             : timestampDescriptor(
                 options?.timestampWrites,
                 !runMaskSdf && i === 0,
-                i === COMPOSE_PASSES.length - 1,
+                i === COMPOSE_PASS_COUNT - 1,
               ),
         );
         pass.setPipeline(cached.composePipelines[i]);
-        pass.setBindGroup(0, sceneGroup);
-        pass.setBindGroup(1, composeGroups[i]);
+        pass.setBindGroup(0, composeGroups.scene[i]);
+        pass.setBindGroup(1, composeGroups.pass[i]);
         pass.dispatchWorkgroups(composeWorkgroups);
         pass.end();
       }
@@ -678,7 +698,7 @@ export class HeightPass {
       // Limit-split frame: the SDF stage runs ONCE in full (its own
       // submission; it ignores yOffset/regionEnd), then each row chunk
       // re-packs ONLY its yOffset/regionEnd params, writes them and
-      // submits the five compose passes. Queue operations execute in issue
+      // submits the two compose passes. Queue operations execute in issue
       // order, so every chunk's params write lands after the previous
       // submission and before its own passes — each texel row is computed
       // by exactly one chunk. The chunk regions are true partial bands
@@ -702,24 +722,24 @@ export class HeightPass {
         this.packUniform(totalMaskCells, chunkYOffset, chunkYOffset + chunk.texels);
         this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
         const encoder = stageEncoder(this.device, recorder, "ukibori-height-pass");
-        for (let i = 0; i < COMPOSE_PASSES.length; i++) {
+        for (let i = 0; i < COMPOSE_PASS_COUNT; i++) {
           const pass = encoder.beginComputePass(
             substage !== undefined
               ? substageTimestampDescriptor(
                   substage,
                   substage.composeBeginIndex,
                   chunkIndex === 0 && i === 0,
-                  isLastChunk && i === COMPOSE_PASSES.length - 1,
+                  isLastChunk && i === COMPOSE_PASS_COUNT - 1,
                 )
               : timestampDescriptor(
                   options?.timestampWrites,
                   !runMaskSdf && chunkIndex === 0 && i === 0,
-                  isLastChunk && i === COMPOSE_PASSES.length - 1,
+                  isLastChunk && i === COMPOSE_PASS_COUNT - 1,
                 ),
           );
           pass.setPipeline(cached.composePipelines[i]);
-          pass.setBindGroup(0, sceneGroup);
-          pass.setBindGroup(1, composeGroups[i]);
+          pass.setBindGroup(0, composeGroups.scene[i]);
+          pass.setBindGroup(1, composeGroups.pass[i]);
           pass.dispatchWorkgroups(chunk.workgroups);
           pass.end();
         }
@@ -741,7 +761,7 @@ export class HeightPass {
       maskCount: header.maskCount,
       totalMaskCells,
       maskSdfPasses,
-      composePasses: COMPOSE_PASSES.length,
+      composePasses: COMPOSE_PASS_COUNT,
     };
     this.lastDpr = header.dpr;
     const provenance: HeightPassProvenance = {
@@ -761,7 +781,7 @@ export class HeightPass {
       allocationCount: this.allocations.size,
       totalAllocationBytes: sumOf(this.allocationSizes),
       maskSdfPasses,
-      composePasses: COMPOSE_PASSES.length,
+      composePasses: COMPOSE_PASS_COUNT,
       submissions,
     };
     this.newAllocations = 0;
@@ -910,7 +930,7 @@ export class HeightPass {
       throw new Error(
         `maxStorageBuffersPerShaderStage ${maxStorage} < ${REQUIRED_STORAGE_BUFFERS_PER_STAGE}: ` +
           `the height pass needs ${REQUIRED_STORAGE_BUFFERS_PER_STAGE} storage bindings ` +
-          `per compose stage and per SDF stage`,
+          `in the owners compose pass and the SDF stage`,
       );
     }
     const maxWorkgroups = positiveLimit(limits.maxComputeWorkgroupsPerDimension, DEFAULT_MAX_WORKGROUPS);
@@ -1004,7 +1024,7 @@ export class HeightPass {
     // is fully rewritten before being read, so its identity plays no part
     // in the retained-SDF decision.
     this.ensureAllocation("maskSeedScratch", workspaceBytes, GPU_USAGE_STORAGE);
-    for (const { name } of COMPOSE_PASSES) {
+    for (const name of OUTPUT_ALLOCATIONS) {
       this.ensureAllocation(name, texelBytes, HEIGHT_PASS_OUTPUT_USAGE);
     }
   }
@@ -1143,18 +1163,16 @@ export class HeightPass {
       return this.pipelines;
     }
     // The full scene layout binds ALL five #24 buffers with their
-    // shader-derived minimum sizes; every pipeline shares it, so every
-    // compute pass consumes the five SceneUploader bindings directly.
-    // Storage totals: SDF = 5 + 3 = 8 (maskMeta, workspace, seed scratch);
-    // each compose pass = 5 + 3 = 8 — within the spec-minimum
-    // maxStorageBuffersPerShaderStage of 8.
+    // shader-derived minimum sizes for the SDF stage (5 + maskMeta +
+    // workspace + seed scratch = 8 storage). The compose passes bind only
+    // the scene buffers they read (same binding numbers, subset layouts),
+    // which is what lets one owner search feed several outputs within the
+    // spec-minimum maxStorageBuffersPerShaderStage of 8:
+    // owners = 3 scene + maskMeta + workspace + 3 outputs = 8,
+    // attributes = 3 scene + objectId + 2 outputs = 6.
     const sceneLayout = this.device.createBindGroupLayout({
       label: "ukibori-height-pass-scene",
-      entries: SCENE_BINDING_MIN_SIZES.map(([binding, minBindingSize]) => ({
-        binding,
-        visibility: COMPUTE_STAGE_VISIBILITY,
-        buffer: { type: "read-only-storage", hasDynamicOffset: false, minBindingSize },
-      })),
+      entries: sceneLayoutEntries(SCENE_BINDING_MIN_SIZES.map(([binding]) => binding)),
     });
     const sdfLayout = this.device.createBindGroupLayout({
       label: "ukibori-height-pass-sdf",
@@ -1165,22 +1183,46 @@ export class HeightPass {
         storageEntry(3, "storage"),
       ],
     });
-    const composeLayout = this.device.createBindGroupLayout({
-      label: "ukibori-height-pass-compose",
+    const ownersSceneLayout = this.device.createBindGroupLayout({
+      label: "ukibori-height-pass-owners-scene",
+      entries: sceneLayoutEntries(OWNERS_SCENE_BINDINGS),
+    });
+    const ownersLayout = this.device.createBindGroupLayout({
+      label: "ukibori-height-pass-owners",
       entries: [
         uniformEntry(0),
-        storageEntry(1, "read-only-storage", MASK_META_STRIDE),
-        storageEntry(2, "read-only-storage"),
-        storageEntry(3, "storage"),
+        storageEntry(1, "read-only-storage", MASK_META_STRIDE), // maskMeta
+        storageEntry(2, "read-only-storage"), // maskWorkspace
+        storageEntry(3, "storage"), // outHeight
+        storageEntry(4, "storage"), // outObjectId
+        storageEntry(5, "storage"), // outCasterHeight
+      ],
+    });
+    const attributesSceneLayout = this.device.createBindGroupLayout({
+      label: "ukibori-height-pass-attributes-scene",
+      entries: sceneLayoutEntries(ATTRIBUTES_SCENE_BINDINGS),
+    });
+    const attributesLayout = this.device.createBindGroupLayout({
+      label: "ukibori-height-pass-attributes",
+      entries: [
+        uniformEntry(0),
+        storageEntry(1, "read-only-storage"), // objectId from the owners pass
+        storageEntry(2, "storage"), // outCoverage
+        storageEntry(3, "storage"), // outMaterialId
       ],
     });
     const sdfModule = this.device.createShaderModule({
       code: MASK_SDF_WGSL,
       label: "ukibori-mask-sdf",
     });
-    const composeModules = COMPOSE_PASSES.map(({ name, module }) =>
-      this.device.createShaderModule({ code: module, label: `ukibori-compose-${name}` }),
-    );
+    const ownersModule = this.device.createShaderModule({
+      code: COMPOSE_OWNERS_WGSL,
+      label: "ukibori-compose-owners",
+    });
+    const attributesModule = this.device.createShaderModule({
+      code: COMPOSE_ATTRIBUTES_WGSL,
+      label: "ukibori-compose-attributes",
+    });
     const sdfPipelineLayout = this.device.createPipelineLayout({
       label: "ukibori-height-pass-sdf",
       bindGroupLayouts: [sceneLayout, sdfLayout],
@@ -1192,21 +1234,33 @@ export class HeightPass {
         compute: { module: sdfModule, entryPoint },
       }),
     );
-    const composePipelineLayout = this.device.createPipelineLayout({
-      label: "ukibori-height-pass-compose",
-      bindGroupLayouts: [sceneLayout, composeLayout],
+    const ownersPipelineLayout = this.device.createPipelineLayout({
+      label: "ukibori-height-pass-owners",
+      bindGroupLayouts: [ownersSceneLayout, ownersLayout],
     });
-    const composePipelines = composeModules.map((module, i) =>
+    const attributesPipelineLayout = this.device.createPipelineLayout({
+      label: "ukibori-height-pass-attributes",
+      bindGroupLayouts: [attributesSceneLayout, attributesLayout],
+    });
+    const composePipelines = [
       this.device.createComputePipeline({
-        label: `ukibori-compose-${COMPOSE_PASSES[i].name}`,
-        layout: composePipelineLayout,
-        compute: { module, entryPoint: "main" },
+        label: "ukibori-compose-owners",
+        layout: ownersPipelineLayout,
+        compute: { module: ownersModule, entryPoint: "main" },
       }),
-    );
+      this.device.createComputePipeline({
+        label: "ukibori-compose-attributes",
+        layout: attributesPipelineLayout,
+        compute: { module: attributesModule, entryPoint: "main" },
+      }),
+    ];
     this.pipelines = {
       sceneLayout,
       sdfLayout,
-      composeLayout,
+      ownersSceneLayout,
+      ownersLayout,
+      attributesSceneLayout,
+      attributesLayout,
       sdfPipelines,
       composePipelines,
     };
@@ -1246,20 +1300,55 @@ export class HeightPass {
     });
   }
 
-  /** One bind group per compose pass; binding 3 is that pass's output. */
-  private createComposeBindGroups(layout: GpuBindGroupLayoutLike): readonly GpuBindGroupLike[] {
-    return COMPOSE_PASSES.map(({ name }) =>
+  /**
+   * The owners and attributes passes' bind groups: each binds its scene
+   * subset (the exact SceneUploader buffers) and its own pass resources.
+   */
+  private createComposeBindGroups(
+    bindings: SceneBindings,
+    cached: CachedPipelines,
+  ): ComposeBindGroups {
+    const sceneBuffers: readonly GpuBufferLike[] = [
+      bindings.header.buffer,
+      bindings.surfaces.buffer,
+      bindings.masks.buffer,
+      bindings.maskPixels.buffer,
+      bindings.materials.buffer,
+    ];
+    const sceneSubset = (label: string, layout: GpuBindGroupLayoutLike, subset: readonly number[]) =>
       this.device.createBindGroup({
-        label: `ukibori-height-pass-compose-${name}`,
+        label,
         layout,
-        entries: [
-          { binding: 0, resource: { buffer: this.allocation("uniform") } },
-          { binding: 1, resource: { buffer: this.allocation("maskMeta") } },
-          { binding: 2, resource: { buffer: this.allocation("maskWorkspace") } },
-          { binding: 3, resource: { buffer: this.allocation(name) } },
-        ],
-      }),
-    );
+        entries: subset.map((binding) => ({ binding, resource: { buffer: sceneBuffers[binding] } })),
+      });
+    const passGroup = (label: string, layout: GpuBindGroupLayoutLike, names: readonly AllocationName[]) =>
+      this.device.createBindGroup({
+        label,
+        layout,
+        entries: names.map((name, binding) => ({ binding, resource: { buffer: this.allocation(name) } })),
+      });
+    return {
+      scene: [
+        sceneSubset("ukibori-height-pass-owners-scene", cached.ownersSceneLayout, OWNERS_SCENE_BINDINGS),
+        sceneSubset("ukibori-height-pass-attributes-scene", cached.attributesSceneLayout, ATTRIBUTES_SCENE_BINDINGS),
+      ],
+      pass: [
+        passGroup("ukibori-height-pass-owners", cached.ownersLayout, [
+          "uniform",
+          "maskMeta",
+          "maskWorkspace",
+          "outHeight",
+          "outObjectId",
+          "outCasterHeight",
+        ]),
+        passGroup("ukibori-height-pass-attributes", cached.attributesLayout, [
+          "uniform",
+          "outObjectId",
+          "outCoverage",
+          "outMaterialId",
+        ]),
+      ],
+    };
   }
 }
 
@@ -1337,6 +1426,18 @@ function substageTimestampDescriptor(
 }
 
 // -- helpers ----------------------------------------------------------------
+
+/** Read-only scene entries for the given group-0 binding numbers. */
+function sceneLayoutEntries(subset: readonly number[]): GpuBindGroupLayoutEntryLike[] {
+  return subset.map((binding) => {
+    const minBindingSize = SCENE_BINDING_MIN_SIZES.find(([b]) => b === binding)?.[1] ?? 0;
+    return {
+      binding,
+      visibility: COMPUTE_STAGE_VISIBILITY,
+      buffer: { type: "read-only-storage", hasDynamicOffset: false, minBindingSize },
+    };
+  });
+}
 
 function uniformEntry(binding: number): GpuBindGroupLayoutEntryLike {
   return {

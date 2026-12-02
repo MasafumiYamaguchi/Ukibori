@@ -25,6 +25,8 @@ import type {
   GpuShaderModuleLike,
 } from "./height-pass";
 import {
+  COMPOSE_ATTRIBUTES_WGSL,
+  COMPOSE_OWNERS_WGSL,
   COMPOSE_CASTER_HEIGHT_WGSL,
   COMPOSE_COVERAGE_WGSL,
   COMPOSE_HEIGHT_WGSL,
@@ -338,38 +340,36 @@ function setup() {
   return { mock, uploader, pass };
 }
 
-const COMPOSE_MODULES = [
-  COMPOSE_HEIGHT_WGSL,
-  COMPOSE_COVERAGE_WGSL,
-  COMPOSE_OBJECT_ID_WGSL,
-  COMPOSE_MATERIAL_ID_WGSL,
-  COMPOSE_CASTER_HEIGHT_WGSL,
-];
-
 // ---------------------------------------------------------------------------
+
+/** Creation order of the bind group layouts (see HeightPass.ensurePipelines). */
+const LAYOUT = { scene: 0, sdf: 1, ownersScene: 2, owners: 3, attributesScene: 4, attributes: 5 } as const;
+/** Creation order of the per-dispatch bind groups. */
+const GROUP = { scene: 0, sdf: 1, ownersScene: 2, attributesScene: 3, owners: 4, attributes: 5 } as const;
 
 describe("HeightPass  Epipeline caching and explicit layouts", () => {
   it("creates shader modules, layouts and pipelines once and reuses them", () => {
     const { mock, uploader, pass } = setup();
     uploadAndDispatch(mock, uploader, pass, simpleScene());
-    expect(mock.shaderModules).toHaveLength(6); // SDF + 5 compose modules
-    expect(mock.bindGroupLayouts).toHaveLength(3); // scene + sdf + compose
-    expect(mock.pipelineLayouts).toHaveLength(2); // sdf + shared compose
-    expect(mock.pipelines).toHaveLength(8); // 3 SDF entry points + 5 output-specific pipelines
+    expect(mock.shaderModules).toHaveLength(3); // SDF + owners + attributes
+    expect(mock.bindGroupLayouts).toHaveLength(6); // scene, sdf, 2 x (scene subset, pass)
+    expect(mock.pipelineLayouts).toHaveLength(3); // sdf, owners, attributes
+    expect(mock.pipelines).toHaveLength(5); // 3 SDF entry points + owners + attributes
     expect(mock.pipelines.slice(0, 3).map((p) => p.entryPoint)).toEqual(["seedRows", "seedColumns", "main"]);
     for (const p of mock.pipelines.slice(0, 3)) {
       expect(p.module).toBe(mock.pipelines[0].module); // one SDF module, three entry points
     }
+    expect(mock.pipelines[3].module).not.toBe(mock.pipelines[4].module);
 
     uploadAndDispatch(mock, uploader, pass, simpleScene());
-    expect(mock.shaderModules).toHaveLength(6); // cached, no recompile
-    expect(mock.bindGroupLayouts).toHaveLength(3);
-    expect(mock.pipelineLayouts).toHaveLength(2);
-    expect(mock.pipelines).toHaveLength(8);
+    expect(mock.shaderModules).toHaveLength(3); // cached, no recompile
+    expect(mock.bindGroupLayouts).toHaveLength(6);
+    expect(mock.pipelineLayouts).toHaveLength(3);
+    expect(mock.pipelines).toHaveLength(5);
 
     uploadAndDispatch(mock, uploader, pass, maskScene());
-    expect(mock.shaderModules).toHaveLength(6); // still cached across scenes
-    expect(mock.pipelines).toHaveLength(8);
+    expect(mock.shaderModules).toHaveLength(3); // still cached across scenes
+    expect(mock.pipelines).toHaveLength(5);
   });
 
   it("uses explicit pipeline layouts (never layout: 'auto')", () => {
@@ -379,22 +379,23 @@ describe("HeightPass  Epipeline caching and explicit layouts", () => {
     for (let i = 0; i < 3; i++) {
       expect(mock.pipelines[i].layout).toBe(mock.pipelineLayouts[0].layout);
     }
-    // all five compose pipelines share the same explicit layout
-    for (let i = 3; i < 8; i++) {
-      expect(mock.pipelines[i].layout).toBe(mock.pipelineLayouts[1].layout);
-    }
-    // every pipeline binds the FULL five-buffer scene layout at group 0
-    for (const pipelineLayout of mock.pipelineLayouts) {
-      expect(pipelineLayout.bindGroupLayouts[0]).toBe(mock.bindGroupLayouts[0].layout);
-    }
-    expect(mock.pipelineLayouts[0].bindGroupLayouts[1]).toBe(mock.bindGroupLayouts[1].layout);
-    expect(mock.pipelineLayouts[1].bindGroupLayouts[1]).toBe(mock.bindGroupLayouts[2].layout);
+    expect(mock.pipelines[3].layout).toBe(mock.pipelineLayouts[1].layout); // owners
+    expect(mock.pipelines[4].layout).toBe(mock.pipelineLayouts[2].layout); // attributes
+    // the SDF stage binds the FULL five-buffer scene layout; the compose
+    // passes bind their scene subsets
+    const layouts = mock.bindGroupLayouts.map((l) => l.layout);
+    expect(mock.pipelineLayouts[0].bindGroupLayouts).toEqual([layouts[LAYOUT.scene], layouts[LAYOUT.sdf]]);
+    expect(mock.pipelineLayouts[1].bindGroupLayouts).toEqual([layouts[LAYOUT.ownersScene], layouts[LAYOUT.owners]]);
+    expect(mock.pipelineLayouts[2].bindGroupLayouts).toEqual([
+      layouts[LAYOUT.attributesScene],
+      layouts[LAYOUT.attributes],
+    ]);
   });
 
   it("pins the bind group layout entries with shader-derived minimum sizes", () => {
     const { mock, uploader, pass } = setup();
     uploadAndDispatch(mock, uploader, pass, maskScene());
-    const sceneEntries = mock.bindGroupLayouts[0].entries;
+    const sceneEntries = mock.bindGroupLayouts[LAYOUT.scene].entries;
     expect(sceneEntries).toHaveLength(5);
     const minSizes = [128, 128, 32, 4, 64]; // header, surfaces, masks, maskPixels, materials
     for (let i = 0; i < 5; i++) {
@@ -408,7 +409,18 @@ describe("HeightPass  Epipeline caching and explicit layouts", () => {
         },
       });
     }
-    const sdfEntries = mock.bindGroupLayouts[1].entries;
+    // the compose scene subsets keep the frozen binding numbers and sizes
+    const ownersScene = mock.bindGroupLayouts[LAYOUT.ownersScene].entries;
+    expect(ownersScene.map((e) => e.binding)).toEqual([0, 1, 2]); // header, surfaces, masks
+    const attributesScene = mock.bindGroupLayouts[LAYOUT.attributesScene].entries;
+    expect(attributesScene.map((e) => e.binding)).toEqual([0, 1, 4]); // header, surfaces, materials
+    for (const entry of [...ownersScene, ...attributesScene]) {
+      expect(entry).toMatchObject({
+        visibility: COMPUTE_STAGE_VISIBILITY,
+        buffer: { type: "read-only-storage", hasDynamicOffset: false, minBindingSize: minSizes[entry.binding] },
+      });
+    }
+    const sdfEntries = mock.bindGroupLayouts[LAYOUT.sdf].entries;
     expect(sdfEntries).toHaveLength(4);
     expect(sdfEntries[0]).toMatchObject({
       binding: 0,
@@ -418,51 +430,73 @@ describe("HeightPass  Epipeline caching and explicit layouts", () => {
     expect(sdfEntries[1].buffer?.minBindingSize).toBe(MASK_META_STRIDE);
     expect(sdfEntries[2].buffer?.type).toBe("storage"); // workspace read_write in SDF pass
     expect(sdfEntries[3].buffer?.type).toBe("storage"); // seed scratch read_write in SDF pass
-    const composeEntries = mock.bindGroupLayouts[2].entries;
-    expect(composeEntries).toHaveLength(4);
-    expect(composeEntries[0].buffer?.type).toBe("uniform");
-    expect(composeEntries[1].buffer?.type).toBe("read-only-storage"); // maskMeta
-    expect(composeEntries[2].buffer?.type).toBe("read-only-storage"); // workspace read
-    expect(composeEntries[3].buffer?.type).toBe("storage"); // exactly ONE output
-    for (const entries of [sdfEntries, composeEntries]) {
+    const ownersEntries = mock.bindGroupLayouts[LAYOUT.owners].entries;
+    expect(ownersEntries.map((e) => e.buffer?.type)).toEqual([
+      "uniform",
+      "read-only-storage", // maskMeta
+      "read-only-storage", // workspace read
+      "storage", // outHeight
+      "storage", // outObjectId
+      "storage", // outCasterHeight
+    ]);
+    expect(ownersEntries[0].buffer?.minBindingSize).toBe(HEIGHT_PASS_PARAMS_BYTE_LENGTH);
+    expect(ownersEntries[1].buffer?.minBindingSize).toBe(MASK_META_STRIDE);
+    const attributesEntries = mock.bindGroupLayouts[LAYOUT.attributes].entries;
+    expect(attributesEntries.map((e) => e.buffer?.type)).toEqual([
+      "uniform",
+      "read-only-storage", // objectId written by the owners pass
+      "storage", // outCoverage
+      "storage", // outMaterialId
+    ]);
+    for (const entries of [sdfEntries, ownersEntries, attributesEntries]) {
       for (const entry of entries) {
         expect(entry.visibility).toBe(COMPUTE_STAGE_VISIBILITY);
       }
     }
-    // per-stage storage budgets: SDF 5 + 3 = 8; every compose pass 5 + 3 = 8
+    // per-stage storage budgets within the spec minimum of 8:
+    // SDF 5 + 3 = 8; owners 3 + 5 = 8; attributes 3 + 3 = 6
     const countStorage = (entries: readonly GpuBindGroupLayoutEntryLike[]) =>
       entries.filter((e) => e.buffer?.type === "storage" || e.buffer?.type === "read-only-storage")
         .length;
     expect(countStorage(sceneEntries) + countStorage(sdfEntries)).toBe(8);
-    expect(countStorage(sceneEntries) + countStorage(composeEntries)).toBe(8);
+    expect(countStorage(ownersScene) + countStorage(ownersEntries)).toBe(8);
+    expect(countStorage(attributesScene) + countStorage(attributesEntries)).toBe(6);
   });
 });
 
 describe("HeightPass  Ecomplete bind groups", () => {
-  it("consumes the exact SceneUploader binding buffers in the scene bind group", () => {
+  it("consumes the exact SceneUploader binding buffers in the scene bind groups", () => {
     const { mock, uploader, pass } = setup();
     const { bindings } = uploadAndDispatch(mock, uploader, pass, maskScene());
-    const sceneGroup = mock.bindGroups[0];
+    const sceneGroup = mock.bindGroups[GROUP.scene];
     expect(sceneGroup.entries).toHaveLength(5);
-    const expected: Array<{ binding: number; buffer: GpuBufferLike }> = [
-      { binding: 0, buffer: bindings.header.buffer },
-      { binding: 1, buffer: bindings.surfaces.buffer },
-      { binding: 2, buffer: bindings.masks.buffer },
-      { binding: 3, buffer: bindings.maskPixels.buffer },
-      { binding: 4, buffer: bindings.materials.buffer },
+    const expected: GpuBufferLike[] = [
+      bindings.header.buffer,
+      bindings.surfaces.buffer,
+      bindings.masks.buffer,
+      bindings.maskPixels.buffer,
+      bindings.materials.buffer,
     ];
-    for (const { binding, buffer } of expected) {
+    for (let binding = 0; binding < 5; binding++) {
       expect(sceneGroup.entries[binding].binding).toBe(binding);
-      expect(sceneGroup.entries[binding].resource.buffer).toBe(buffer);
+      expect(sceneGroup.entries[binding].resource.buffer).toBe(expected[binding]);
+    }
+    for (const [group, subset] of [
+      [GROUP.ownersScene, [0, 1, 2]],
+      [GROUP.attributesScene, [0, 1, 4]],
+    ] as const) {
+      const entries = mock.bindGroups[group].entries;
+      expect(entries.map((e) => e.binding)).toEqual(subset);
+      for (const entry of entries) {
+        expect(entry.resource.buffer).toBe(expected[entry.binding]);
+      }
     }
   });
 
-  it("carries every pass binding in the sdf and five compose bind groups", () => {
+  it("carries every pass binding in the sdf, owners and attributes bind groups", () => {
     const { mock, uploader, pass } = setup();
     uploadAndDispatch(mock, uploader, pass, maskScene());
-    // creation order: scene(5), sdf(4), compose-height, -coverage, -objectId,
-    // -materialId, -casterHeight
-    const sdfGroup = mock.bindGroups[1];
+    const sdfGroup = mock.bindGroups[GROUP.sdf];
     expect(sdfGroup.entries).toHaveLength(4);
     for (const entry of sdfGroup.entries) {
       expect(entry.resource.buffer.size).toBeGreaterThan(0);
@@ -472,39 +506,50 @@ describe("HeightPass  Ecomplete bind groups", () => {
     expect(sdfGroup.entries[3].resource.buffer.size).toBeGreaterThanOrEqual(
       sdfGroup.entries[2].resource.buffer.size,
     );
-    const outputNames = ["outHeight", "outCoverage", "outObjectId", "outMaterialId", "outCasterHeight"];
-    for (let i = 0; i < 5; i++) {
-      const group = mock.bindGroups[2 + i];
-      expect(group.entries).toHaveLength(4);
-      for (let b = 0; b < 4; b++) {
-        expect(group.entries[b].binding).toBe(b);
-        expect(group.entries[b].resource.buffer.size).toBeGreaterThan(0);
+    const labels = (group: number) =>
+      mock.bindGroups[group].entries.map((e) => (e.resource.buffer as MockBuffer).label);
+    expect(mock.bindGroups[GROUP.owners].entries.map((e) => e.binding)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(labels(GROUP.owners)).toEqual([
+      "ukibori-uniform",
+      "ukibori-maskMeta",
+      "ukibori-maskWorkspace",
+      "ukibori-outHeight",
+      "ukibori-outObjectId",
+      "ukibori-outCasterHeight",
+    ]);
+    expect(mock.bindGroups[GROUP.attributes].entries.map((e) => e.binding)).toEqual([0, 1, 2, 3]);
+    expect(labels(GROUP.attributes)).toEqual([
+      "ukibori-uniform",
+      "ukibori-outObjectId", // read back by the attributes pass
+      "ukibori-outCoverage",
+      "ukibori-outMaterialId",
+    ]);
+    for (const [group, firstOutput] of [[GROUP.owners, 3], [GROUP.attributes, 1]] as const) {
+      for (const entry of mock.bindGroups[group].entries.slice(firstOutput)) {
+        expect((entry.resource.buffer as MockBuffer).usage).toBe(HEIGHT_PASS_OUTPUT_USAGE);
       }
-      expect((group.entries[3].resource.buffer as MockBuffer).usage).toBe(
-        HEIGHT_PASS_OUTPUT_USAGE,
-      );
-      // binding 3 is that pass's OWN output allocation
-      expect((group.entries[3].resource.buffer as MockBuffer).label).toBe(
-        `ukibori-${outputNames[i]}`,
-      );
     }
-    // workspace buffer is shared by every pass bind group
-    const workspace = mock.bindGroups[1].entries[2].resource.buffer;
-    for (let i = 0; i < 5; i++) {
-      expect(mock.bindGroups[2 + i].entries[2].resource.buffer).toBe(workspace);
-    }
+    // the owners pass samples the workspace the SDF stage writes
+    expect(mock.bindGroups[GROUP.owners].entries[2].resource.buffer).toBe(sdfGroup.entries[2].resource.buffer);
   });
 
-  it("binds the full scene group to every compute pass in one dispatch", () => {
+  it("binds the full scene group to the SDF passes and the subsets to the compose passes", () => {
     const { mock, uploader, pass } = setup();
     uploadAndDispatch(mock, uploader, pass, maskScene());
     const encoder = mock.encoders[0];
-    expect(encoder.passes).toHaveLength(8); // 3 SDF + 5 compose passes
-    for (const computePass of encoder.passes) {
-      expect(computePass.calls.bindGroups[0].index).toBe(0);
-      expect(computePass.calls.bindGroups[0].bindGroup).toBe(mock.bindGroups[0].bindGroup);
-      expect(computePass.calls.bindGroups[1].index).toBe(1);
-    }
+    expect(encoder.passes).toHaveLength(5); // 3 SDF + owners + attributes
+    const expected = [
+      [GROUP.scene, GROUP.sdf],
+      [GROUP.scene, GROUP.sdf],
+      [GROUP.scene, GROUP.sdf],
+      [GROUP.ownersScene, GROUP.owners],
+      [GROUP.attributesScene, GROUP.attributes],
+    ];
+    encoder.passes.forEach((computePass, i) => {
+      expect(computePass.calls.bindGroups.map((b) => b.index)).toEqual([0, 1]);
+      expect(computePass.calls.bindGroups[0].bindGroup).toBe(mock.bindGroups[expected[i][0]].bindGroup);
+      expect(computePass.calls.bindGroups[1].bindGroup).toBe(mock.bindGroups[expected[i][1]].bindGroup);
+    });
   });
 });
 
@@ -513,7 +558,7 @@ describe("HeightPass  Ecommand ordering and dispatch dims", () => {
     const { mock, uploader, pass } = setup();
     uploadAndDispatch(mock, uploader, pass, maskScene()); // 20x20=400 texels, 2x2 mask -> 16 cells
     const encoder = mock.encoders[0];
-    expect(encoder.passes).toHaveLength(8);
+    expect(encoder.passes).toHaveLength(5);
     // seed rows, seed columns, bounded refine: one per-cell dispatch each
     for (let i = 0; i < 3; i++) {
       const sdf = encoder.passes[i];
@@ -521,7 +566,7 @@ describe("HeightPass  Ecommand ordering and dispatch dims", () => {
       expect(sdf.log).toEqual(["setPipeline", "setBindGroup(0)", "setBindGroup(1)", "dispatch(1)", "end"]);
       expect(sdf.calls.dispatch[0]).toEqual({ x: Math.ceil(16 / WORKGROUP_SIZE), y: 1, z: 1 });
     }
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 2; i++) {
       const compose = encoder.passes[3 + i];
       expect(compose.calls.pipeline).toBe(mock.pipelines[3 + i].pipeline);
       expect(compose.log).toEqual(["setPipeline", "setBindGroup(0)", "setBindGroup(1)", "dispatch(7)", "end"]);
@@ -532,19 +577,19 @@ describe("HeightPass  Ecommand ordering and dispatch dims", () => {
     expect(mock.submits[0]).toHaveLength(1);
   });
 
-  it("runs exactly the five compose passes for mask-free scenes", () => {
+  it("runs exactly the two compose passes for mask-free scenes", () => {
     const { mock, uploader, pass } = setup();
     const { stats } = uploadAndDispatch(mock, uploader, pass, simpleScene());
     expect(stats.maskSdfPasses).toBe(0);
-    expect(stats.composePasses).toBe(5);
+    expect(stats.composePasses).toBe(2);
     const encoder = mock.encoders[0];
-    expect(encoder.passes).toHaveLength(5);
-    for (let i = 0; i < 5; i++) {
+    expect(encoder.passes).toHaveLength(2);
+    for (let i = 0; i < 2; i++) {
       expect(encoder.passes[i].calls.pipeline).toBe(mock.pipelines[3 + i].pipeline);
     }
     const snapshot = pass.getSnapshot();
     expect(snapshot.lastDispatch.maskSdfPasses).toBe(0);
-    expect(snapshot.lastDispatch.composePasses).toBe(5);
+    expect(snapshot.lastDispatch.composePasses).toBe(2);
   });
 
   it("ceil-divides the texel dispatch from the documented workgroup size", () => {
@@ -751,7 +796,7 @@ describe("HeightPass  Evalidation and rejection", () => {
     expect(stats.submissions).toBe(4); // four row chunks; the scene is mask-free (no SDF pass)
     expect(mock.encoders).toHaveLength(4);
     for (const encoder of mock.encoders) {
-      expect(encoder.passes).toHaveLength(5);
+      expect(encoder.passes).toHaveLength(2); // owners then attributes per chunk
       for (const compose of encoder.passes) {
         expect(compose.calls.dispatch[0]).toEqual({ x: 32, y: 1, z: 1 });
       }
@@ -894,7 +939,7 @@ describe("HeightPass  Eoutput snapshot", () => {
       maskCount: 1,
       totalMaskCells: 16,
       maskSdfPasses: 1,
-      composePasses: 5,
+      composePasses: 2,
     });
     const outputs = snapshot.outputs;
     expect(outputs.height.format).toBe("f32");
@@ -1074,6 +1119,77 @@ describe("HeightPass  Edisposal", () => {
       expect(buffer.destroyed).toBe(false); // uploader still owns these
     }
     pass.dispose(); // no throw
+  });
+});
+
+/**
+ * The five per-output reference modules (one owner search each). HeightPass
+ * dispatches the fused owners/attributes modules instead; the browser suite
+ * `fused-compose-parity.mjs` proves those bit-identical to these.
+ */
+const COMPOSE_MODULES = [
+  COMPOSE_HEIGHT_WGSL,
+  COMPOSE_COVERAGE_WGSL,
+  COMPOSE_OBJECT_ID_WGSL,
+  COMPOSE_MATERIAL_ID_WGSL,
+  COMPOSE_CASTER_HEIGHT_WGSL,
+];
+
+describe("HeightPass fused compose shaders", () => {
+  it("binds only the scene buffers each pass reads, within 8 storage buffers", () => {
+    expect(COMPOSE_OWNERS_WGSL).toContain("@group(0) @binding(0) var<storage, read> sceneHeader: SceneHeader;");
+    expect(COMPOSE_OWNERS_WGSL).toContain("@group(0) @binding(1) var<storage, read> surfaces: array<SurfaceRecord>;");
+    expect(COMPOSE_OWNERS_WGSL).toContain("@group(0) @binding(2) var<storage, read> masks: array<MaskRecord>;");
+    expect(COMPOSE_OWNERS_WGSL).not.toContain("@group(0) @binding(3)");
+    expect(COMPOSE_OWNERS_WGSL).not.toContain("@group(0) @binding(4)");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("@group(0) @binding(0) var<storage, read> sceneHeader: SceneHeader;");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("@group(0) @binding(1) var<storage, read> surfaces: array<SurfaceRecord>;");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("@group(0) @binding(4) var<storage, read> materials: array<MaterialRecord>;");
+    expect(COMPOSE_ATTRIBUTES_WGSL).not.toContain("@group(0) @binding(2)");
+    expect(COMPOSE_ATTRIBUTES_WGSL).not.toContain("@group(0) @binding(3)");
+    const storage = (wgsl: string) => (wgsl.match(/var<storage,/g) ?? []).length;
+    expect(storage(COMPOSE_OWNERS_WGSL)).toBe(8);
+    expect(storage(COMPOSE_ATTRIBUTES_WGSL)).toBe(6);
+    expect(COMPOSE_OWNERS_WGSL).toContain("@group(1) @binding(1) var<storage, read> maskMeta: array<u32>;");
+    expect(COMPOSE_OWNERS_WGSL).toContain("@group(1) @binding(2) var<storage, read> maskWorkspace: array<f32>;");
+    expect(COMPOSE_OWNERS_WGSL).toContain("@group(1) @binding(3) var<storage, read_write> outHeight: array<f32>;");
+    expect(COMPOSE_OWNERS_WGSL).toContain("@group(1) @binding(4) var<storage, read_write> outObjectId: array<u32>;");
+    expect(COMPOSE_OWNERS_WGSL).toContain("@group(1) @binding(5) var<storage, read_write> outCasterHeight: array<f32>;");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("@group(1) @binding(1) var<storage, read> ownerIds: array<u32>;");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("@group(1) @binding(2) var<storage, read_write> outCoverage: array<u32>;");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("@group(1) @binding(3) var<storage, read_write> outMaterialId: array<u32>;");
+  });
+
+  it("resolves both owners in one search with the per-output rules", () => {
+    expect(COMPOSE_OWNERS_WGSL).toContain("fn ownersAt(sx: f32, sy: f32) -> OwnersResult");
+    expect(COMPOSE_OWNERS_WGSL).toContain("let r = ownersAt(sx, sy);");
+    // one shapeHeightAt evaluation per candidate feeds both owners
+    const body = COMPOSE_OWNERS_WGSL.slice(COMPOSE_OWNERS_WGSL.indexOf("fn ownersAt("));
+    expect(body.match(/shapeHeightAt\(/g)).toHaveLength(1);
+    expect(body).toContain("if (select(h >= best, h < best, inset)) {");
+    expect(body).toContain("(s.flags & (FLAG_CASTS_SHADOW | FLAG_PROFILE_INSET)) != 0u &&");
+    expect(body).toContain("select(h >= casterBest, h < casterBest, inset)");
+    expect(COMPOSE_OWNERS_WGSL).toContain("outHeight[g] = select(0.0, r.best, r.owner != NO_OWNER);");
+    expect(COMPOSE_OWNERS_WGSL).toContain("outObjectId[g] = r.owner;");
+    expect(COMPOSE_OWNERS_WGSL).toContain(
+      "outCasterHeight[g] = select(0.0, r.casterBest, r.casterOwner != NO_OWNER);",
+    );
+    // the attributes pass never searches; it reads the resolved owner
+    expect(COMPOSE_ATTRIBUTES_WGSL).not.toContain("shapeHeightAt");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("let owner = ownerIds[g];");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("outCoverage[g] = select(0u, 1u, owner != NO_OWNER);");
+    expect(COMPOSE_ATTRIBUTES_WGSL).toContain("select(matIndex, NO_OWNER, materials[matIndex].flags != 0u)");
+  });
+
+  it("keeps the texel sampling and #32 band guards of the per-output passes", () => {
+    for (const wgsl of [COMPOSE_OWNERS_WGSL, COMPOSE_ATTRIBUTES_WGSL]) {
+      expect(wgsl).toContain("@workgroup_size(WORKGROUP_SIZE)");
+      expect(wgsl).toContain("let g = gid.x + params.yOffset;");
+      expect(wgsl).toContain("if (g >= texelCount) {");
+      expect(wgsl).toContain("if (params.regionEnd != 0u && g >= params.regionEnd) {");
+    }
+    expect(COMPOSE_OWNERS_WGSL).toContain("let sx = (f32(tx) + 0.5) / sceneHeader.dpr;");
+    expect(COMPOSE_OWNERS_WGSL).toContain("let sy = (f32(ty) + 0.5) / sceneHeader.dpr;");
   });
 });
 
@@ -1339,19 +1455,17 @@ describe("HeightPass substage timestamps", () => {
       querySet,
       endOfPassWriteIndex: 1,
     });
-    // passes 3..7: compose -> beginning on the first compose pass, end on the last
+    // passes 3..4: compose -> beginning on the owners pass, end on the
+    // attributes pass
+    expect(descriptors).toHaveLength(5);
     expect(descriptors[3].timestampWrites).toEqual({
       querySet,
       beginningOfPassWriteIndex: 2,
     });
-    expect(descriptors[7].timestampWrites).toEqual({
+    expect(descriptors[4].timestampWrites).toEqual({
       querySet,
       endOfPassWriteIndex: 3,
     });
-    // middle compose passes carry no timestamp writes
-    expect(descriptors[4].timestampWrites).toBeUndefined();
-    expect(descriptors[5].timestampWrites).toBeUndefined();
-    expect(descriptors[6].timestampWrites).toBeUndefined();
   });
 
   it("mask-free scenes write only the compose pair", () => {
@@ -1371,12 +1485,13 @@ describe("HeightPass substage timestamps", () => {
     });
     const encoder = mock.encoders[mock.encoders.length - 1];
     const descriptors = encoder.passDescriptors;
-    // no SDF pass; the compose stage spans passes 0..4
+    // no SDF pass; the compose stage spans passes 0..1
+    expect(descriptors).toHaveLength(2);
     expect(descriptors[0].timestampWrites).toEqual({
       querySet,
       beginningOfPassWriteIndex: 2,
     });
-    expect(descriptors[4].timestampWrites).toEqual({
+    expect(descriptors[1].timestampWrites).toEqual({
       querySet,
       endOfPassWriteIndex: 3,
     });
@@ -1432,12 +1547,12 @@ describe("HeightPass mask-SDF stage", () => {
     });
     expect(stats.maskSdfPasses).toBe(1);
     const descriptors = mock.encoders.at(-1)!.passDescriptors;
-    expect(descriptors).toHaveLength(8);
+    expect(descriptors).toHaveLength(5); // 3 SDF + owners + attributes
     expect(descriptors[0].timestampWrites).toEqual({ querySet, beginningOfPassWriteIndex: 0 });
-    for (let i = 1; i < 7; i++) {
+    for (let i = 1; i < 4; i++) {
       expect(descriptors[i].timestampWrites).toBeUndefined();
     }
-    expect(descriptors[7].timestampWrites).toEqual({ querySet, endOfPassWriteIndex: 1 });
+    expect(descriptors[4].timestampWrites).toEqual({ querySet, endOfPassWriteIndex: 1 });
   });
 
   it("keeps all three SDF passes in the SDF submission of a limit-split frame", () => {
@@ -1456,7 +1571,7 @@ describe("HeightPass mask-SDF stage", () => {
     }
     expect(stats.submissions).toBe(mock.encoders.length);
     for (const encoder of mock.encoders.slice(1)) {
-      expect(encoder.passes).toHaveLength(5);
+      expect(encoder.passes).toHaveLength(2); // owners + attributes per chunk
     }
   });
 
@@ -1530,10 +1645,10 @@ describe("retained mask SDF", () => {
         timestampWrites: { querySet: {} as never, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 },
       });
       expect(stats.maskSdfPasses).toBe(0);
-      expect(stats.composePasses).toBe(5);
+      expect(stats.composePasses).toBe(2);
       const descriptors = mock.encoders.at(-1)!.passDescriptors;
       expect(descriptors[0].timestampWrites).toHaveProperty("beginningOfPassWriteIndex", 0);
-      expect(descriptors[4].timestampWrites).toHaveProperty("endOfPassWriteIndex", 1);
+      expect(descriptors[1].timestampWrites).toHaveProperty("endOfPassWriteIndex", 1);
     }
   });
   it("invalidates alpha, dimensions, format, mask order, add/remove and section placement", () => {
@@ -1583,7 +1698,7 @@ describe("retained mask SDF", () => {
     });
     expect(stats.maskSdfPasses).toBe(0);
     expect(mock.encoders[start].passDescriptors[0].timestampWrites).toHaveProperty("beginningOfPassWriteIndex", 2);
-    expect(mock.encoders.at(-1)!.passDescriptors[4].timestampWrites).toHaveProperty("endOfPassWriteIndex", 3);
+    expect(mock.encoders.at(-1)!.passDescriptors[1].timestampWrites).toHaveProperty("endOfPassWriteIndex", 3);
   });
 });
 

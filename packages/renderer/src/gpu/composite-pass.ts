@@ -38,6 +38,8 @@ import type {
 } from "./presentation-pass";
 import type { GpuTimestampWritesLike } from "./timestamp-profiler";
 import type { GpuBufferLike } from "./uploader";
+import { packRect } from "./emissive-region";
+import type { TileRect } from "./tiles";
 import { validatedHeaderFor } from "./validate";
 import type { ValidatedSceneToken } from "./validate";
 
@@ -102,6 +104,13 @@ export interface CompositeEmissiveInput {
   readonly lightIntensity: number;
   readonly bloomIntensity: number;
   readonly bloomRadius: number;
+  /**
+   * Bloom vertical gather rect (`bloomVerticalRect` of the retained
+   * horizontal pass's compute rect): outside it the gather loop is skipped
+   * (every value it would read is zero). `undefined` gathers everywhere;
+   * `null` nowhere.
+   */
+  readonly bloomRect?: TileRect | null;
 }
 
 export interface CompositePassInput {
@@ -279,7 +288,7 @@ export class CompositePass {
     // -- uniforms, grain table, AA intermediate -----------------------------
     this.params = this.ensureBuffer(this.params, COMPOSITE_PARAMS_BYTE_LENGTH, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, "ukibori-composite-params");
     this.header = this.ensureBuffer(this.header, HEADER_SIZE, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST, "ukibori-composite-header");
-    this.packParams(input, header.dpr);
+    this.packParams(input, header.dpr, width, height);
     this.device.queue.writeBuffer(this.params, 0, this.paramBytes);
     this.device.queue.writeBuffer(this.header, 0, input.scene.bytes.subarray(0, HEADER_SIZE));
     let bytesUploaded = COMPOSITE_PARAMS_BYTE_LENGTH + HEADER_SIZE;
@@ -589,7 +598,7 @@ export class CompositePass {
 
   // -- packing -----------------------------------------------------------------
 
-  private packParams(input: CompositePassInput, dpr: number): void {
+  private packParams(input: CompositePassInput, dpr: number, width: number, height: number): void {
     this.paramBytes.fill(0);
     const view = new DataView(this.paramBytes.buffer);
     const composite = input.composite;
@@ -624,6 +633,8 @@ export class CompositePass {
       view.setFloat32(84, composite.shadowColor[1] / 255, true);
       view.setFloat32(88, composite.shadowColor[2] / 255, true);
       view.setFloat32(92, Math.round(composite.shadowAlpha * 255) / 255, true);
+      const rect = emissive.bloomRect === undefined ? { x: 0, y: 0, width, height } : emissive.bloomRect;
+      packRect(rect).forEach((n, i) => view.setUint32(96 + i * 4, n, true));
     }
   }
 

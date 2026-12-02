@@ -25,7 +25,7 @@
 | 発光・bloom / scene upload host | 0.000 / 0.100 | 0.000 / 0.000 | 0.000 / 0.100 |
 | 発光・bloom / 更新〜GPU計測readback完了 | 16.400 / 18.100 | 16.400 / 18.800 | 16.700 / 18.100 |
 
-R1では高さ更新ごとの`maskSdfPasses`が1から0になった。通常照明のcompute dispatchは10→9、effects有効時は13→12で、composeの5 passは維持する。SDF以外の再設計は行っていない。
+R1では高さ更新ごとの`maskSdfPasses`が1から0になった。通常照明のcompute dispatchは10→9、effects有効時は13→12で、composeの5 passは維持する。SDF以外の再設計は行っていない。（その後、composeは所有者の解決を1回にした2 pass（owners / attributes）にまとめた。`composePasses`は2で、表の値はまとめる前の計測。）
 
 読み戻しを含む待ち時間にはschedulerの待機とGPU profilingのreadbackが含まれる。表示完了までのlatencyは未測定であり、60 FPSの保証には使わない。host計測は約0.1ms刻みなので、表の0は処理時間ゼロを意味しない。GPU presentationの計測値にも実行間の差があるため、全体の変化をSDF保持だけの効果とはしない。
 

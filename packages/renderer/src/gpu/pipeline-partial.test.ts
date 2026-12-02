@@ -421,7 +421,7 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     expect(stats.planning.dispatchTexels).toBeLessThanOrEqual(
       stats.planning.totalTexels * PARTIAL_DISPATCH_RATIO,
     );
-    // every compute stage dispatches ONLY the band rows (5 compose + 1 each
+    // every compute stage dispatches ONLY the band rows (2 compose + 1 each
     // for normal, shadow, lighting; the SDF pass does not run mask-free)
     const bandTexels = RENDER_WIDTH * (y1 - y0 + 1);
     const bandWorkgroups = Math.ceil(bandTexels / WORKGROUP);
@@ -444,19 +444,19 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     // the dispatch CALL count is unchanged (one call per pass) but every
     // call submits the SMALLER band workgroup count, provable on the mock.
     // #53: normal/reconstruction/lighting submit the halo-expanded count.
-    expect(stats.frame.dispatchCount).toBe(9);
-    // one frame encoder records every stage in order: height (5 compose
+    expect(stats.frame.dispatchCount).toBe(6);
+    // one frame encoder records every stage in order: height (2 compose
     // passes), normal (1), shadow (pack of the new height field + sweep +
     // finalize, whole field), reconstruction (1), lighting (1)
     const frameEncoders = device.encoders.slice(encodersBefore);
     expect(frameEncoders).toHaveLength(1);
     const frameDispatches = frameEncoders[0].log.filter((entry) => entry.startsWith("dispatch("));
-    const stageSlices = [[0, 5], [5, 6], [6, 9], [9, 10], [10, 11]] as const;
-    expect(frameDispatches).toHaveLength(11);
+    const stageSlices = [[0, 2], [2, 3], [3, 6], [6, 7], [7, 8]] as const;
+    expect(frameDispatches).toHaveLength(8);
     const dispatchesOf = (index: number) =>
       frameDispatches.slice(stageSlices[index][0], stageSlices[index][1]);
-    // height: 5 compose dispatches on the original band
-    expect(dispatchesOf(0)).toHaveLength(5);
+    // height: 2 compose dispatches on the original band
+    expect(dispatchesOf(0)).toHaveLength(2);
     for (const entry of dispatchesOf(0)) {
       expect(entry).toBe(`dispatch(${bandWorkgroups})`);
     }

@@ -14,6 +14,11 @@
  *    operation order as the historical single kernel and composites it over
  *    the lit color / floor shadow.
  *
+ * The light-term kernel runs over a dispatch region offset by `p.origin`
+ * and computes only inside `p.rect` (`[x0, x1) x [y0, y1)`, the emitter rect
+ * grown by the kernel's reach, `emissive-region.ts`); every other texel it
+ * touches is written the exact zero the full loop would produce there.
+ *
  * Splitting at the stored f32 `light` keeps the output bit-identical to the
  * historical single-kernel shader: the accumulation loop is the same code,
  * and an f32 store/load is exact.
@@ -22,7 +27,8 @@ const PARAMS_WGSL = /* wgsl */ `
 struct Params { width:u32, height:u32, quality:u32, materialCount:u32,
  dpr:f32, exposure:f32, lightIntensity:f32, lightRadius:f32,
  bloomIntensity:f32, bloomRadius:f32, threshold:f32, shadowAlpha:f32,
- shadowR:f32, shadowG:f32, shadowB:f32, pad:f32, basePlane:vec4<f32> }
+ shadowR:f32, shadowG:f32, shadowB:f32, pad:f32, basePlane:vec4<f32>,
+ rect:vec4<u32>, origin:vec4<u32> }
 const NONE:u32=0xffffffffu;
 `;
 
@@ -38,9 +44,12 @@ fn emission(i:u32)->vec3<f32>{let m=materialIds[i];if(m>=p.materialCount){return
 fn inside(s:vec2<i32>)->bool{return all(s>=vec2<i32>(0))&&s.x<i32(p.width)&&s.y<i32(p.height);}
 fn indexOf(s:vec2<i32>)->u32{return u32(s.y)*p.width+u32(s.x);}
 @compute @workgroup_size(8,8)
-fn main(@builtin(global_invocation_id) id:vec3<u32>){
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let id=vec3<u32>(gid.x+p.origin.x,gid.y+p.origin.y,gid.z);
  if(id.x>=p.width||id.y>=p.height){return;}
- let g=id.y*p.width+id.x;let xy=vec2<f32>(id.xy);let owned=owners[g]!=NONE;
+ let g=id.y*p.width+id.x;
+ if(id.x<p.rect.x||id.y<p.rect.y||id.x>=p.rect.z||id.y>=p.rect.w){lightTerm[g*3u]=0.0;lightTerm[g*3u+1u]=0.0;lightTerm[g*3u+2u]=0.0;return;}
+ let xy=vec2<f32>(id.xy);let owned=owners[g]!=NONE;
  var light=vec3<f32>(0.0);
  let q=i32(p.quality);
  if(p.lightIntensity>0.0&&p.lightRadius>0.0){for(var ky=-q;ky<=q;ky++){for(var kx=-q;kx<=q;kx++){

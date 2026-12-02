@@ -388,10 +388,10 @@ describe("GpuScenePipeline — retained geometry-only GPU results", () => {
     // + bloom vertical) — but no AO factor, no light term and no bloom
     // horizontal pass
     // (the profile counts the shadow stage as one dispatch either way)
-    expect(light.frame.dispatchCount).toBe(first.frame.dispatchCount - 5 /* height */ - 1 /* normal */ - 3 /* AO factor, light term, bloom horizontal */);
+    expect(light.frame.dispatchCount).toBe(first.frame.dispatchCount - 2 /* height */ - 1 /* normal */ - 3 /* AO factor, light term, bloom horizontal */);
     // the recorded compute pipelines also drop the shadow pass's packed
     // height pairs (retained per height field)
-    expect(lastFramePipelines(device).length).toBe(firstWork.length - 10);
+    expect(lastFramePipelines(device).length).toBe(firstWork.length - 7);
     expect(count(lastFramePipelines(device), "ukibori-shadow-sweep")).toBe(1);
     expect(count(lastFramePipelines(device), "ukibori-shadow-pack")).toBe(0);
   });

@@ -124,11 +124,13 @@ export type {
 } from "./gpu/uploader";
 export { WGSL_LAYOUT } from "./gpu/wgsl";
 export {
+  COMPOSE_ATTRIBUTES_WGSL,
   COMPOSE_CASTER_HEIGHT_WGSL,
   COMPOSE_COVERAGE_WGSL,
   COMPOSE_HEIGHT_WGSL,
   COMPOSE_MATERIAL_ID_WGSL,
   COMPOSE_OBJECT_ID_WGSL,
+  COMPOSE_OWNERS_WGSL,
   HEIGHT_PASS_PARAMS_BYTE_LENGTH,
   MASK_META_CANDIDATE_BASE,
   MASK_META_FULL_SENTINEL,
@@ -519,6 +521,7 @@ export type {
 export { sanitizeEmissiveEffects, emissiveEffectsActive, scaleEmissiveEffects, renderEmissiveEffects } from "./emissive-effects";
 export type { EmissiveEffectsOptions, EffectiveEmissiveEffects, EmissiveEffectFields } from "./emissive-effects";
 export { EmissiveEffectsPass } from "./gpu/emissive-effects-pass";
+export { emitterTexelRect, lightTermRect, bloomHorizontalRect, bloomVerticalRect } from "./gpu/emissive-region";
 export { CompositePass, COMPOSITE_LIT_TEXTURE_FORMAT } from "./gpu/composite-pass";
 export type {
   CompositeEmissiveInput,

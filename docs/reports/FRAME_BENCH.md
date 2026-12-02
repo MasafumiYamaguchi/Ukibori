@@ -468,3 +468,54 @@ render() CPU は 0.68〜0.90 ms、メインスレッドは 1.72〜2.37 ms/frame 
   DPR 1 の mean step 0.10〜0.38、> 8 steps 最大 2.1 %)、`low` の影は 1 texel ≤ 2 CSS px に制限した (DPR 1 では 1/2)。
   DPR 2 の `low` (1/4 = 2 CSS px) は縁がわずかに柔らかくなる程度。
 - 止まったときの全品質への切り替えは、影の縁が 1〜2 画素締まるだけで、全体の明るさや影の位置は変わらない。
+
+## 形状が変わるフレームの軽量化 (発光の範囲制限・高さ合成の統合)
+
+発光 3 処理 (光の項、ブルームの横、ブルームの縦) を発光体の外接矩形の周りだけで計算し、高さの合成を 5 パスから 2 パスにまとめた。
+出力はビット単位で変わらない (golden は no changes、`fused-compose-parity` と `emissive-region-parity` は完全一致)。
+条件はどれも M4 Pro、Chrome、本番ビルド、前面ウィンドウ。比較元は 660ca08。
+
+### Playground の操作 (`#playground`、DPR 2、描画 1976×1587)
+
+スライダーを 1 rAF に 1 回動かしたときの effective fps (300 フレーム × 2 回):
+
+| スライダー | 変更前 660ca08 | 変更後 |
+|---|---|---|
+| Elevation | 63.3 / 63.5 | 120 / 120 |
+| Radius | 67.3 / 66.8 | 120 / 120 |
+| Light x | 120 | 120 |
+
+- Thickness、Light size、Emissive bloom も、変更後は 120 fps。
+
+### GPU 段の中央値 (Playground の Elevation、逐次、150 フレーム、ms)
+
+| | height | normal | shadow | reconstruction | composite | 合計 |
+|---|---|---|---|---|---|---|
+| 変更前 | 2.20 | 0.31 | 1.35 | 0.30 | 12.93 | 17.10 |
+| 変更後 | 1.43 | 0.51 | 2.26 | 0.53 | 3.76 | 8.57 |
+
+- 逐次の計測では GPU が軽くなるとクロックが下がるため、shadow などの触っていない段が見かけ上増えている。シェーダーは変えていない。
+
+高さの段だけの比較 (逐次の計測、別エージェントの値):
+
+- roughs B 案 (2240×1200、`body-top` の elevation を毎フレーム ±1): 8.68 → 1.91 ms
+- Playground: 2.20 → 0.74 ms
+
+### 光だけのフレーム (`npm run bench:frame`)
+
+A・B ともに DPR 1 と DPR 2 で 120 fps を保った。GPU total (interactive、中央値 / p90、ms):
+
+| 条件 | 中央値 / p90 |
+|---|---|
+| A · DPR 1 | 2.36 / 2.59 |
+| A · DPR 2 | 3.93 / 4.98 |
+| B · DPR 1 | 2.54 / 2.69 |
+| B · DPR 2 | 4.08 / 5.29 |
+
+### 設計の要点
+
+- 発光体の範囲は、発光する素材を持つ Surface の `surfaceTexelFootprint` の和集合で、保守的に求める (`emissive-region.ts`)。
+- 余白は、光の項が `ceil(f32(lightRadius*dpr))+1`、ブルームが `ceil(f32(bloomRadius*dpr))+1`。
+- 保持しているバッファの名残は `ZeroOutsideRegion` で 0 に消す。
+- 縦ぼかしは範囲外でループだけを飛ばし、decode・encode の経路はそのまま通す。
+- 高さの合成が 2 パスなのは、storage buffer の上限 8 本のため (owners 8 本、attributes 6 本)。

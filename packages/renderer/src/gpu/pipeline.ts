@@ -32,6 +32,8 @@ import { sanitizeCompositeOptions, type CompositeOptions } from "./composite";
 import { sanitizeAmbient } from "./lighting-pass";
 import { emissiveEffectsActive } from "../emissive-effects";
 import { EmissiveEffectsPass } from "./emissive-effects-pass";
+import { bloomVerticalRect, emitterTexelRect, rectKey } from "./emissive-region";
+import type { TileRect } from "./tiles";
 import { FinishPass } from "./finish-pass";
 import {
   lightingMaterialIdBindingFromHeightPass,
@@ -319,6 +321,15 @@ export interface GpuScenePipelineInput {
    * key. Production call paths never set it.
    */
   readonly debugGpuRepeat?: number;
+  /**
+   * Test/benchmark reference seam: compute the emissive light term, the bloom
+   * horizontal pass and the bloom vertical gather over the WHOLE frame
+   * instead of the conservative emitter region (`emissive-region.ts`). The
+   * output is bit-identical either way. Not part of the frame key: set it for
+   * the lifetime of a pipeline (a toggle takes effect on the next frame that
+   * presents).
+   */
+  readonly debugEmissiveFullFrame?: boolean;
 }
 
 /**
@@ -505,6 +516,8 @@ export class GpuScenePipeline {
   private materialGeneration = 0;
   /** height generation the finishing pass's occlusion factor was computed from */
   private finishFactorGeneration = -1;
+  /** `emitterTexelRect` of the scene bytes object at a material generation */
+  private emitterCache: { bytes: Uint8Array; materialGeneration: number; rect: TileRect | null } | null = null;
   /** one shared command encoder per frame, submitted once */
   private readonly recorder: FrameCommandRecorder;
   /** validation token of `lastEncoded` (validated once, revalidated on patch) */
@@ -623,6 +636,7 @@ export class GpuScenePipeline {
       this.lastGeometryGeneration = undefined;
       this.lastInputDpr = null;
       this.finishFactorGeneration = -1;
+      this.emitterCache = null;
       throw error;
     }
   }
@@ -980,8 +994,12 @@ export class GpuScenePipeline {
       }
       let emissive: Parameters<CompositePass["compose"]>[0]["emissive"] = null;
       if (active) {
+        // Conservative region of every emitting texel (undefined = the
+        // whole-frame reference): the light term and the bloom passes skip
+        // everything farther away, bit-identically (emissive-region.ts).
+        const emitterRect = input.debugEmissiveFullFrame === true ? undefined : this.emitterRect(scene, parsedFrameHeader);
         const keys = this.retainedResultKeys(width, rows, dpr,
-          parsedFrameHeader.materialCount, parsedFrameHeader.exposure, effects, composite.basePlane);
+          parsedFrameHeader.materialCount, parsedFrameHeader.exposure, effects, composite.basePlane, emitterRect);
         const terms = this.effectsPass.prepareRetained([
           heightSnapshot.outputs.objectId.buffer,
           lightingMaterialIdBindingFromHeightPass(heightSnapshot).buffer,
@@ -989,7 +1007,7 @@ export class GpuScenePipeline {
           lightingNormalBindingFromNormalPass(normalSnapshot).buffer, bindings.materials.buffer,
         ], width, rows, parsedFrameHeader.materialCount, dpr, parsedFrameHeader.exposure, effects,
         undefined, composite.basePlane,
-        { lightTermKey: keys.lightTerm, bloomKey: keys.bloomHorizontal, recorder: this.recorder });
+        { lightTermKey: keys.lightTerm, bloomKey: keys.bloomHorizontal, recorder: this.recorder, emitterRect });
         computeAllocations += terms.newAllocations;
         computeDispatches += terms.dispatches;
         emissive = {
@@ -999,6 +1017,8 @@ export class GpuScenePipeline {
           lightIntensity: effects.lightIntensity,
           bloomIntensity: effects.bloomIntensity,
           bloomRadius: effects.bloomRadius,
+          bloomRect: emitterRect === undefined ? undefined
+            : bloomVerticalRect(terms.bloomHorizontalRect, effects.bloomRadius, dpr, width, rows),
         };
       }
       let composed!: ReturnType<CompositePass["compose"]>;
@@ -1284,6 +1304,10 @@ export class GpuScenePipeline {
    * |                         | illumination on/off, base plane on/off                 |
    * | bloom horizontal pass   | height / material generation, extent, DPR, material    |
    * |                         | count, bloom radius, threshold, exposure               |
+   *
+   * Both keys also name the emitter rect (`emissive-region.ts`) their
+   * compute region derives from, so a moved / grown / shrunk emitter region
+   * (or switching to the whole-frame reference) recomputes them.
    */
   private retainedResultKeys(
     width: number,
@@ -1293,8 +1317,9 @@ export class GpuScenePipeline {
     exposure: number,
     effects: { readonly quality: number; readonly lightRadius: number; readonly lightIntensity: number; readonly bloomRadius: number; readonly threshold: number },
     basePlane: Parameters<typeof sanitizeBasePlane>[0],
+    emitterRect: TileRect | null | undefined,
   ): { readonly lightTerm: string; readonly bloomHorizontal: string } {
-    const extent = `${width}x${height}@${dpr}:m${materialCount}`;
+    const extent = `${width}x${height}@${dpr}:m${materialCount}:E${rectKey(emitterRect)}`;
     return {
       lightTerm:
         `h${this.heightGeneration}:n${this.normalGeneration}:g${this.materialGeneration}:${extent}` +
@@ -1304,6 +1329,21 @@ export class GpuScenePipeline {
         `h${this.heightGeneration}:g${this.materialGeneration}:${extent}` +
         `:r${effects.bloomRadius}:t${effects.threshold}:e${Math.min(65504, exposure)}`,
     };
+  }
+
+  /**
+   * Conservative emitter rect of the frame's encoded scene (see
+   * `emitterTexelRect`). The retained bytes object is patched in place only
+   * in its header frame values (no surface / material bytes) or its material
+   * values (which bump the material generation), so the rect is cached per
+   * bytes object and material generation.
+   */
+  private emitterRect(scene: EncodedScene, header: ReturnType<typeof parseHeader>): TileRect | null {
+    const cached = this.emitterCache;
+    if (cached !== null && cached.bytes === scene.bytes && cached.materialGeneration === this.materialGeneration) return cached.rect;
+    const rect = emitterTexelRect(scene.bytes, header);
+    this.emitterCache = { bytes: scene.bytes, materialGeneration: this.materialGeneration, rect };
+    return rect;
   }
 
   /**

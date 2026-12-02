@@ -907,13 +907,13 @@ describe("shadowHeightBindingsFromHeightPass — narrow binding view of the #25 
 describe("HeightPass — caster-height output on the orchestration path", () => {
   it("exposes casterHeight as a fifth tightly packed f32 output", () => {
     const { mock } = setup();
-    // one height pass runs five compose passes over the scene
+    // one height pass runs the two compose passes (owners, attributes) over the scene
     const encoded = encodeScene(shadowScene(), 1);
     const uploader = new SceneUploader(mock);
     uploader.upload(encoded);
     const pass = new HeightPass(mock);
     const stats = pass.dispatch(encoded, uploader.getBindings());
-    expect(stats.composePasses).toBe(5);
+    expect(stats.composePasses).toBe(2);
     const outputs = pass.getOutputs();
     expect(outputs.casterHeight.format).toBe("f32");
     expect(outputs.casterHeight.byteLength).toBe(100 * 80 * 4);

@@ -7,6 +7,8 @@ import type { GpuTimestampWritesLike } from './timestamp-profiler';
 import type { EffectiveEmissiveEffects } from '../emissive-effects';
 import { EMISSIVE_APPLY_WGSL, EMISSIVE_LIGHT_TERM_WGSL } from './emissive-effects-wgsl';
 import { BindGroupCache, endStage, stageEncoder } from "./frame-recorder";
+import { ZeroOutsideRegion, bloomHorizontalRect, lightTermRect, packRect, rectEquals } from "./emissive-region";
+import type { TileRect } from "./tiles";
 import type { GpuFrameRecorder } from "./frame-recorder";
 
 /**
@@ -27,6 +29,14 @@ export interface EmissiveEffectsRetention {
   readonly bloomKey?: string;
   /** frame recorder: encode into the frame's shared encoder (no per-pass submit) */
   readonly recorder?: GpuFrameRecorder;
+  /**
+   * `prepareRetained` only: conservative texel rect of every emitting texel
+   * (`emitterTexelRect`), or `null` when nothing emits. The light term and
+   * the bloom horizontal pass then compute only the emitter rect grown by
+   * their reach (`lightTermRect` / `bloomHorizontalRect`) and keep the exact
+   * zero elsewhere. `undefined` computes the whole frame (the reference).
+   */
+  readonly emitterRect?: TileRect | null;
 }
 
 export interface EmissiveEffectsResult {
@@ -45,7 +55,8 @@ export interface EmissiveEffectsResult {
 
 /** Bytes of the retained light term per texel (three exact f32). */
 const LIGHT_TERM_BYTES_PER_TEXEL = 12;
-const PARAMS_BYTE_LENGTH = 80;
+/** emissive-effects-wgsl.ts Params: 80 bytes of options + compute rect (80) + dispatch origin (96). */
+const PARAMS_BYTE_LENGTH = 112;
 
 /**
  * Screen-space illumination followed by optional separable HDR bloom; no
@@ -66,7 +77,9 @@ export class EmissiveEffectsPass {
   private readonly applyGroup = new BindGroupCache();
   private readonly paramBytes = new Uint8Array(PARAMS_BYTE_LENGTH);
   private readonly bloomParamBytes = new Uint8Array(PARAMS_BYTE_LENGTH);
-  private lightTermSource: { key: string; inputs: readonly GpuBufferLike[]; target: GpuBufferLike } | null = null;
+  private lightTermSource: { key: string; inputs: readonly GpuBufferLike[]; target: GpuBufferLike; rect: TileRect | null } | null = null;
+  /** texels of the retained light term known to be zero (outside the last compute rect) */
+  private readonly lightRegion = new ZeroOutsideRegion();
   private readonly bloom: EmissiveBloomPass;
   constructor(private readonly device: GpuComputeDeviceLike) { this.bloom = new EmissiveBloomPass(device); }
   dispatch(buffers: readonly GpuBufferLike[], width: number, height: number, materialCount: number, dpr: number, exposure: number, options: EffectiveEmissiveEffects, shadowColor: readonly number[], shadowAlpha: number, timestampWrites?: GpuTimestampWritesLike, basePlane?: BasePlaneOptions, retention?: EmissiveEffectsRetention): EmissiveEffectsResult {
@@ -93,6 +106,7 @@ export class EmissiveEffectsPass {
       this.lightTerm?.destroy();
       this.lightTerm = this.device.createBuffer({ size: lightBytes, usage: 128 });
       this.lightTermSource = null;
+      this.lightRegion.zeroFilled(width, height);
       newAllocations++;
     }
     if (!this.params) {
@@ -103,6 +117,9 @@ export class EmissiveEffectsPass {
     this.packParams(width, height, materialCount, dpr, exposure, options, shadowColor, shadowAlpha, basePlane);
     this.bloomParamBytes.set(this.paramBytes);
     new DataView(this.paramBytes.buffer).setFloat32(32, 0, true); // Gaussian bloom runs after illumination.
+    // The standalone chain computes the whole light term (origin 0).
+    const full: TileRect = { x: 0, y: 0, width, height };
+    this.packRegion(full, full);
     this.device.queue.writeBuffer(this.params, 0, this.paramBytes);
 
     // The light term reads owners, material ids, heights, normals and the
@@ -111,7 +128,8 @@ export class EmissiveEffectsPass {
     const retained = this.lightTermSource;
     const lightKey = retention?.lightTermKey;
     const recomputeLight = lightKey === undefined || retained === null || retained.key !== lightKey ||
-      retained.target !== this.lightTerm || retained.inputs.some((buffer, i) => buffer !== lightInputs[i]);
+      retained.target !== this.lightTerm || retained.inputs.some((buffer, i) => buffer !== lightInputs[i]) ||
+      !rectEquals(retained.rect, full);
     if (recomputeLight) this.lightTermSource = null;
 
     let dispatches = 0, submissions = 0;
@@ -137,8 +155,9 @@ export class EmissiveEffectsPass {
     pass.end();
     dispatches++;
     submissions += endStage(this.device, recorder, encoder, false);
+    if (recomputeLight) this.lightRegion.commit(width, height, full);
     if (recomputeLight && lightKey !== undefined) {
-      this.lightTermSource = { key: lightKey, inputs: lightInputs, target: this.lightTerm };
+      this.lightTermSource = { key: lightKey, inputs: lightInputs, target: this.lightTerm, rect: full };
     }
     if (options.bloomIntensity > 0 && options.bloomRadius > 0) {
       const result = this.bloom.dispatch([this.output, ...buffers.slice(1)], width, height, this.bloomParamBytes, retention?.bloomKey, recorder);
@@ -160,7 +179,11 @@ export class EmissiveEffectsPass {
    * performs the per-frame apply and the bloom vertical gather itself, so no
    * per-frame color buffer is written here. `inputs` are
    * `[objectId, materialId, height, normal, materials]`. The retention rules
-   * are those of `dispatch` (keys + bound buffers + allocations).
+   * are those of `dispatch` (keys + bound buffers + allocations) plus the
+   * compute rects derived from `retention.emitterRect`: with an emitter rect
+   * each kernel dispatches only over the union of its new and previous
+   * compute rect (clearing the previous run's remnants to the exact zero the
+   * full kernel writes there) and skips the dispatch when both are empty.
    * `timestampWrites` (beginning only) goes on the first pass that runs.
    */
   prepareRetained(inputs: readonly GpuBufferLike[], width: number, height: number, materialCount: number, dpr: number, exposure: number, options: EffectiveEmissiveEffects, timestampWrites?: GpuTimestampWritesLike, basePlane?: BasePlaneOptions, retention?: EmissiveEffectsRetention): {
@@ -173,6 +196,10 @@ export class EmissiveEffectsPass {
     submissions: number;
     lightTermRecomputed: boolean;
     bloomHorizontalRecomputed: boolean;
+    /** region the light term holds non-zero values in (`null` = all zero) */
+    lightTermRect: TileRect | null;
+    /** region the bloom horizontal pass holds non-zero values in (`null` = all zero / no bloom) */
+    bloomHorizontalRect: TileRect | null;
   } {
     const bytes = width * height * 4, limits = this.device.limits;
     if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 || !Number.isFinite(dpr) || dpr <= 0) throw new RangeError('invalid emissive extent or dpr');
@@ -191,6 +218,7 @@ export class EmissiveEffectsPass {
       this.lightTerm?.destroy();
       this.lightTerm = this.device.createBuffer({ size: lightBytes, usage: 128 });
       this.lightTermSource = null;
+      this.lightRegion.zeroFilled(width, height);
       newAllocations++;
     }
     if (!this.params) {
@@ -206,37 +234,57 @@ export class EmissiveEffectsPass {
     const lightKey = retention?.lightTermKey;
     const retained = this.lightTermSource;
     const lightInputs = inputs;
+    const emitter = retention?.emitterRect;
+    const lightRect = emitter === undefined
+      ? { x: 0, y: 0, width, height }
+      : lightTermRect(emitter, options.lightRadius, options.lightIntensity, dpr, width, height);
     const recomputeLight = lightKey === undefined || retained === null || retained.key !== lightKey ||
-      retained.target !== this.lightTerm || retained.inputs.some((buffer, i) => buffer !== lightInputs[i]);
+      retained.target !== this.lightTerm || retained.inputs.some((buffer, i) => buffer !== lightInputs[i]) ||
+      !rectEquals(retained.rect, lightRect);
     let dispatches = 0, submissions = 0;
     let pendingBegin = timestampWrites;
     if (recomputeLight) {
       this.lightTermSource = null;
-      this.device.queue.writeBuffer(this.params!, 0, this.paramBytes);
-      const encoder = stageEncoder(this.device, recorder, 'ukibori-emissive-light-term');
-      const group = this.lightGroup.get(this.device, { layout: this.lightLayout!, entries: [...lightInputs, this.lightTerm, this.params].map((buffer, binding) => ({ binding, resource: { buffer } })) });
-      const pass = encoder.beginComputePass(pendingBegin ? { timestampWrites: pendingBegin } : undefined);
-      pendingBegin = undefined;
-      pass.setPipeline(this.lightPipeline!);
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-      pass.end();
-      dispatches++;
-      submissions += endStage(this.device, recorder, encoder, false);
-      if (lightKey !== undefined) this.lightTermSource = { key: lightKey, inputs: lightInputs, target: this.lightTerm };
+      const region = this.lightRegion.dispatchRegion(width, height, lightRect);
+      if (region !== null) {
+        this.packRegion(lightRect, region);
+        this.device.queue.writeBuffer(this.params!, 0, this.paramBytes);
+        const encoder = stageEncoder(this.device, recorder, 'ukibori-emissive-light-term');
+        const group = this.lightGroup.get(this.device, { layout: this.lightLayout!, entries: [...lightInputs, this.lightTerm, this.params].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+        const pass = encoder.beginComputePass(pendingBegin ? { timestampWrites: pendingBegin } : undefined);
+        pendingBegin = undefined;
+        pass.setPipeline(this.lightPipeline!);
+        pass.setBindGroup(0, group);
+        pass.dispatchWorkgroups(Math.ceil(region.width / 8), Math.ceil(region.height / 8));
+        pass.end();
+        dispatches++;
+        submissions += endStage(this.device, recorder, encoder, false);
+      }
+      this.lightRegion.commit(width, height, lightRect);
+      if (lightKey !== undefined) this.lightTermSource = { key: lightKey, inputs: lightInputs, target: this.lightTerm, rect: lightRect };
     }
-    let bloomHorizontal: GpuBufferLike | null = null, bloomHorizontalRecomputed = false;
+    let bloomHorizontal: GpuBufferLike | null = null, bloomHorizontalRecomputed = false, bloomRect: TileRect | null = null;
     if (bloom) {
-      const result = this.bloom.horizontalOnly(inputs[1], inputs[4], width, height, this.bloomParamBytes, retention?.bloomKey, recorder, pendingBegin);
+      const rect = emitter === undefined ? undefined : bloomHorizontalRect(emitter, options.bloomRadius, dpr, width, height);
+      const result = this.bloom.horizontalOnly(inputs[1], inputs[4], width, height, this.bloomParamBytes, retention?.bloomKey, recorder, pendingBegin, rect);
       if (result.dispatches > 0) pendingBegin = undefined;
       bloomHorizontal = result.buffer;
       bloomHorizontalRecomputed = result.horizontalRecomputed;
+      bloomRect = result.rect;
       newAllocations += result.newAllocations;
       dispatches += result.dispatches;
       submissions += result.submissions;
     }
     return { lightTerm: this.lightTerm, lightTermByteLength: lightBytes, bloomHorizontal, bloomHorizontalByteLength: bytes * 4,
-      newAllocations, dispatches, submissions, lightTermRecomputed: recomputeLight, bloomHorizontalRecomputed };
+      newAllocations, dispatches, submissions, lightTermRecomputed: recomputeLight, bloomHorizontalRecomputed,
+      lightTermRect: lightRect, bloomHorizontalRect: bloomRect };
+  }
+
+  /** Light-term compute rect (offset 80) and dispatch origin (offset 96) of `paramBytes`. */
+  private packRegion(compute: TileRect | null, region: TileRect): void {
+    const v = new DataView(this.paramBytes.buffer);
+    packRect(compute).forEach((n, i) => v.setUint32(80 + i * 4, n, true));
+    [region.x, region.y, 0, 0].forEach((n, i) => v.setUint32(96 + i * 4, n, true));
   }
 
   private createPipelines(): void {
@@ -259,11 +307,11 @@ export class EmissiveEffectsPass {
   }
 
   /** Forget every retained intermediate (the next dispatch recomputes it). */
-  discardRetained(): void { this.lightTermSource = null; this.bloom.discardRetained(); }
+  discardRetained(): void { this.lightTermSource = null; this.lightRegion.invalidate(); this.bloom.discardRetained(); }
   dispose() {
     this.bloom.dispose(); this.output?.destroy(); this.lightTerm?.destroy(); this.params?.destroy();
     this.output = null; this.lightTerm = null; this.params = null;
     this.lightPipeline = null; this.lightLayout = null; this.applyPipeline = null; this.applyLayout = null;
-    this.lightGroup.clear(); this.applyGroup.clear(); this.lightTermSource = null;
+    this.lightGroup.clear(); this.applyGroup.clear(); this.lightTermSource = null; this.lightRegion.invalidate();
   }
 }

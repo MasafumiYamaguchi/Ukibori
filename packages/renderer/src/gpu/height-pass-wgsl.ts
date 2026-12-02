@@ -24,32 +24,43 @@ import { WGSL_SCENE_BASE, WGSL_SCENE_BINDINGS } from "./wgsl";
  * The mask-SDF stage (three compute passes of one module: seed rows, seed
  * columns, bounded refine; see `MASK_SDF_WGSL`) writes the padded
  * signed-distance workspace with 5 scene storage bindings + maskMeta +
- * maskWorkspace + maskSeedScratch = 8. The composition stage is split into FIVE output-specific compute passes
- * (height, coverage, objectId, materialId, casterHeight) so each stage
- * stays within `maxStorageBuffersPerShaderStage` (spec minimum 8): 5 scene
- * storage bindings + maskMeta + maskWorkspace + exactly ONE output storage
- * = 8, plus the uniform (which does not count). Each compose pass recomputes
- * the deterministic owner (`ownerAt`, pure function of the scene and texel),
- * so the full-field outputs agree. The caster-height pass recomputes a
- * CASTER-ONLY owner (`casterOwnerAt`) that searches only surfaces with the
- * ABI `FLAG_CASTS_SHADOW` bit, so a non-casting top surface never hides a
- * lower casting surface. `HeightPass` documents `composePasses = 5`.
+ * maskWorkspace + maskSeedScratch = 8. The composition stage that
+ * `HeightPass` dispatches is TWO compute passes that resolve each texel's
+ * owners exactly once (`composePasses = 2`):
+ *
+ * 1. owners (`COMPOSE_OWNERS_WGSL`): one candidate loop resolves both the
+ *    deterministic full owner (the `ownerAt` rules) and the CASTER-ONLY
+ *    owner (the `casterOwnerAt` rules: casting raised surfaces plus every
+ *    inset modifier, so a non-casting top surface never hides a lower
+ *    casting surface) and writes height, objectId and casterHeight
+ * 2. attributes (`COMPOSE_ATTRIBUTES_WGSL`): derives coverage and
+ *    materialId from that objectId
+ *
+ * Five outputs cannot share one stage within `maxStorageBuffersPerShaderStage`
+ * (spec minimum 8) because the owner search alone reads five storage
+ * buffers, so each compose pass binds only the scene buffers it reads:
+ * owners = {sceneHeader, surfaces, masks} + maskMeta + maskWorkspace + 3
+ * outputs = 8; attributes = {sceneHeader, surfaces, materials} + objectId
+ * + 2 outputs = 6 (uniforms do not count). The five historical per-output
+ * modules (`COMPOSE_HEIGHT_WGSL` ... `COMPOSE_CASTER_HEIGHT_WGSL`, one
+ * owner search each, 5 scene + maskMeta + maskWorkspace + ONE output = 8)
+ * stay exported as the bit-exact reference the browser suite
+ * `fused-compose-parity.mjs` compares the two passes against.
  *
  * ## Pass bindings (group 1, owned by `HeightPass`)
  *
- * | binding | SDF pass | each compose pass | buffer type                          |
- * |---------|----------|-------------------|--------------------------------------|
- * | 0       | uniform  | uniform           | HeightPassParams (16 bytes)          |
- * | 1       | storage  | storage           | maskMeta: array<u32> workspace byte  |
- * |         |          |                   | offsets (one u32 per mask)           |
- * | 2       | storage  | storage           | maskWorkspace: array<f32> (padded    |
- * |         |          |                   | SDF grids, SDF passes write, compose |
- * |         |          |                   | reads; the SDF module views it as    |
- * |         |          |                   | u32 bits)                            |
- * | 3       | storage  | storage           | SDF: maskSeedScratch array<u32> (row |
- * |         |          |                   | seed distances, workspace layout);   |
- * |         |          |                   | compose: exactly ONE output (varies  |
- * |         |          |                   | per pass)                            |
+ * | binding | SDF pass | owners pass       | attributes pass  | per-output reference |
+ * |---------|----------|-------------------|------------------|----------------------|
+ * | 0       | uniform  | uniform           | uniform          | uniform              |
+ * | 1       | maskMeta | maskMeta          | objectId (read)  | maskMeta             |
+ * | 2       | workspace (read_write, u32 bits) | workspace (read, f32) | outCoverage | workspace (read) |
+ * | 3       | maskSeedScratch | outHeight  | outMaterialId    | its ONE output       |
+ * | 4       | —        | outObjectId       | —                | —                    |
+ * | 5       | —        | outCasterHeight   | —                | —                    |
+ *
+ * `maskMeta` holds the per-mask workspace byte offsets (one u32 per mask,
+ * plus the #32 candidate bin below); `maskWorkspace` holds the padded SDF
+ * grids (the SDF passes write them, the owners pass reads them).
  *
  * ## HeightPassParams — 16 bytes, align 16, little-endian host packing
  *
@@ -124,7 +135,7 @@ export const MASK_META_FULL_SENTINEL = 0xffffffff;
  */
 export const MASK_META_CANDIDATE_BASE = 1;
 
-const PARAMS_STRUCT = /* wgsl */ `
+const PARAMS_UNIFORM = /* wgsl */ `
 // #25 pass params (16 bytes, align 16; offsets pinned by height-pass.ts)
 struct HeightPassParams {
   totalMaskCells: u32,   //  0 (sum of (mask.width+2)*(mask.height+2) padded cells)
@@ -136,12 +147,17 @@ struct HeightPassParams {
 const WORKGROUP_SIZE: u32 = ${WORKGROUP_SIZE}u;
 
 @group(1) @binding(0) var<uniform> params: HeightPassParams;
+`;
+
+const MASK_META_BINDING = /* wgsl */ `
 // #32 candidate bin + mask workspace offsets (see the module doc): element
 // 0 is the full-frame sentinel or the partial candidate count, elements
 // 1..1+surfaceCount hold the candidate ORIGINAL surface indices, and mask i
 // workspace offsets live at 1 + surfaceCount + i.
 @group(1) @binding(1) var<storage, read> maskMeta: array<u32>;
 `;
+
+const PARAMS_STRUCT = `${PARAMS_UNIFORM}${MASK_META_BINDING}`;
 
 const CANDIDATE_CORE = /* wgsl */ `
 const MASK_META_FULL_SENTINEL: u32 = ${MASK_META_FULL_SENTINEL}u;
@@ -591,12 +607,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 export const MASK_SDF_ENTRY_POINTS = ["seedRows", "seedColumns", "main"] as const;
 
 // ---------------------------------------------------------------------------
-// Composition: five output-specific passes sharing one core. Each stage has
-// 5 scene storage bindings + maskMeta + maskWorkspace + exactly ONE output
-// storage = 8 (plus the uniform), staying within the spec-minimum
-// maxStorageBuffersPerShaderStage of 8. The deterministic owner is
-// recomputed per pass, so the full-field outputs agree; the caster-height
-// pass independently searches casting surfaces plus every inset modifier.
+// Composition core plus the five per-output REFERENCE modules (one owner
+// search each). Each has 5 scene storage bindings + maskMeta + maskWorkspace
+// + exactly ONE output storage = 8 (plus the uniform). `HeightPass` no
+// longer dispatches them (see the fused owners/attributes modules below);
+// they stay exported as the bit-exact reference for the fused passes.
 // ---------------------------------------------------------------------------
 
 const COMPOSE_GROUP1 = /* wgsl */ `
@@ -767,9 +782,11 @@ fn casterOwnerAt(sx: f32, sy: f32) -> OwnerResult {
 }
 `;
 
-const COMPOSE_MAIN_PRELUDE = /* wgsl */ `
+const COMPOSE_MAIN_ENTRY = /* wgsl */ `
 @compute @workgroup_size(WORKGROUP_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {`;
+
+const COMPOSE_TEXEL_GUARD = /* wgsl */ `
   // #32 region dispatch: yOffset (0 on a full frame) shifts the 1D texel
   // index into the band the host dispatched, so a clipped region writes
   // exactly its rows and every other texel stays retained. The first guard
@@ -785,11 +802,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   if (params.regionEnd != 0u && g >= params.regionEnd) {
     return; // #32 region-bound guard (padding-safe; never active on a full frame)
-  }
+  }`;
+
+const COMPOSE_TEXEL_SAMPLE = /* wgsl */ `
   let tx = g % sceneHeader.renderWidth;
   let ty = g / sceneHeader.renderWidth;
   let sx = (f32(tx) + 0.5) / sceneHeader.dpr;
-  let sy = (f32(ty) + 0.5) / sceneHeader.dpr;
+  let sy = (f32(ty) + 0.5) / sceneHeader.dpr;`;
+
+const COMPOSE_MAIN_PRELUDE = `${COMPOSE_MAIN_ENTRY}${COMPOSE_TEXEL_GUARD}${COMPOSE_TEXEL_SAMPLE}
   let r = OWNER_CALL;
 `;
 
@@ -875,3 +896,144 @@ export const COMPOSE_CASTER_HEIGHT_WGSL = composeModule(
   "casterOwnerAt(sx, sy)",
   COMPOSE_CASTER_CORE,
 );
+
+// ---------------------------------------------------------------------------
+// Fused composition (what `HeightPass` dispatches): the owner search runs
+// ONCE per texel and feeds all five outputs through two passes.
+//
+// One pass cannot hold all five outputs: with the spec-minimum
+// maxStorageBuffersPerShaderStage of 8, five output storage buffers leave
+// three for inputs, while the owner search alone reads sceneHeader,
+// surfaces, masks, maskMeta and maskWorkspace. So:
+//
+// 1. owners pass (`COMPOSE_OWNERS_WGSL`): one loop over the candidate
+//    surfaces evaluates `shapeHeightAt` once per surface and updates BOTH
+//    the full owner (the `ownerAt` rules) and the caster-only owner (the
+//    `casterOwnerAt` rules: casting raised surfaces plus every inset
+//    modifier). Writes height, objectId and casterHeight. Storage: scene
+//    {sceneHeader, surfaces, masks} 3 + maskMeta + maskWorkspace + 3
+//    outputs = 8.
+// 2. attributes pass (`COMPOSE_ATTRIBUTES_WGSL`): reads the objectId the
+//    owners pass just wrote and derives coverage and materialId from it
+//    (no owner search). Storage: scene {sceneHeader, surfaces, materials}
+//    3 + objectId + 2 outputs = 6.
+//
+// Each pass binds only the scene buffers it reads (a subset layout of the
+// frozen group-0 binding NUMBERS); the SDF stage keeps the full scene
+// layout. The outputs are bit-identical to the five per-output modules
+// above: the same `shapeHeightAt` value and the same comparison/tie order
+// decide both owners, and the derived outputs are the same expressions of
+// the same owner.
+// ---------------------------------------------------------------------------
+
+/** Declarations of the named scene bindings only (binding numbers unchanged). */
+function sceneBindings(names: readonly string[]): string {
+  const lines = WGSL_SCENE_BINDINGS.split("\n").filter((line) =>
+    names.some((name) => line.includes(` ${name}:`)),
+  );
+  if (lines.length !== names.length) {
+    throw new Error(`unknown scene binding in ${names.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+const COMPOSE_OWNERS_CORE = /* wgsl */ `
+struct OwnersResult {
+  best: f32,
+  owner: u32,
+  casterBest: f32,
+  casterOwner: u32,
+}
+
+// ownerAt and casterOwnerAt in ONE loop. Both searches visit the same
+// candidates in the same order with the same bounds cull, and a surface
+// that passes the cull has one height value, so evaluating it once and
+// applying each search's own filter and raise/carve tie rule yields exactly
+// the two separate searches' results. The caster search still never looks
+// at the full owner, so a non-casting top surface never hides a lower
+// casting surface.
+fn ownersAt(sx: f32, sy: f32) -> OwnersResult {
+  var best = 0.0;
+  var owner = NO_OWNER;
+  var casterBest = 0.0;
+  var casterOwner = NO_OWNER;
+  let candidateCount = composeSurfaceCount();
+  for (var k = 0u; k < candidateCount; k++) {
+    let i = composeSurfaceIndex(k);
+    let s = surfaces[i];
+    // Conservative ABI bounds cull before SDF evaluation.
+    if (sx < s.bounds.x || sx > s.bounds.z || sy < s.bounds.y || sy > s.bounds.w) {
+      continue;
+    }
+    let h = shapeHeightAt(i, sx, sy);
+    if (h >= 0.0) {
+      let inset = (s.flags & FLAG_PROFILE_INSET) != 0u;
+      if (select(h >= best, h < best, inset)) {
+        best = h;
+        owner = i;
+      }
+      if ((s.flags & (FLAG_CASTS_SHADOW | FLAG_PROFILE_INSET)) != 0u &&
+          select(h >= casterBest, h < casterBest, inset)) {
+        casterBest = h;
+        casterOwner = i;
+      }
+    }
+  }
+  return OwnersResult(best, owner, casterBest, casterOwner);
+}
+`;
+
+/**
+ * Owners pass: resolves the full owner and the caster-only owner of every
+ * texel in one search and writes `outHeight` (`best`, 0 for background),
+ * `outObjectId` (ABI surface index or NO_OWNER) and `outCasterHeight`
+ * (caster-only `best`, 0.0 where no casting surface owns the texel).
+ */
+export const COMPOSE_OWNERS_WGSL = /* wgsl */ `${WGSL_SCENE_BASE}
+${sceneBindings(["sceneHeader", "surfaces", "masks"])}
+${PARAMS_STRUCT}
+${CANDIDATE_CORE}
+${COMPOSE_GROUP1}
+@group(1) @binding(3) var<storage, read_write> outHeight: array<f32>;
+@group(1) @binding(4) var<storage, read_write> outObjectId: array<u32>;
+@group(1) @binding(5) var<storage, read_write> outCasterHeight: array<f32>;
+${COMPOSE_CORE}
+${COMPOSE_OWNERS_CORE}
+${COMPOSE_MAIN_ENTRY}${COMPOSE_TEXEL_GUARD}${COMPOSE_TEXEL_SAMPLE}
+  let r = ownersAt(sx, sy);
+  outHeight[g] = select(0.0, r.best, r.owner != NO_OWNER);
+  outObjectId[g] = r.owner;
+  outCasterHeight[g] = select(0.0, r.casterBest, r.casterOwner != NO_OWNER);
+}
+`;
+
+/**
+ * Attributes pass: derives coverage and materialId from the objectId the
+ * owners pass wrote for the same texel (same band, earlier pass of the same
+ * encoder). The MaterialRecord is read in the same validity-dependent path
+ * as `COMPOSE_MATERIAL_ID_WGSL`: a non-zero `flags` or an out-of-range
+ * material index yields NO_OWNER.
+ */
+export const COMPOSE_ATTRIBUTES_WGSL = /* wgsl */ `${WGSL_SCENE_BASE}
+${sceneBindings(["sceneHeader", "surfaces", "materials"])}
+${PARAMS_UNIFORM}
+const NO_OWNER: u32 = 0xffffffffu;
+
+@group(1) @binding(1) var<storage, read> ownerIds: array<u32>;
+@group(1) @binding(2) var<storage, read_write> outCoverage: array<u32>;
+@group(1) @binding(3) var<storage, read_write> outMaterialId: array<u32>;
+${COMPOSE_MAIN_ENTRY}${COMPOSE_TEXEL_GUARD}
+  let owner = ownerIds[g];
+  outCoverage[g] = select(0u, 1u, owner != NO_OWNER);
+  if (owner != NO_OWNER) {
+    let matIndex = surfaces[owner].materialIndex;
+    if (matIndex < sceneHeader.materialCount) {
+      outMaterialId[g] = select(matIndex, NO_OWNER, materials[matIndex].flags != 0u);
+    } else {
+      outMaterialId[g] = NO_OWNER;
+    }
+  } else {
+    outMaterialId[g] = NO_OWNER;
+  }
+}
+`;

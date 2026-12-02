@@ -61,8 +61,12 @@ npm run test:webgpu -w ukibori-renderer   # 実機 WebGPU の一致検証（Mac 
 
 ## 検証の状況
 
-- 単体テストは全件通過（レンダラー 1,160 / DOM 222 / React 239。フェーズ 3-2 の取りやめ後。renderer の `mask.test.ts` の速度閾値 1 件は全体実行の負荷で落ちることがあり、単独では通る）
+- 単体テストは全件通過（レンダラー 1,169 / DOM 222 / React 239。renderer の `mask.test.ts` の速度閾値 1 件は全体実行の負荷で落ちることがあり、単独では通る）
 - CI の実機 WebGPU テスト（golden gate）は最新コミット `230199c` まで成功
+- Playground で形状（Elevation・Radius など）を動かしたときの描画が 60 fps から 120 fps になった（M4 Pro、DPR 2。`docs/reports/FRAME_BENCH.md` 末尾）
+- 高さの合成を 5 パスから 2 パス（owners と attributes）にまとめ、`composePasses` は 2 になった。所有者の解決は 1 テクセルにつき 1 回
+- 実機 WebGPU テストを 2 つ足した（`fused-compose-parity`、`emissive-region-parity`）。どちらも変更前と完全一致
+- 発光（光の項・ブルーム）は発光体の外接矩形の周りだけで計算する（`emissive-region.ts`）。この範囲は「高さパスは bounds の外に materialId を書かない」という前提に依っているので、高さパスを変えるときは確認すること
 - 静的 golden は 1 件だけ更新（`mask-f32-edge`。輪郭の小数精度化による意図した変更）
 
 **未検証のもの**（Mac で最初に確認してほしい点）

@@ -58,9 +58,11 @@ import { runDynamicMaterialParity } from "./dynamic-material-parity.mjs";
 import { runBasePlaneParity } from "./base-plane-parity.mjs";
 import { runCompositeParity } from "./composite-parity.mjs";
 import { runLargeMaskSdfParity } from "./large-mask-sdf-parity.mjs";
+import { runFusedComposeParity } from "./fused-compose-parity.mjs";
 import { runSweepShadowParity } from "./sweep-shadow-parity.mjs";
 import { runFrameValuesParity } from "./frame-values-parity.mjs";
 import { runEmissiveEffectsParity } from "./emissive-effects-parity.mjs";
+import { runEmissiveRegionParity } from "./emissive-region-parity.mjs";
 import { createOracle } from "./oracle.mjs";
 import {
   FIELD_POLICY,
@@ -942,6 +944,8 @@ async function checkShaders(device) {
     ["COMPOSE_OBJECT_ID_WGSL", api.COMPOSE_OBJECT_ID_WGSL],
     ["COMPOSE_MATERIAL_ID_WGSL", api.COMPOSE_MATERIAL_ID_WGSL],
     ["COMPOSE_CASTER_HEIGHT_WGSL", api.COMPOSE_CASTER_HEIGHT_WGSL],
+    ["COMPOSE_OWNERS_WGSL", api.COMPOSE_OWNERS_WGSL],
+    ["COMPOSE_ATTRIBUTES_WGSL", api.COMPOSE_ATTRIBUTES_WGSL],
     ["NORMAL_PASS_WGSL", api.NORMAL_PASS_WGSL],
     ["SHADOW_SWEEP_WGSL", api.SHADOW_SWEEP_WGSL],
     ["SHADOW_FINALIZE_WGSL", api.SHADOW_FINALIZE_WGSL],
@@ -3965,6 +3969,10 @@ async function main() {
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
     summaryData.largeMaskSdf = await runLargeMaskSdfParity(api, device);
     detail.push(`large-mask SDF parity: ${JSON.stringify(summaryData.largeMaskSdf)}`);
+    // the fused owners/attributes passes against the five per-output
+    // reference modules, bit for bit
+    summaryData.fusedCompose = await runFusedComposeParity(api, device);
+    detail.push(`fused compose parity: ${JSON.stringify(summaryData.fusedCompose)}`);
     summaryData.sweepShadow = await runSweepShadowParity(api, device);
     detail.push(`sweep shadow parity: ${JSON.stringify(summaryData.sweepShadow)}`);
     summaryData.frameValues = await runFrameValuesParity(api, device);
@@ -3974,6 +3982,10 @@ async function main() {
     // native Dawn runner (test:emissive:webgpu)
     summaryData.emissiveEffects = await runEmissiveEffectsParity(api, device);
     detail.push(`emissive effects parity: ${JSON.stringify(summaryData.emissiveEffects)}`);
+    // the emitter-region restriction of the emissive kernels vs the
+    // whole-frame reference (exact)
+    summaryData.emissiveRegion = await runEmissiveRegionParity(api, device);
+    detail.push(`emissive region parity: ${JSON.stringify(summaryData.emissiveRegion)}`);
     summaryData.retainedMasks = await runRetainedMaskParity(api, device);
     summaryData.dynamicMaterial = await runDynamicMaterialParity(api, device);
     detail.push(`#75 base-plane parity: ${JSON.stringify(await runBasePlaneParity(api, device))}`);

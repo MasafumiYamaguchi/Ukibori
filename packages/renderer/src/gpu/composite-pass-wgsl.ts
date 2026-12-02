@@ -67,7 +67,9 @@ import { WGSL_SCENE_BASE } from "./wgsl";
  * |        |                       | bloom intensity, bloom radius         |
  * | 80     | emissiveShadow vec4   | shadow r/255, g/255, b/255,           |
  * |        |                       | round(alpha*255)/255                  |
- * | 96     | pad vec4<f32>         |                                      |
+ * | 96     | bloomRect vec4<u32>   | bloom vertical gather rect            |
+ * |        |                       | `[x0, x1) x [y0, y1)`: outside it the |
+ * |        |                       | gathered horizontal values are all 0  |
  */
 
 export const COMPOSITE_PARAMS_BYTE_LENGTH = 112;
@@ -159,7 +161,7 @@ struct CompositeParams {
   shadowBytes: vec4<u32>,     //  48
   emissive: vec4<f32>,        //  64 exposure, lightIntensity, bloomIntensity, bloomRadius
   emissiveShadow: vec4<f32>,  //  80 shadow rgb / 255, quantized shadow alpha
-  _pad1: vec4<f32>,           //  96
+  bloomRect: vec4<u32>,       //  96 bloom vertical gather rect [x0, x1) x [y0, y1)
 }                             // 112
 `;
 
@@ -289,21 +291,32 @@ fn emissiveApply(g: u32, color: u32) -> u32 {
 `;
 }
 
-/** emissive-bloom-pass.ts VERTICAL, per pixel. */
+/**
+ * emissive-bloom-pass.ts VERTICAL, per pixel. Outside `params.bloomRect`
+ * every horizontal value the gather would read is exactly zero (the retained
+ * horizontal pass is zero outside its compute rect, which the rect grows by
+ * the tap count along y), so the loop is skipped: `sum` stays the exact zero
+ * the loop would produce and `total = 1` keeps `sum / total` the same +0.
+ * The decode / encode / alpha path below is unchanged for every pixel.
+ */
 const BLOOM_VERTICAL = /* wgsl */ `
 fn bloomVertical(g: u32, color: u32, x: u32, y: u32) -> u32 {
   let width = sceneHeader.renderWidth;
-  let radius = params.emissive.w * params.dpr;
-  let count = i32(ceil(radius));
-  var total = 0.0;
+  var total = 1.0;
   var sum = vec3<f32>(0.0);
-  for (var k = -count; k <= count; k++) {
-    let t = f32(k) / radius;
-    let w = exp(-4.5 * t * t);
-    total += w;
-    let yy = i32(y) + k;
-    if (yy < 0 || yy >= i32(sceneHeader.renderHeight)) { continue; }
-    sum += bloomH[u32(yy) * width + x].rgb * w;
+  let rect = params.bloomRect;
+  if (x >= rect.x && x < rect.z && y >= rect.y && y < rect.w) {
+    let radius = params.emissive.w * params.dpr;
+    let count = i32(ceil(radius));
+    total = 0.0;
+    for (var k = -count; k <= count; k++) {
+      let t = f32(k) / radius;
+      let w = exp(-4.5 * t * t);
+      total += w;
+      let yy = i32(y) + k;
+      if (yy < 0 || yy >= i32(sceneHeader.renderHeight)) { continue; }
+      sum += bloomH[u32(yy) * width + x].rgb * w;
+    }
   }
   let raw = unpack4x8unorm(color);
   let glow = sum / total * params.emissive.z;

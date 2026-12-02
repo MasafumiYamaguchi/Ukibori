@@ -207,7 +207,7 @@ async function main() {
   try {
     const profileDir = join(tmp, "chrome-profile");
     await mkdir(profileDir, { recursive: true });
-    for (const file of ["parity.html", "parity.mjs", "catalog.mjs", "oracle.mjs", "parity-policy.mjs", "base-plane-parity.mjs", "retained-mask-parity.mjs", "dynamic-material-parity.mjs", "large-mask-sdf-parity.mjs", "sweep-shadow-parity.mjs", "frame-values-parity.mjs", "emissive-effects-parity.mjs", "composite-parity.mjs"]) {
+    for (const file of ["parity.html", "parity.mjs", "catalog.mjs", "oracle.mjs", "parity-policy.mjs", "base-plane-parity.mjs", "retained-mask-parity.mjs", "dynamic-material-parity.mjs", "large-mask-sdf-parity.mjs", "fused-compose-parity.mjs", "sweep-shadow-parity.mjs", "frame-values-parity.mjs", "emissive-effects-parity.mjs", "emissive-region-parity.mjs", "composite-parity.mjs"]) {
       await copyFile(join(pkgRoot, "test-browser", file), join(tmp, file));
     }
     await copyFile(bundle, join(tmp, "index.js"));
