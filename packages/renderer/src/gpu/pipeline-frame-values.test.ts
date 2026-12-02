@@ -22,7 +22,8 @@ import type {
 } from "./presentation-pass";
 import type { GpuBufferLike } from "./uploader";
 import { encodeScene, FRAME_VALUES_OFFSET, writeFrameValues } from "./encode";
-import { classifyFrameValueChange, classifySceneChange, fingerprintScene } from "./dirty";
+import { classifyFrameValueChange, classifySceneChange, computeFrameKey, fingerprintScene } from "./dirty";
+import { RENDER_QUALITY_TIERS } from "./quality";
 import { revalidatePatchedScene, validatedHeaderFor, validateSceneOnce } from "./validate";
 import { HEADER_SIZE } from "./layout";
 
@@ -546,5 +547,101 @@ describe("GpuScenePipeline — disposal of the new allocations", () => {
     expect(() => pipeline.render({ scene: frame({}), dpr: 1, shadowOptions: { bias: 0.3 } })).toThrow(/injected/);
     pipeline.dispose();
     expect(device.created.filter((buffer) => !buffer.destroyed).map((buffer) => buffer.label ?? `#${buffer.index}`)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3-2 interactive quality tiers
+// ---------------------------------------------------------------------------
+
+describe("GpuScenePipeline — phase 3-2 quality tiers", () => {
+  const lastLog = (device: MemDevice) => device.encoders.at(-1)?.log ?? [];
+  const pipelines = (device: MemDevice) => lastLog(device).filter((entry) => entry.startsWith("pipeline:"));
+
+  it("a full-quality input is exactly the input without `quality` (keys, GPU inputs, commands)", () => {
+    const plain = setup();
+    const full = setup();
+    for (const [index, values] of FRAME_VALUE_SEQUENCE.entries()) {
+      const scene = frame(values);
+      const a = plain.pipeline.render({ ...OPTIONS, scene, dpr: 2, geometryGeneration: 3 });
+      const b = full.pipeline.render({ ...OPTIONS, scene, dpr: 2, geometryGeneration: 3, quality: RENDER_QUALITY_TIERS.full });
+      expect(b.invalidation, `frame ${index}`).toEqual(a.invalidation);
+      expect(b.quality).toEqual({ shadowScale: 1, bloomStride: 1 });
+      expect(bufferContents(full.device), `frame ${index}`).toEqual(bufferContents(plain.device));
+      expect(full.device.encoders.at(-1)?.log, `frame ${index}`).toEqual(plain.device.encoders.at(-1)?.log);
+    }
+    const scene = encodeScene(frame({}), 2);
+    expect(computeFrameKey(scene, { ...OPTIONS, dpr: 2, quality: RENDER_QUALITY_TIERS.full })).toEqual(
+      computeFrameKey(scene, { ...OPTIONS, dpr: 2 }),
+    );
+  });
+
+  it("a tier change is an option change: geometry retained, decimated shadow kernels, no reconstruction", () => {
+    const { device, pipeline } = setup();
+    // hard shadows with reconstruction: the full tier runs the refinement
+    const hard = { ...OPTIONS, shadowOptions: { samples: 1 as const, reconstruction: { enabled: true, radius: 2 } } };
+    const first = pipeline.render({ ...hard, scene: frame({}), dpr: 1, geometryGeneration: 1 });
+    expect(first.reconstructionActive).toBe(true);
+    const medium = pipeline.render({ ...hard, scene: frame({}), dpr: 1, geometryGeneration: 1, quality: RENDER_QUALITY_TIERS.medium });
+    expect(medium.sceneSource).toBe("frame-values");
+    expect(medium.invalidation.reasons).toEqual(["shadow-options", "composite-options"]);
+    expect(medium.invalidation.executed).not.toContain("height");
+    expect(medium.invalidation.executed).not.toContain("normal");
+    expect(medium.quality).toEqual({ shadowScale: 2, bloomStride: 2 });
+    expect(medium.reconstructionActive).toBe(false);
+    expect(medium.shadow.packBuilds).toBe(1);
+    const used = pipelines(device);
+    expect(used).toContain("pipeline:ukibori-shadow-pack-decimated");
+    expect(used).toContain("pipeline:ukibori-shadow-sweep");
+    expect(used).toContain("pipeline:ukibori-shadow-finalize-decimated");
+    expect(used).toContain("pipeline:ukibori-shadow-upsample");
+    expect(used).not.toContain("pipeline:ukibori-shadow-finalize");
+    expect(pipeline.getSnapshot().shadowPass.lastDispatch.sweepScale).toBe(2);
+    expect(pipeline.getSnapshot().shadowPass.decimation).toBe(1);
+    expect(pipeline.getSnapshot().reconstructionPass).toBeNull();
+    // a light move at the same tier keeps the decimated pairs
+    const moved = pipeline.render({ ...hard, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1, quality: RENDER_QUALITY_TIERS.medium });
+    expect(moved.invalidation.reasons).toContain("light-direction");
+    expect(moved.invalidation.reasons).not.toContain("composite-options");
+    expect(moved.shadow.packBuilds).toBe(0);
+    // back to full: the full-resolution kernels and the reconstruction again,
+    // and the full-resolution pairs were retained all along
+    const back = pipeline.render({ ...hard, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1 });
+    expect(back.invalidation.reasons).toEqual(["shadow-options", "composite-options"]);
+    expect(back.reconstructionActive).toBe(true);
+    expect(back.shadow.packBuilds).toBe(0);
+    expect(pipelines(device)).toContain("pipeline:ukibori-shadow-finalize");
+    expect(pipelines(device)).not.toContain("pipeline:ukibori-shadow-upsample");
+    expect(pipeline.getSnapshot().shadowPass.lastDispatch.sweepScale).toBe(1);
+  });
+
+  it("the full frame after a lighter tier records exactly the commands of an uninterrupted full pipeline", () => {
+    const toggled = setup();
+    const steady = setup();
+    toggled.pipeline.render({ ...OPTIONS, scene: frame({}), dpr: 1, geometryGeneration: 1 });
+    toggled.pipeline.render({ ...OPTIONS, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1, quality: RENDER_QUALITY_TIERS.low });
+    toggled.pipeline.render({ ...OPTIONS, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1 });
+    steady.pipeline.render({ ...OPTIONS, scene: frame({}), dpr: 1, geometryGeneration: 1 });
+    steady.pipeline.render({ ...OPTIONS, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1 });
+    // same full-quality kernels, in the same order (bind-group identities
+    // differ only by the decimated tier's extra allocations)
+    expect(pipelines(toggled.device)).toEqual(pipelines(steady.device));
+    expect(pipelines(toggled.device)).toContain("pipeline:ukibori-shadow-finalize");
+  });
+
+  it("debugGpuRepeat repeats the shadow stage and the composite with identical GPU inputs", () => {
+    const once = setup();
+    const thrice = setup();
+    for (const values of FRAME_VALUE_SEQUENCE.slice(0, 3)) {
+      const scene = frame(values);
+      const a = once.pipeline.render({ ...OPTIONS, scene, dpr: 1, geometryGeneration: 1 });
+      const r = thrice.pipeline.render({ ...OPTIONS, scene, dpr: 1, geometryGeneration: 1, debugGpuRepeat: 3 });
+      // not part of the frame key
+      expect(r.invalidation).toEqual(a.invalidation);
+    }
+    const count = (device: MemDevice, label: string) => lastLog(device).filter((entry) => entry === `pipeline:${label}`).length;
+    expect(count(thrice.device, "ukibori-shadow-sweep")).toBe(3 * count(once.device, "ukibori-shadow-sweep"));
+    expect(lastLog(thrice.device).filter((e) => e === "render").length).toBe(3 * lastLog(once.device).filter((e) => e === "render").length);
+    expect(bufferContents(thrice.device)).toEqual(bufferContents(once.device));
   });
 });

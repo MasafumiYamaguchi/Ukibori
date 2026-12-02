@@ -43,8 +43,13 @@ import {
 } from "../shadow-sampling";
 import type { ShadowResolution, ShadowSweepFramePlan } from "../shadow-sampling";
 import {
+  SHADOW_DECIMATED_WORKGROUP_SIZE,
   SHADOW_FINALIZE_WGSL,
   SHADOW_FINALIZE_WORKGROUP_SIZE,
+  SHADOW_PACK_DECIMATED_WGSL,
+  SHADOW_UPSAMPLE_PARAMS_BYTE_LENGTH,
+  SHADOW_UPSAMPLE_WGSL,
+  shadowFinalizeWgsl,
   SHADOW_TILE,
   SHADOW_PACK_WGSL,
   shadowPlaneWords,
@@ -101,6 +106,20 @@ import {
  * The packed (caster, receiver) height pairs are retained while the HeightPass
  * provenance (one per height dispatch) and the buffers are unchanged. Every
  * bit-plane word a texel maps to is rewritten each frame (no clearing).
+ *
+ * ## Phase 3-2: the decimated interactive tier (`input.scale` 2 or 4)
+ *
+ * With `scale > 1` the same sweep kernel runs on a decimated raster
+ * (`ceil(w / scale) x ceil(h / scale)`, planned at `dpr / scale` so every
+ * length keeps its scene-unit meaning) built from the height fields by
+ * `SHADOW_PACK_DECIMATED_WGSL` (caster MAX, receiver MIN per block; retained
+ * like the full-resolution pack, in its own buffer). The finalize writes the
+ * decimated coverage without the receiver rules, and `SHADOW_UPSAMPLE_WGSL`
+ * writes the render-resolution visibility (receiver rules + height-gated
+ * bilinear upsample, gate `bias + scale / dpr`). The output binding, its
+ * extent and `decimation` (the OUTPUT raster, always 1) are unchanged;
+ * `lastDispatch.sweepScale` reports the scale. `scale` 1 (the default) is
+ * the full-quality path, unchanged.
  */
 export const SHADOW_PASS_OUTPUT_USAGE =
   GPU_USAGE_STORAGE | GPU_USAGE_COPY_SRC | GPU_USAGE_COPY_DST;
@@ -186,6 +205,11 @@ export interface ShadowPassInput {
   readonly recorder?: GpuFrameRecorder;
   /** Proof that `scene.bytes` was already strictly validated this frame. */
   readonly validated?: ValidatedSceneToken;
+  /**
+   * Phase 3-2 interactive tier: sweep raster decimation (1 = full quality,
+   * the default; 2 or 4). Any other value is treated as 1.
+   */
+  readonly scale?: number;
 }
 
 /** Stable read-only output binding for later lighting/presentation. */
@@ -224,6 +248,8 @@ export interface ShadowPassLastDispatch {
   readonly maxCasterHeight: number;
   /** false when every texel is lit without sweeping */
   readonly hasCasters: boolean;
+  /** phase 3-2: sweep raster decimation of the dispatch (1 = full quality) */
+  readonly sweepScale: number;
 }
 
 /** Stable read-only snapshot of the visibility field after the last dispatch. */
@@ -307,7 +333,15 @@ export function shadowHeightBindingsFromHeightPass(snapshot: HeightPassSnapshot)
   };
 }
 
-type ShadowAllocationName = "uniform" | "outVisibility" | "planes" | "fields";
+type ShadowAllocationName =
+  | "uniform"
+  | "outVisibility"
+  | "planes"
+  | "fields"
+  // phase 3-2 decimated tier (allocated on first use only)
+  | "fieldsLow"
+  | "lowVisibility"
+  | "upsampleUniform";
 
 interface CachedShadowPipeline {
   sweepLayout: GpuBindGroupLayoutLike;
@@ -322,6 +356,18 @@ interface CachedShadowPipeline {
   packPipelineLayout: GpuPipelineLayoutLike;
   packPipeline: GpuComputePipelineLike;
   packModule: GpuShaderModuleLike;
+}
+
+/** Phase 3-2 decimated-tier pipelines (built on first use only). */
+interface CachedDecimatedPipeline {
+  finalizePipeline: GpuComputePipelineLike;
+  finalizeModule: GpuShaderModuleLike;
+  packLayout: GpuBindGroupLayoutLike;
+  packPipeline: GpuComputePipelineLike;
+  packModule: GpuShaderModuleLike;
+  upsampleLayout: GpuBindGroupLayoutLike;
+  upsamplePipeline: GpuComputePipelineLike;
+  upsampleModule: GpuShaderModuleLike;
 }
 
 interface CasterInfo {
@@ -357,6 +403,22 @@ export class ShadowPass {
     readonly height_: number;
   } | null = null;
   private lastPackBuilds = 0;
+  private cachedDecimated: CachedDecimatedPipeline | null = null;
+  private readonly lowSweepGroup = new BindGroupCache();
+  private readonly lowFinalizeGroup = new BindGroupCache();
+  private readonly lowPackGroup = new BindGroupCache();
+  private readonly upsampleGroup = new BindGroupCache();
+  private readonly upsampleUniformBytes = new Uint8Array(SHADOW_UPSAMPLE_PARAMS_BYTE_LENGTH);
+  /** retention of the decimated pairs (same rule as `packSource`, plus the scale) */
+  private lowPackSource: {
+    readonly provenance: HeightPassProvenance;
+    readonly height: GpuBufferLike;
+    readonly casterHeight: GpuBufferLike;
+    readonly fields: GpuBufferLike;
+    readonly width: number;
+    readonly height_: number;
+    readonly scale: number;
+  } | null = null;
 
   constructor(private readonly device: GpuComputeDeviceLike) {}
 
@@ -393,6 +455,10 @@ export class ShadowPass {
     const angularRadius = sanitizeAngularRadius(header.lightAngularRadius);
     const soft = angularRadius > 0 && options.samples > 1;
     const caster = this.readCasterInfo(scene.bytes, header);
+    const scale = input.scale === 2 || input.scale === 4 ? input.scale : 1;
+    if (scale !== 1) {
+      return this.dispatchDecimated(input, header, options, angularRadius, soft, caster, scale);
+    }
     const plan = planShadowSweeps(
       computeShadowSweepDirections(header.lightDirection, soft ? angularRadius : 0, soft ? options.samples : 1),
       width,
@@ -554,6 +620,238 @@ export class ShadowPass {
       casterSurfaceCount: caster.casterSurfaceCount,
       maxCasterHeight: caster.maxCasterHeight,
       hasCasters: caster.hasCasters,
+      sweepScale: 1,
+    };
+    this.lastOptions = options;
+    this.lastDpr = header.dpr;
+    this.lastProvenance = input.height.provenance;
+    const stats: ShadowPassDispatchStats = {
+      newAllocations: this.newAllocations,
+      allocationCount: this.allocations.size,
+      totalAllocationBytes: sumOf(this.allocationSizes),
+      workgroupCountX: sweepWorkgroups,
+      submissions,
+      packBuilds: this.lastPackBuilds,
+    };
+    this.newAllocations = 0;
+    return stats;
+  }
+
+  /**
+   * Phase 3-2 decimated tier (`scale` 2 or 4): pack (retained) -> sweep ->
+   * finalize (decimated coverage, no receiver rules) -> upsample (render
+   * extent, receiver rules), one compute pass. The input validation already
+   * ran in `dispatch`.
+   */
+  private dispatchDecimated(
+    input: ShadowPassInput,
+    header: ReturnType<typeof validatedHeaderFor>,
+    options: ShadowEffectiveOptions,
+    angularRadius: number,
+    soft: boolean,
+    caster: CasterInfo,
+    scale: number,
+  ): ShadowPassDispatchStats {
+    const width = header.renderWidth;
+    const height = header.renderHeight;
+    const texelCount = width * height;
+    const lowWidth = Math.ceil(width / scale);
+    const lowHeight = Math.ceil(height / scale);
+    const lowCount = lowWidth * lowHeight;
+    const lowDpr = header.dpr / scale;
+    const plan = planShadowSweeps(
+      computeShadowSweepDirections(header.lightDirection, soft ? angularRadius : 0, soft ? options.samples : 1),
+      lowWidth,
+      lowHeight,
+      lowDpr,
+      options.maxDistance,
+      { maxCasterHeight: caster.maxCasterHeight, bias: options.bias },
+    );
+    if (plan.sweeps.length > SHADOW_MAX_SWEEPS || plan.elevations > SHADOW_MAX_ELEVATIONS) {
+      throw new Error(`shadow plan exceeds the uniform capacity (${plan.sweeps.length} sweeps, ${plan.elevations} elevations)`);
+    }
+    const windowed = plan.sweeps.some((s) => s.window !== 0);
+    let totalLines = 0;
+    let planeWords = 0;
+    const planeOffsets: number[] = [];
+    for (const sweep of plan.sweeps) {
+      totalLines += sweep.lineCount;
+      planeOffsets.push(planeWords);
+      planeWords += shadowPlaneWords(sweep.xMajor ? lowWidth : lowHeight, sweep.lineCount);
+    }
+    const sweepWorkgroups = caster.hasCasters ? Math.ceil(totalLines / SHADOW_WORKGROUP_SIZE) : 0;
+    const maxWorkgroups = this.assertDeviceLimits();
+    if (sweepWorkgroups > maxWorkgroups) {
+      throw new Error(
+        `shadow sweep needs ${sweepWorkgroups} workgroups > maxComputeWorkgroupsPerDimension ${maxWorkgroups}`,
+      );
+    }
+    const finalizeWorkgroups = Math.max(1, Math.min(Math.ceil(lowCount / SHADOW_FINALIZE_WORKGROUP_SIZE), maxWorkgroups));
+    const packWorkgroups = Math.max(1, Math.min(Math.ceil(lowCount / SHADOW_DECIMATED_WORKGROUP_SIZE), maxWorkgroups));
+    const upsampleWorkgroups = Math.max(1, Math.min(Math.ceil(texelCount / SHADOW_DECIMATED_WORKGROUP_SIZE), maxWorkgroups));
+    const needsPack = caster.hasCasters && plan.sweeps.length > 0;
+    const fieldsBytes = lowCount * 2 * 8;
+    const lowBytes = lowCount * 4;
+    const outputBytes = texelCount * SHADOW_OUTPUT_BYTES_PER_TEXEL;
+    const fieldBindingBytes = texelCount * 4;
+    const planeBytes = Math.max(planeWords * 4, MIN_PASS_ALLOCATION_BYTES);
+    const surfacesBindingBytes = Math.max(header.surfaceCount * SURFACE_STRIDE, SURFACE_STRIDE);
+    this.assertStorageBindingsWithinLimit([
+      ["height input", fieldBindingBytes],
+      ["casterHeight input", fieldBindingBytes],
+      ["objectId input", fieldBindingBytes],
+      ["surfaces input", surfacesBindingBytes],
+      ["shadow output", outputBytes],
+      ["shadow bit planes", planeBytes],
+      ["shadow decimated heights", fieldsBytes],
+      ["shadow decimated visibility", lowBytes],
+    ]);
+    this.assertAllocationWithinLimits(SHADOW_PARAMS_BYTE_LENGTH, "params uniform");
+    this.assertAllocationWithinLimits(outputBytes, "shadow output");
+    this.assertAllocationWithinLimits(planeBytes, "shadow bit planes");
+    this.assertAllocationWithinLimits(fieldsBytes, "shadow decimated heights");
+    this.assertAllocationWithinLimits(lowBytes, "shadow decimated visibility");
+    this.ensureAllocation("uniform", SHADOW_PARAMS_BYTE_LENGTH, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
+    this.ensureAllocation("upsampleUniform", SHADOW_UPSAMPLE_PARAMS_BYTE_LENGTH, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
+    this.ensureAllocation("outVisibility", outputBytes, SHADOW_PASS_OUTPUT_USAGE);
+    this.ensureAllocation("planes", planeBytes, GPU_USAGE_STORAGE);
+    this.ensureAllocation("fieldsLow", fieldsBytes, GPU_USAGE_STORAGE);
+    this.ensureAllocation("lowVisibility", lowBytes, GPU_USAGE_STORAGE);
+    const uniform = this.allocation("uniform");
+    const upsampleUniform = this.allocation("upsampleUniform");
+    const planes = this.allocation("planes");
+    const fields = this.allocation("fieldsLow");
+    const lowVisibility = this.allocation("lowVisibility");
+    const output = this.allocation("outVisibility");
+    const cached = this.ensurePipeline();
+    const decimated = this.ensureDecimatedPipeline(cached);
+    const sweepGroup = this.lowSweepGroup.get(this.device, {
+      label: "ukibori-shadow-sweep-decimated",
+      layout: cached.sweepLayout,
+      entries: [
+        { binding: 0, resource: { buffer: uniform, size: SHADOW_PARAMS_BYTE_LENGTH } },
+        { binding: 1, resource: { buffer: fields, size: fieldsBytes } },
+        { binding: 2, resource: { buffer: planes, size: planeBytes } },
+      ],
+    });
+    const packGroup = this.lowPackGroup.get(this.device, {
+      label: "ukibori-shadow-pack-decimated",
+      layout: decimated.packLayout,
+      entries: [
+        { binding: 0, resource: { buffer: upsampleUniform, size: SHADOW_UPSAMPLE_PARAMS_BYTE_LENGTH } },
+        { binding: 1, resource: { buffer: input.height.buffer, size: fieldBindingBytes } },
+        { binding: 2, resource: { buffer: input.casterHeight.buffer, size: fieldBindingBytes } },
+        { binding: 3, resource: { buffer: fields, size: fieldsBytes } },
+      ],
+    });
+    const finalizeGroup = this.lowFinalizeGroup.get(this.device, {
+      label: "ukibori-shadow-finalize-decimated",
+      layout: cached.finalizeLayout,
+      entries: [
+        { binding: 0, resource: { buffer: uniform, size: SHADOW_PARAMS_BYTE_LENGTH } },
+        { binding: 1, resource: { buffer: planes, size: planeBytes } },
+        { binding: 2, resource: { buffer: input.objectId.buffer, size: fieldBindingBytes } },
+        { binding: 3, resource: { buffer: input.bindings.surfaces.buffer, size: surfacesBindingBytes } },
+        { binding: 4, resource: { buffer: lowVisibility, size: lowBytes } },
+      ],
+    });
+    const upsampleGroup = this.upsampleGroup.get(this.device, {
+      label: "ukibori-shadow-upsample",
+      layout: decimated.upsampleLayout,
+      entries: [
+        { binding: 0, resource: { buffer: upsampleUniform, size: SHADOW_UPSAMPLE_PARAMS_BYTE_LENGTH } },
+        { binding: 1, resource: { buffer: lowVisibility, size: lowBytes } },
+        { binding: 2, resource: { buffer: fields, size: fieldsBytes } },
+        { binding: 3, resource: { buffer: input.height.buffer, size: fieldBindingBytes } },
+        { binding: 4, resource: { buffer: input.objectId.buffer, size: fieldBindingBytes } },
+        { binding: 5, resource: { buffer: input.bindings.surfaces.buffer, size: surfacesBindingBytes } },
+        { binding: 6, resource: { buffer: output, size: outputBytes } },
+      ],
+    });
+    const retained = this.lowPackSource;
+    const buildPack =
+      needsPack &&
+      (retained === null ||
+        retained.provenance !== input.height.provenance ||
+        retained.height !== input.height.buffer ||
+        retained.casterHeight !== input.casterHeight.buffer ||
+        retained.fields !== fields ||
+        retained.width !== width ||
+        retained.height_ !== height ||
+        retained.scale !== scale);
+    // A failed encode/submit must never leave copies that were not rebuilt
+    // marked as current.
+    if (buildPack) this.lowPackSource = null;
+    this.packUniform(
+      { dpr: lowDpr, surfaceCount: header.surfaceCount, renderWidth: lowWidth, renderHeight: lowHeight },
+      options, plan, caster, totalLines, windowed, planeOffsets,
+    );
+    this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
+    const upView = new DataView(this.upsampleUniformBytes.buffer);
+    upView.setUint32(0, width, true);
+    upView.setUint32(4, height, true);
+    upView.setUint32(8, lowWidth, true);
+    upView.setUint32(12, lowHeight, true);
+    upView.setUint32(16, scale, true);
+    upView.setUint32(20, header.surfaceCount, true);
+    upView.setUint32(24, caster.hasCasters ? 1 : 0, true);
+    upView.setFloat32(28, Math.fround(options.bias + scale / header.dpr), true);
+    this.device.queue.writeBuffer(upsampleUniform, 0, this.upsampleUniformBytes);
+    const encoder = stageEncoder(this.device, input.recorder, "ukibori-shadow-pass");
+    const pass = encoder.beginComputePass(
+      input.timestampWrites === undefined ? undefined : { timestampWrites: input.timestampWrites },
+    );
+    if (buildPack) {
+      pass.setPipeline(decimated.packPipeline);
+      pass.setBindGroup(0, packGroup);
+      pass.dispatchWorkgroups(packWorkgroups);
+    }
+    if (sweepWorkgroups > 0) {
+      pass.setPipeline(cached.sweepPipeline);
+      pass.setBindGroup(0, sweepGroup);
+      pass.dispatchWorkgroups(sweepWorkgroups);
+    }
+    if (caster.hasCasters) {
+      // also without sweeps (a vertical light: every sample lit), so the
+      // decimated coverage is never stale
+      pass.setPipeline(decimated.finalizePipeline);
+      pass.setBindGroup(0, finalizeGroup);
+      pass.dispatchWorkgroups(finalizeWorkgroups);
+    }
+    pass.setPipeline(decimated.upsamplePipeline);
+    pass.setBindGroup(0, upsampleGroup);
+    pass.dispatchWorkgroups(upsampleWorkgroups);
+    pass.end();
+    const submissions = endStage(this.device, input.recorder, encoder, false);
+    if (buildPack) {
+      this.lowPackSource = {
+        provenance: input.height.provenance,
+        height: input.height.buffer,
+        casterHeight: input.casterHeight.buffer,
+        fields,
+        width,
+        height_: height,
+        scale,
+      };
+    }
+    this.lastPackBuilds = buildPack ? 1 : 0;
+    this.lastDispatch = {
+      renderWidth: width,
+      renderHeight: height,
+      decimation: 1,
+      outputWidth: width,
+      outputHeight: height,
+      workgroupCountX: sweepWorkgroups,
+      finalizeWorkgroups,
+      stepCount: 0,
+      sweepCount: plan.sweeps.length,
+      lineCount: totalLines,
+      windowed,
+      surfaceCount: header.surfaceCount,
+      casterSurfaceCount: caster.casterSurfaceCount,
+      maxCasterHeight: caster.maxCasterHeight,
+      hasCasters: caster.hasCasters,
+      sweepScale: scale,
     };
     this.lastOptions = options;
     this.lastDpr = header.dpr;
@@ -577,6 +875,7 @@ export class ShadowPass {
    */
   discardRetained(): void {
     this.packSource = null;
+    this.lowPackSource = null;
   }
 
   /** Stable read-only snapshot; throws before the first successful dispatch. */
@@ -617,6 +916,11 @@ export class ShadowPass {
     this.finalizeGroup.clear();
     this.packGroup.clear();
     this.packSource = null;
+    this.lowSweepGroup.clear();
+    this.lowFinalizeGroup.clear();
+    this.lowPackGroup.clear();
+    this.upsampleGroup.clear();
+    this.lowPackSource = null;
     this.newAllocations = 0;
     this.lastDispatch = null;
     this.lastOptions = null;
@@ -972,6 +1276,72 @@ export class ShadowPass {
       packModule,
     };
     return this.cached;
+  }
+
+  /** Phase 3-2: the decimated-tier pipelines, built on the first decimated dispatch. */
+  private ensureDecimatedPipeline(cached: CachedShadowPipeline): CachedDecimatedPipeline {
+    if (this.cachedDecimated !== null) {
+      return this.cachedDecimated;
+    }
+    const entry = (binding: number, type: "uniform" | "storage" | "read-only-storage", minBindingSize: number) =>
+      ({
+        binding,
+        visibility: COMPUTE_STAGE_VISIBILITY,
+        buffer: { type, hasDynamicOffset: false, minBindingSize },
+      }) as const;
+    const packLayout = this.device.createBindGroupLayout({
+      label: "ukibori-shadow-pack-decimated",
+      entries: [
+        entry(0, "uniform", SHADOW_UPSAMPLE_PARAMS_BYTE_LENGTH),
+        entry(1, "read-only-storage", 4),
+        entry(2, "read-only-storage", 4),
+        entry(3, "storage", 8),
+      ],
+    });
+    const upsampleLayout = this.device.createBindGroupLayout({
+      label: "ukibori-shadow-upsample",
+      entries: [
+        entry(0, "uniform", SHADOW_UPSAMPLE_PARAMS_BYTE_LENGTH),
+        entry(1, "read-only-storage", 4),
+        entry(2, "read-only-storage", 8),
+        entry(3, "read-only-storage", 4),
+        entry(4, "read-only-storage", 4),
+        entry(5, "read-only-storage", SURFACE_STRIDE),
+        entry(6, "storage", SHADOW_OUTPUT_BYTES_PER_TEXEL),
+      ],
+    });
+    const finalizeModule = this.device.createShaderModule({
+      code: shadowFinalizeWgsl(false),
+      label: "ukibori-shadow-finalize-decimated",
+    });
+    const finalizePipeline = this.device.createComputePipeline({
+      label: "ukibori-shadow-finalize-decimated",
+      layout: cached.finalizePipelineLayout,
+      compute: { module: finalizeModule, entryPoint: "main" },
+    });
+    const packModule = this.device.createShaderModule({ code: SHADOW_PACK_DECIMATED_WGSL, label: "ukibori-shadow-pack-decimated" });
+    const packPipeline = this.device.createComputePipeline({
+      label: "ukibori-shadow-pack-decimated",
+      layout: this.device.createPipelineLayout({ label: "ukibori-shadow-pack-decimated", bindGroupLayouts: [packLayout] }),
+      compute: { module: packModule, entryPoint: "main" },
+    });
+    const upsampleModule = this.device.createShaderModule({ code: SHADOW_UPSAMPLE_WGSL, label: "ukibori-shadow-upsample" });
+    const upsamplePipeline = this.device.createComputePipeline({
+      label: "ukibori-shadow-upsample",
+      layout: this.device.createPipelineLayout({ label: "ukibori-shadow-upsample", bindGroupLayouts: [upsampleLayout] }),
+      compute: { module: upsampleModule, entryPoint: "main" },
+    });
+    this.cachedDecimated = {
+      finalizePipeline,
+      finalizeModule,
+      packLayout,
+      packPipeline,
+      packModule,
+      upsampleLayout,
+      upsamplePipeline,
+      upsampleModule,
+    };
+    return this.cachedDecimated;
   }
 }
 

@@ -76,6 +76,23 @@ const params = {
   viewport: { width: 1280, height: 800 },
 };
 const keepOpen = args.includes("--keep-open");
+/**
+ * Phase 3-2: `--tier full|medium|low` fixes the adaptive quality tier of
+ * every frame (`?tier=`), `--adaptive off` disables adaptive quality.
+ * Without either the page runs the default automatic mode.
+ */
+const fixedTier = flag("--tier", null);
+const adaptiveFlag = flag("--adaptive", null);
+if (fixedTier !== null && !["full", "medium", "low"].includes(fixedTier)) throw new Error(`--tier must be full|medium|low, got ${fixedTier}`);
+/**
+ * `--slowdown N` (1..16) emulates an N-times slower GPU: the page calls
+ * `UkiboriDom.debugSetGpuRepeat(N)`, which encodes the shadow stage and the
+ * composite pass N times per frame (same pixels, N-times the GPU time of the
+ * stages a quality tier lightens).
+ */
+const slowdown = Number(flag("--slowdown", "1"));
+const pageQuery = () =>
+  `${fixedTier !== null ? `&tier=${fixedTier}` : ""}${adaptiveFlag === "off" ? "&adaptive=off" : ""}${slowdown > 1 ? `&slowdown=${slowdown}` : ""}`;
 const outDir = resolve(flag("--out", join(pkgRoot, "bench-results")));
 const screenshotDir = flag("--screenshots", null);
 const screenshotPrefix = flag("--screenshot-prefix", "shot");
@@ -289,7 +306,7 @@ async function traceDuring(browser, work) {
 }
 
 async function runCondition({ browser, page, baseUrl, variant, dpr, run }) {
-  const url = `${baseUrl}/roughs.html?v=${variant}&bench=1&dpr=${dpr}`;
+  const url = `${baseUrl}/roughs.html?v=${variant}&bench=1&dpr=${dpr}${pageQuery()}`;
   await page.send("Page.navigate", { url });
   await page.send("Page.bringToFront");
   await sleep(300);
@@ -323,7 +340,7 @@ async function captureScreenshots({ page, baseUrl }) {
   const saved = [];
   for (const variant of params.variants) {
     for (const dpr of params.dprs) {
-      const url = `${baseUrl}/roughs.html?v=${variant}&bench=1&dpr=${dpr}`;
+      const url = `${baseUrl}/roughs.html?v=${variant}&bench=1&dpr=${dpr}${pageQuery()}`;
       await page.send("Page.navigate", { url });
       await page.send("Page.bringToFront");
       await sleep(300);
@@ -415,7 +432,7 @@ async function main() {
       const rows = [];
       for (const variant of params.variants) {
         for (const dpr of params.dprs) {
-          await page.send("Page.navigate", { url: `${baseUrl}/roughs.html?v=${variant}&bench=1&dpr=${dpr}` });
+          await page.send("Page.navigate", { url: `${baseUrl}/roughs.html?v=${variant}&bench=1&dpr=${dpr}${pageQuery()}` });
           await sleep(300);
           const ready = await callInPage(page, waitReadyInPage, { timeoutMs: 30_000 });
           if (!ready.ok) throw new Error(`${variant}/dpr${dpr}: WebGPU layer not ready (${ready.backend}: ${ready.reason})`);

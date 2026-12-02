@@ -84,7 +84,14 @@ export async function runPhaseInPage({ mode, frames, warmup, markName, timeoutMs
       if (gpuRendered && gpuWaiter !== null) gpuWaiter(state.gpuFrame.frame.gpuTiming);
       return;
     }
-    const record = { end, phases: state.lastRenderPhases, gpu: null };
+    const record = {
+      end,
+      phases: state.lastRenderPhases,
+      gpu: null,
+      // phase 3-2: the quality tier this frame was rendered at
+      tier: state.adaptiveQuality?.lastFrameTier ?? null,
+      tierInteractive: state.adaptiveQuality?.lastFrameInteractive ?? null,
+    };
     if (gpuRendered && state.gpuFrame !== null) {
       const frame = state.gpuFrame.frame;
       record.gpu = {
@@ -165,6 +172,23 @@ export async function runPhaseInPage({ mode, frames, warmup, markName, timeoutMs
     layer.render = original;
     gpuWaiter = null;
   }
+  // Phase 3-2: the motion has stopped — wait past the settle delay and
+  // record whether the full-quality redraw happened.
+  const adaptiveAtStop = layer.debugState().adaptiveQuality ?? null;
+  let settle = null;
+  if (adaptiveAtStop !== null) {
+    const serialAtStop = layer.debugState().gpuRenderSerial;
+    await new Promise((resolve) => setTimeout(resolve, adaptiveAtStop.settleMs + 250));
+    const after = layer.debugState();
+    settle = {
+      tierAtStop: adaptiveAtStop.lastFrameTier,
+      pendingAtStop: adaptiveAtStop.settlePending,
+      tierAfter: after.adaptiveQuality.lastFrameTier,
+      interactiveAfter: after.adaptiveQuality.lastFrameInteractive,
+      redraws: after.adaptiveQuality.settleRedraws - adaptiveAtStop.settleRedraws,
+      gpuFramesAfterStop: after.gpuRenderSerial - serialAtStop,
+    };
+  }
   const state = layer.debugState();
   return {
     mode,
@@ -172,6 +196,8 @@ export async function runPhaseInPage({ mode, frames, warmup, markName, timeoutMs
     rafTimes,
     records,
     timings,
+    adaptive: adaptiveAtStop,
+    settle,
     page: {
       visibilityState: document.visibilityState,
       hasFocus: document.hasFocus(),

@@ -83,10 +83,13 @@ import type {
   GpuTimestampFrame,
   GpuTimestampFrameResult,
   GpuTimestampStage,
+  GpuTimestampWritesLike,
 } from "./timestamp-profiler";
 import { bytesEqual, computeTileGrid, planPartialScene } from "./tiles";
 import type { BandRegion, PartialPlan } from "./tiles";
 import { parseHeader } from "./encode";
+import { sanitizeRenderQuality } from "./quality";
+import type { EffectiveRenderQuality, GpuRenderQuality } from "./quality";
 
 /**
  * #31 `GpuScenePipeline` — the #29 full-chain orchestrator rebuilt around
@@ -309,6 +312,26 @@ export interface GpuScenePipelineInput {
    * frame is identical either way.
    */
   readonly debugLightingOutputs?: boolean;
+  /**
+   * Phase 3-2 interactive quality tier (`gpu/quality.ts`): a cheaper shadow
+   * sweep raster and bloom gather while the light moves. Absent (or the
+   * `RENDER_QUALITY_TIERS.full` values) is the full-quality frame, identical
+   * to a pipeline without this field. A tier change is an option change
+   * (`shadow-options` / `composite-options`): geometry stays retained and the
+   * frame-value fast path is unaffected. A decimated shadow skips the
+   * hard-path reconstruction.
+   */
+  readonly quality?: GpuRenderQuality;
+  /**
+   * Benchmark-only slow-GPU emulation seam (phase 3-2 `bench:frame
+   * --slowdown`): encode the shadow stage and the composite render pass(es)
+   * this many times per frame (integer 1..16; anything else is 1). The output
+   * is identical (every repetition writes the same values); the GPU time of
+   * those stages, and therefore the savings of a lighter quality tier, scale
+   * with the factor, like a GPU that many times slower. Not part of the frame
+   * key. Production call paths never set it.
+   */
+  readonly debugGpuRepeat?: number;
 }
 
 /**
@@ -367,6 +390,8 @@ export interface GpuScenePipelineFrameStats {
   readonly reconstruction: ReconstructionPassDispatchStats;
   /** whether the frame consumed the reconstructed (true) or raw (false) visibility */
   readonly reconstructionActive: boolean;
+  /** phase 3-2: the sanitized quality knobs this frame was keyed and rendered with */
+  readonly quality: EffectiveRenderQuality;
   readonly lighting: LightingPassDispatchStats;
   readonly presentation: PresentationPassStats;
   /** per-frame profiling (allocations, uploaded bytes, dispatches, timings) */
@@ -780,8 +805,12 @@ export class GpuScenePipeline {
       input.shadowOptions?.reconstruction,
       heightSnapshot.dpr,
     );
+    const quality = sanitizeRenderQuality(input.quality);
+    // Phase 3-2: the decimated interactive shadow is consumed raw (its
+    // upsample already softens the edge; the ring rule needs a hard field).
     const reconstructionActive =
-      !softShadowActive && reconEffective.enabled && reconEffective.radiusTexels > 0;
+      !softShadowActive && reconEffective.enabled && reconEffective.radiusTexels > 0 &&
+      quality.shadowScale === 1;
     const reconstructionMode = RECONSTRUCTION_MODE_HARD;
     // Partial-recompute halo: lighting must also cover the rows the
     // refinement rewrote (band + its 1-texel ring).
@@ -821,19 +850,25 @@ export class GpuScenePipeline {
     const normalSnapshot = this.normalPass.getSnapshot();
 
     let shadow: ShadowPassDispatchStats;
+    const repeat = sanitizeDebugRepeat(input.debugGpuRepeat);
     if (executed.has("shadow")) {
       const t0 = performance.now();
-      shadow = this.shadowPass.dispatch({
-        scene,
-        bindings,
-        ...shadowHeightBindingsFromHeightPass(heightSnapshot),
-        options: input.shadowOptions,
-        // the sweep always recomputes the whole field (the band is ignored)
-        region,
-        timestampWrites: timestampFrame.getTimestampWrites("shadow"),
-        recorder: this.recorder,
-        validated,
-      });
+      const shadowTimestamps = timestampFrame.getTimestampWrites("shadow");
+      shadow = undefined as unknown as ShadowPassDispatchStats;
+      for (let r = 0; r < repeat; r += 1) {
+        shadow = this.shadowPass.dispatch({
+          scene,
+          bindings,
+          ...shadowHeightBindingsFromHeightPass(heightSnapshot),
+          options: input.shadowOptions,
+          // the sweep always recomputes the whole field (the band is ignored)
+          region,
+          timestampWrites: repeatTimestamps(shadowTimestamps, r, repeat),
+          recorder: this.recorder,
+          validated,
+          ...(quality.shadowScale !== 1 ? { scale: quality.shadowScale } : {}),
+        });
+      }
       const hostMs = performance.now() - t0;
       records.push({
         stage: "shadow",
@@ -986,7 +1021,8 @@ export class GpuScenePipeline {
           bloomRadius: effects.bloomRadius,
         };
       }
-      const composed = this.compositePass.compose({
+      let composed!: ReturnType<CompositePass["compose"]>;
+      for (let r = 0; r < repeat; r += 1) composed = this.compositePass.compose({
         scene,
         validated,
         materials: bindings.materials.buffer,
@@ -1003,11 +1039,12 @@ export class GpuScenePipeline {
         context: this.context,
         canvasFormat: this.canvasFormat,
         debug: input.debugReadback === true,
-        timestampWrites: timestamps?.endOfPassWriteIndex === undefined ? undefined : {
+        timestampWrites: timestamps?.endOfPassWriteIndex === undefined || r !== repeat - 1 ? undefined : {
           querySet: timestamps.querySet,
           endOfPassWriteIndex: timestamps.endOfPassWriteIndex,
         },
         recorder: this.recorder,
+        ...(quality.bloomStride !== 1 ? { bloomStride: quality.bloomStride } : {}),
       });
       presentation = {
         hostEncodeMs: composed.hostEncodeMs,
@@ -1107,6 +1144,7 @@ export class GpuScenePipeline {
       shadow,
       reconstruction,
       reconstructionActive: reconstructionSnapshot !== null,
+      quality,
       lighting,
       presentation,
       frame,
@@ -1618,4 +1656,26 @@ function changedFrameValueSpan(prev: Uint8Array, next: Uint8Array): SceneByteReg
     return { offset: FRAME_VALUES_OFFSET, byteLength: FRAME_VALUES_BYTE_LENGTH };
   }
   return { offset: start, byteLength: end - start };
+}
+
+/** `debugGpuRepeat`: an integer 1..16, anything else 1. */
+function sanitizeDebugRepeat(value: number | undefined): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 16 ? value : 1;
+}
+
+/** Timestamp writes of repetition `r` of `n`: the beginning on the first, the end on the last. */
+function repeatTimestamps(
+  writes: GpuTimestampWritesLike | undefined,
+  r: number,
+  n: number,
+): GpuTimestampWritesLike | undefined {
+  if (writes === undefined || n === 1) return writes;
+  const begin = r === 0 ? writes.beginningOfPassWriteIndex : undefined;
+  const end = r === n - 1 ? writes.endOfPassWriteIndex : undefined;
+  if (begin === undefined && end === undefined) return undefined;
+  return {
+    querySet: writes.querySet,
+    ...(begin !== undefined ? { beginningOfPassWriteIndex: begin } : {}),
+    ...(end !== undefined ? { endOfPassWriteIndex: end } : {}),
+  };
 }

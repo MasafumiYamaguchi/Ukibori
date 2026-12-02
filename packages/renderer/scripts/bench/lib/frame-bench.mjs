@@ -134,7 +134,13 @@ export function summarizePhase(items) {
   let windowMs = 0;
   let busyTotal = 0;
   let traced = 0;
+  const tierCounts = {};
+  const adaptiveStates = [];
+  const settles = [];
   for (const { raw, mainThread } of items) {
+    for (const r of raw.records) if (r.gpu !== null && r.tier) tierCounts[r.tier] = (tierCounts[r.tier] ?? 0) + 1;
+    if (raw.adaptive) adaptiveStates.push(raw.adaptive);
+    if (raw.settle) settles.push(raw.settle);
     const base = timings.length;
     timings.push(...raw.timings);
     renders += raw.records.length;
@@ -179,6 +185,11 @@ export function summarizePhase(items) {
     sceneSource: mostCommon(gpuRecords.map((r) => r.gpu.sceneSource ?? "—")),
     sceneReused: mostCommon(gpuRecords.map((r) => String(r.gpu.sceneReused ?? "—"))),
     mainThread: busy.length > 0 ? { busyPerFrame: quantiles(busy), busyShare: traced > 0 ? busyTotal / traced : null } : null,
+    // phase 3-2 adaptive quality: frames per tier, the controller state when
+    // the motion stopped (per run) and the settle redraw after it
+    tiers: tierCounts,
+    adaptive: adaptiveStates,
+    settle: settles,
   };
 }
 
@@ -255,6 +266,21 @@ export function formatMarkdown(doc) {
   for (const c of conditions) {
     const g = c.interactive.gpu;
     lines.push(`| ${label(c)} | ${GPU_STAGES.map((s) => f(g.stages[s].median)).join(" | ")} | ${f(g.total.median)} |`);
+  }
+  lines.push("");
+  lines.push("### Adaptive quality (interactive; phase 3-2)");
+  lines.push("");
+  lines.push("| condition | GPU frames by tier (full / medium / low) | mode | tier at stop | changes (last) | refresh ms (source) | budget ms | GPU estimate median ms | settle redraw after stop | tier after settle |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|");
+  for (const c of conditions) {
+    const i = c.interactive;
+    const t = i.tiers ?? {};
+    const a = (i.adaptive ?? [])[i.adaptive?.length - 1];
+    const st = i.settle ?? [];
+    const last = a?.lastChange ? `${a.lastChange.from}→${a.lastChange.to}` : "—";
+    lines.push(
+      `| ${label(c)} | ${t.full ?? 0} / ${t.medium ?? 0} / ${t.low ?? 0} | ${a?.mode ?? "—"} | ${(i.adaptive ?? []).map((x) => x.tier).join(", ") || "—"} | ${(i.adaptive ?? []).map((x) => x.changes).join(", ") || "—"} (${last}) | ${f(a?.refreshMs)} (${a?.refreshSource ?? "—"}) | ${f(a?.budgetMs)} | ${(i.adaptive ?? []).map((x) => f(x.gpuMs)).join(", ") || "—"} | ${st.map((x) => x.redraws).join(", ") || "—"} | ${st.map((x) => x.tierAfter).join(", ") || "—"} |`,
+    );
   }
   lines.push("");
   lines.push("### render() CPU breakdown (interactive, ms, median / p90)");

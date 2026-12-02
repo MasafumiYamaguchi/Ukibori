@@ -446,7 +446,14 @@ ${vecs((k) => `        run${k} = max(run${k}, vec4<f32>(s) + kd${k} * jfb);`)}
 }
 `;
 
-export const SHADOW_FINALIZE_WGSL = /* wgsl */ `
+/**
+ * The finalize kernel. `receiverRules` false is the decimated (phase 3-2
+ * interactive tier) variant: it writes the decimated coverage of every
+ * texel and leaves the receiver rules to `SHADOW_UPSAMPLE_WGSL`, which runs
+ * at the render resolution.
+ */
+export function shadowFinalizeWgsl(receiverRules: boolean): string {
+  return /* wgsl */ `
 ${WGSL_SCENE_BASE}
 ${PARAMS_WGSL}
 const NO_OWNER: u32 = 0xffffffffu;
@@ -471,11 +478,12 @@ fn main(
     let y = g / params.width;
     // Receiver rules: NO_OWNER (base plane) receives; a valid owner with the
     // receivesShadow bit clear keeps 1.0; an invalid owner receives.
-    let owner = objectId[g];
+${receiverRules ? `    let owner = objectId[g];
     var receives = true;
     if (owner != NO_OWNER && owner < params.surfaceCount) {
       receives = (surfaces[owner].flags & FLAG_RECEIVES_SHADOW) != 0u;
-    }
+    }` : `    // decimated sweep: the receiver rules are applied by the upsample
+    let receives = true;`}
     var visibility = 1.0;
     if (receives && params.hasCasters != 0u) {
       var visible = params.litSamples * 255u;
@@ -497,6 +505,9 @@ fn main(
   }
 }
 `;
+}
+
+export const SHADOW_FINALIZE_WGSL = shadowFinalizeWgsl(true);
 
 /**
  * The (caster, receiver) height pairs of the sweep in both layouts (row-major
@@ -535,6 +546,185 @@ fn main(
   let oy = y0 + lid.x;
   if (ox < params.width && oy < params.height) {
     fields[params.width * params.height + ox * params.height + oy] = tile[lid.x][lid.y];
+  }
+}
+`;
+
+/** Workgroup size of the decimated pack and the upsample (one invocation per texel). */
+export const SHADOW_DECIMATED_WORKGROUP_SIZE = 64;
+
+/** Byte length of the upsample / decimated-pack uniform (`ShadowUpsampleParams`). */
+export const SHADOW_UPSAMPLE_PARAMS_BYTE_LENGTH = 32;
+
+/**
+ * Phase 3-2 interactive tier: the uniform of the decimated pack and the
+ * upsample.
+ *
+ * | offset | field | meaning |
+ * |---|---|---|
+ * | 0 | width (u32) | render width |
+ * | 4 | height (u32) | render height |
+ * | 8 | lowWidth (u32) | decimated width `ceil(width / scale)` |
+ * | 12 | lowHeight (u32) | decimated height |
+ * | 16 | scale (u32) | decimation (2 or 4) |
+ * | 20 | surfaceCount (u32) | header surface count |
+ * | 24 | hasCasters (u32) | 0 = all lit |
+ * | 28 | tolerance (f32) | receiver-height gate of the upsample (scene units) |
+ */
+const UPSAMPLE_PARAMS_WGSL = /* wgsl */ `
+struct ShadowUpsampleParams {
+  width: u32,
+  height: u32,
+  lowWidth: u32,
+  lowHeight: u32,
+  scale: u32,
+  surfaceCount: u32,
+  hasCasters: u32,
+  tolerance: f32,
+}
+`;
+
+/**
+ * Decimated (caster, receiver) pairs in both layouts for the decimated
+ * sweep: caster = MAX over the `scale x scale` block (a thin occluder is
+ * never lost), receiver = MIN over the block (the lowest surface of the
+ * block: the contact shadow at the foot of a wall is resolved for the floor
+ * side; the upsample's height gate keeps it off the wall top). Rebuilt only
+ * when the height fields change.
+ */
+export const SHADOW_PACK_DECIMATED_WGSL = /* wgsl */ `
+${UPSAMPLE_PARAMS_WGSL}
+@group(0) @binding(0) var<uniform> up: ShadowUpsampleParams;
+@group(0) @binding(1) var<storage, read> inHeight: array<f32>;
+@group(0) @binding(2) var<storage, read> inCasterHeight: array<f32>;
+@group(0) @binding(3) var<storage, read_write> fields: array<vec2<f32>>;
+
+@compute @workgroup_size(${SHADOW_DECIMATED_WORKGROUP_SIZE})
+fn main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) workgroups: vec3<u32>,
+) {
+  let lowCount = up.lowWidth * up.lowHeight;
+  let stride = workgroups.x * ${SHADOW_DECIMATED_WORKGROUP_SIZE}u;
+  for (var g = gid.x; g < lowCount; g += stride) {
+    let X = g % up.lowWidth;
+    let Y = g / up.lowWidth;
+    var caster = -3.0e38;
+    var receiver = 3.0e38;
+    for (var dy = 0u; dy < up.scale; dy += 1u) {
+      let y = min(Y * up.scale + dy, up.height - 1u);
+      for (var dx = 0u; dx < up.scale; dx += 1u) {
+        let x = min(X * up.scale + dx, up.width - 1u);
+        let i = y * up.width + x;
+        caster = max(caster, inCasterHeight[i]);
+        receiver = min(receiver, inHeight[i]);
+      }
+    }
+    let v = vec2<f32>(caster, receiver);
+    fields[g] = v;
+    fields[lowCount + X * up.lowHeight + Y] = v;
+  }
+}
+`;
+
+/**
+ * Upsample of the decimated coverage to the render extent, one invocation
+ * per render texel (grid stride). The receiver rules are applied here
+ * exactly like `SHADOW_FINALIZE_WGSL` (NO_OWNER and invalid owners receive;
+ * a valid owner without the receivesShadow bit keeps 1.0). A receiving texel
+ * blends the 2 x 2 decimated samples around it (sample centers at
+ * `(X + 0.5) * scale` render texels) bilinearly, keeping only the samples
+ * whose decimated receiver height is within `tolerance` of the texel's own
+ * height; when none qualifies, it takes the sample of the 4 x 4
+ * neighborhood with the closest receiver height (ties: the first in scan
+ * order). Shortcuts with the same result: four lit neighbors give 1.0
+ * without reading the owner (a non-receiver keeps 1.0 too), and four equal
+ * neighbors need no height gate (any gated subset averages to that value).
+ */
+export const SHADOW_UPSAMPLE_WGSL = /* wgsl */ `
+${WGSL_SCENE_BASE}
+${UPSAMPLE_PARAMS_WGSL}
+const NO_OWNER: u32 = 0xffffffffu;
+const FLAG_RECEIVES_SHADOW: u32 = 0x2u;
+
+@group(0) @binding(0) var<uniform> up: ShadowUpsampleParams;
+@group(0) @binding(1) var<storage, read> lowVisibility: array<f32>;
+@group(0) @binding(2) var<storage, read> fields: array<vec2<f32>>;
+@group(0) @binding(3) var<storage, read> inHeight: array<f32>;
+@group(0) @binding(4) var<storage, read> objectId: array<u32>;
+@group(0) @binding(5) var<storage, read> surfaces: array<SurfaceRecord>;
+@group(0) @binding(6) var<storage, read_write> outVisibility: array<f32>;
+
+@compute @workgroup_size(${SHADOW_DECIMATED_WORKGROUP_SIZE})
+fn main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) workgroups: vec3<u32>,
+) {
+  let texelCount = up.width * up.height;
+  let stride = workgroups.x * ${SHADOW_DECIMATED_WORKGROUP_SIZE}u;
+  let s = f32(up.scale);
+  let lastX = i32(up.lowWidth) - 1;
+  let lastY = i32(up.lowHeight) - 1;
+  for (var g = gid.x; g < texelCount; g += stride) {
+    let x = g % up.width;
+    let y = g / up.width;
+    let fx = (f32(x) + 0.5) / s - 0.5;
+    let fy = (f32(y) + 0.5) / s - 0.5;
+    let bx = floor(fx);
+    let by = floor(fy);
+    let tx = fx - bx;
+    let ty = fy - by;
+    let xa = u32(clamp(i32(bx), 0, lastX));
+    let xb = u32(clamp(i32(bx) + 1, 0, lastX));
+    let ya = u32(clamp(i32(by), 0, lastY)) * up.lowWidth;
+    let yb = u32(clamp(i32(by) + 1, 0, lastY)) * up.lowWidth;
+    let k = vec4<u32>(ya + xa, ya + xb, yb + xa, yb + xb);
+    let v = vec4<f32>(lowVisibility[k.x], lowVisibility[k.y], lowVisibility[k.z], lowVisibility[k.w]);
+    // Every neighbor lit: lit whatever the owner (no receiver lookup).
+    if (up.hasCasters == 0u || all(v == vec4<f32>(1.0))) {
+      outVisibility[g] = 1.0;
+      continue;
+    }
+    let owner = objectId[g];
+    var receives = true;
+    if (owner != NO_OWNER && owner < up.surfaceCount) {
+      receives = (surfaces[owner].flags & FLAG_RECEIVES_SHADOW) != 0u;
+    }
+    if (!receives) {
+      outVisibility[g] = 1.0;
+      continue;
+    }
+    // Uniform neighborhood: no height gate needed.
+    if (all(v == vec4<f32>(v.x))) {
+      outVisibility[g] = v.x;
+      continue;
+    }
+    let h = inHeight[g];
+    let w = vec4<f32>((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
+    let d = abs(vec4<f32>(fields[k.x].y, fields[k.y].y, fields[k.z].y, fields[k.w].y) - vec4<f32>(h));
+    let gated = select(vec4<f32>(0.0), w, d <= vec4<f32>(up.tolerance));
+    let weight = gated.x + gated.y + gated.z + gated.w;
+    if (weight > 0.0) {
+      outVisibility[g] = dot(gated, v) / weight;
+      continue;
+    }
+    let x0 = i32(bx);
+    let y0 = i32(by);
+    var best = 3.0e38;
+    var value = 1.0;
+    for (var j = -1; j < 3; j += 1) {
+      let yy = clamp(y0 + j, 0, lastY);
+      for (var i = -1; i < 3; i += 1) {
+        let xx = clamp(x0 + i, 0, lastX);
+        let kk = u32(yy) * up.lowWidth + u32(xx);
+        let dd = abs(fields[kk].y - h);
+        if (dd < best) {
+          best = dd;
+          value = lowVisibility[kk];
+        }
+      }
+    }
+    outVisibility[g] = value;
   }
 }
 `;

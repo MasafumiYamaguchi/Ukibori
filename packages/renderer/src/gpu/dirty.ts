@@ -28,6 +28,8 @@ import {
 } from "./height-inputs";
 import { HEADER_SIZE, MATERIAL_STRIDE, sceneSectionLayout } from "./layout";
 import { bytesEqual } from "./tiles";
+import { sanitizeRenderQuality } from "./quality";
+import type { GpuRenderQuality } from "./quality";
 
 /**
  * #31 invalidation dependency graph — the explicit small dependency model
@@ -315,6 +317,12 @@ export function computeFrameKey(
     readonly debugReadback?: boolean;
     /** pipeline test seam: lighting debug fields requested (keyed only when set) */
     readonly debugLightingOutputs?: boolean;
+    /**
+     * Phase 3-2 interactive tier: the shadow scale joins the `shadow` key and
+     * the bloom stride the `composite` key, only when they differ from the
+     * full-quality value (a full-quality frame keys exactly as before).
+     */
+    readonly quality?: GpuRenderQuality;
   },
   sceneBodyFingerprint?: string,
 ): FrameKey {
@@ -326,18 +334,21 @@ export function computeFrameKey(
     ),
     lightXYLength: Math.hypot(header.lightDirection.x, header.lightDirection.y),
   };
+  const quality = sanitizeRenderQuality(input.quality);
+  const shadowTier = quality.shadowScale !== 1 ? `|scale${quality.shadowScale}` : "";
+  const compositeTier = quality.bloomStride !== 1 ? `|bloomStride${quality.bloomStride}` : "";
   return {
     viewport: `${header.renderWidth}x${header.renderHeight}@${header.dpr}`,
     scene: fingerprintScene(encoded.bytes, sceneBodyFingerprint),
     normal: JSON.stringify(sanitizeNormalOptions(input.normalOptions)),
-    shadow: JSON.stringify(sanitizeShadowOptions(input.shadowOptions, shadowContext)),
+    shadow: JSON.stringify(sanitizeShadowOptions(input.shadowOptions, shadowContext)) + shadowTier,
     // #43: the reconstruction options are sanitized with the frame's DPR so
     // the fingerprint reflects the effective texel radius actually run.
     reconstruction: JSON.stringify(
       sanitizeReconstructionOptions(input.shadowOptions?.reconstruction, header.dpr),
     ),
     lighting: JSON.stringify({ ambient: sanitizeAmbient(input.lightingOptions?.ambient), basePlane: sanitizeBasePlane(input.compositeOptions?.basePlane), pointLight: sanitizePointLight(input.lightingOptions?.pointLight), ...(input.debugLightingOutputs === true ? { debugOutputs: true } : {}) }),
-    composite: JSON.stringify(sanitizeCompositeOptions(input.compositeOptions)),
+    composite: JSON.stringify(sanitizeCompositeOptions(input.compositeOptions)) + compositeTier,
     debugTarget: input.debugReadback === true ? "debug" : "prod",
   };
 }

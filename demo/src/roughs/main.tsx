@@ -33,7 +33,19 @@ declare global {
   interface Window { __ukiboriBench?: { variant: string; layer: UkiboriDom | null } }
 }
 if (bench) window.__ukiboriBench = { variant: variant === "b" ? "b" : "a", layer: null };
-const benchProps = bench ? { ...(benchDpr !== undefined && Number.isFinite(benchDpr) ? { dpr: benchDpr } : {}) } : {};
+/**
+ * ?tier=full|medium|low fixes the adaptive quality tier of every frame and
+ * ?adaptive=off disables adaptive quality (bench / comparison hooks; the
+ * default is the automatic mode).
+ */
+const tierQuery = query.get("tier");
+const adaptiveQuality = query.get("adaptive") === "off"
+  ? false
+  : tierQuery === "full" || tierQuery === "medium" || tierQuery === "low" ? { tier: tierQuery } as const : undefined;
+const benchProps = {
+  ...(bench && benchDpr !== undefined && Number.isFinite(benchDpr) ? { dpr: benchDpr } : {}),
+  ...(adaptiveQuality !== undefined ? { adaptiveQuality } : {}),
+};
 
 /**
  * ?profile=1 shows GPU pass timings (timestamp queries, where the browser
@@ -53,7 +65,8 @@ function useProfile() {
       const passes = timing?.status === "ok"
         ? Object.entries(timing.passGpuMs).map(([stage, ms]) => `${stage} ${ms.toFixed(2)}`).join(" · ") + ` · total ${timing.totalGpuMs?.toFixed(2) ?? "—"} ms`
         : state.backend === "webgpu" ? `GPU timing ${timing?.status ?? "pending"}${timing?.reason ? ` (${timing.reason})` : ""}` : `host ${state.lastRenderMs.toFixed(1)} ms`;
-      setText(`${state.backend} · ${size} · finish ${finishMode} · ${passes}`);
+      const adaptive = state.adaptiveQuality;
+      setText(`${state.backend} · ${size} · finish ${finishMode} · ${passes} · quality ${adaptive.lastFrameTier} (${adaptive.mode}, gpu≈${adaptive.gpuMs?.toFixed(1) ?? "—"} / ${adaptive.budgetMs.toFixed(1)} ms)`);
     }, 250);
     return () => clearInterval(id);
   }, []);
@@ -61,6 +74,8 @@ function useProfile() {
     props: { gpuProfiling: profiling || bench, ...benchProps, onReady: (next: UkiboriDom | null) => {
       layer.current = next;
       if (window.__ukiboriBench) window.__ukiboriBench.layer = next;
+      // ?bench=1&slowdown=N: emulate an N-times slower GPU (bench:frame --slowdown)
+      if (bench && next && query.has("slowdown")) next.debugSetGpuRepeat(Number(query.get("slowdown")));
     } },
     hud: profiling ? <pre className="profile" aria-live="off">{text || "measuring…"}</pre> : null,
   };

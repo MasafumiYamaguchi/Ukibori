@@ -43,6 +43,7 @@ React層は薄いlifecycle/API層であり、rendererのセマンティクスを
 | `shadow` / `margin` / `compositing` | 影パス(CSS px、DPR不変) / シーン余白 / overlay合成マッピング。影は光の水平方向に沿った走査(スイープ)で求め、計算量は画素数 × 走査数に比例し、影の長さに依存しません。`shadow.bias`(既定0.5)は自己影の抑制量、`shadow.maxDistance`は光の方向に沿った影の最大の届く距離(既定は無制限)です。`shadow.samples`(1/4/8/16)はソフトシャドウ(`angularRadius > 0`)の光源円盤を横切る走査数で、各走査が光の方向に4段の仰角を同時に評価し、その間を補間します。既定は4、1でハードシャドウ。`shadow.reconstruction`は、ハードシャドウ(`angularRadius` 0 または `samples` 1)の縁を3×3で補正するときだけ使います(既定で有効)。ソフトシャドウの走査結果はノイズを含まないため、フィルターはかかりません。`shadow.stepSize`と`shadow.resolution`は受け付けますが無視します(非推奨。影は常に表示解像度で計算します) |
 | `highContrast` | `"auto"`(既定): `prefers-contrast: more` / `forced-colors: active` で物理層を無効化し、アプリ自身のハイコントラストCSSがそのまま効くようにする(明確なseam) |
 | `onError` / `onReady` / `schedule` | エラー報告 / レイヤー取得(テストseam) / render scheduler(テストseam) |
+| `adaptiveQuality` | 操作中の適応的な品質(WebGPU のみ、既定 `true`)。光・強さ・環境光・露出・光源の位置を動かしている間、GPU が表示のフレーム予算に収まっていないときだけ軽い品質段で描き、動きが止まって `settleMs`(既定 150 ms)たったら全品質で 1 回描き直します。幾何が変わるフレームと静止表示は常に全品質で、予算に収まる環境では全品質から下がりません。段は `"full"`(全品質) / `"medium"`(影の走査を 1/2 解像度、ブルーム縦の間引き 2) / `"low"`(影の走査を 1/4 解像度、間引き 4)。判定は既定の構成で取れる信号(rAF で測った表示の周期と、`GPUQueue.onSubmittedWorkDone()` で測った GPU の完了時刻)で行い、予算超過と遅れ(取りこぼし)が続いたときだけ 1 段ずつ下げ、余裕が続けば戻します。`false` で無効(常に全品質)、`{ tier: "low" }` のように段を指定すると全フレームをその段で描きます(テスト・デバッグ用)。`{ settleMs }` で待ち時間を変えられます。今の段と判定の根拠は `onReady` で得たレイヤーの `debugState().adaptiveQuality` にあります。DOM 層では `UkiboriDom` の `adaptiveQuality` オプションと `setAdaptiveQuality()` |
 
 静的シーンは**アイドル**です。React/RAFの連続ループはありません(#20のmanaged-mutation filter + デモの冪等debug出力でsettleを検証)。
 

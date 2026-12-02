@@ -14,6 +14,9 @@ import {
   compareUnitVectorField,
   compareVisibilityField,
   createParityLedger,
+  INTERACTIVE_TIER_POLICY,
+  PARITY_POLICY_VERSION,
+  compareInteractiveTier,
 } from "../../test-browser/parity-policy.mjs";
 
 /**
@@ -254,5 +257,49 @@ describe("parity policy — measured-maximum ledger", () => {
     expect(rows.visibility).toMatchObject({ comparisons: 2, total: 150, maxAbsError: 0.01, boundaryCount: 5 });
     expect(rows.visibility!.maxBoundaryFraction).toBeCloseTo(0.06);
     expect(rows.canvas!.maxChannelDelta).toBe(1);
+  });
+});
+
+describe("parity policy v2: interactive quality tiers (phase 3-2)", () => {
+  const W = 80, H = 20;
+  const image = (fill: (x: number, y: number) => [number, number, number, number]) => {
+    const out = new Uint8Array(W * H * 4);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) out.set(fill(x, y), (y * W + x) * 4);
+    return out;
+  };
+  const surfaceAndFloor = (shadowEdge: number) => image((x) => (x < 10 ? [200, 190, 180, 255] : x < shadowEdge ? [10, 12, 20, 80] : [0, 0, 0, 0]));
+
+  it("is version 2 with the documented constants", () => {
+    expect(PARITY_POLICY_VERSION).toBe(2);
+    expect(INTERACTIVE_TIER_POLICY).toEqual({
+      medium: { visibilityMean: 0.035, visibilityOver: 0.25, visibilityOverFraction: 0.045, imageMean: 0.75, imageOver: 16, imageOverFraction: 0.04 },
+      low: { visibilityMean: 0.075, visibilityOver: 0.25, visibilityOverFraction: 0.12, imageMean: 1.5, imageOver: 16, imageOverFraction: 0.08 },
+    });
+  });
+
+  it("accepts a shadow edge moved by one texel and rejects a missing shadow", () => {
+    const full = halfShadow(W, H, 20);
+    const moved = halfShadow(W, H, 21);
+    const ok = compareInteractiveTier({ fullImage: surfaceAndFloor(20), image: surfaceAndFloor(21), fullVisibility: full, visibility: moved, width: W });
+    expect(ok.ok).toBe(true);
+    expect(ok.measured.visibilityOverFraction).toBeCloseTo(1 / W);
+    const lit = new Float32Array(W * H).fill(1);
+    const bad = compareInteractiveTier({ fullImage: surfaceAndFloor(20), image: surfaceAndFloor(10), fullVisibility: full, visibility: lit, width: W });
+    expect(bad.ok).toBe(false);
+    expect(bad.problems.join()).toMatch(/visibility mean/);
+  });
+
+  it("premultiplied validity is strict; alpha drops of opaque pixels are reported", () => {
+    const vis = new Float32Array(W * H).fill(1);
+    const holed = surfaceAndFloor(20);
+    holed[3] = 200; // one opaque surface pixel loses coverage
+    const coverage = compareInteractiveTier({ fullImage: surfaceAndFloor(20), image: holed, fullVisibility: vis, visibility: vis, width: W });
+    expect(coverage.ok).toBe(true);
+    expect(coverage.measured.coverageMismatches).toBe(1);
+    const invalid = surfaceAndFloor(20);
+    invalid[(5 * W + 12) * 4] = 200; // r > a on a tinted floor pixel
+    const premultiplied = compareInteractiveTier({ fullImage: surfaceAndFloor(20), image: invalid, fullVisibility: vis, visibility: vis, width: W });
+    expect(premultiplied.measured.premultipliedViolations).toBe(1);
+    expect(premultiplied.ok).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-# 一致方針 (CPU 参照実装と GPU) — v1
+# 一致方針 (CPU 参照実装と GPU) — v2
 
 CPU 参照実装 (TypeScript) と WebGPU 実装の結果をどこまで一致させるかの方針。パイプライン見直しのフェーズ 2-1 で定めた。
 フェーズ 2-2 (照明〜表示の 1 パス化、場のテクスチャ化とハードウェア補間) とフェーズ 3-1 (影のスイープ化) は、
@@ -6,6 +6,8 @@ CPU 参照実装 (TypeScript) と WebGPU 実装の結果をどこまで一致さ
 
 数値の置き場は 1 か所: `packages/renderer/test-browser/parity-policy.mjs` (型は `parity-policy.d.mts`)。
 実機一致テスト・単体テスト・`catalog.mjs` の `POLICY_TABLE` はすべてここを参照する。
+
+v2 (フェーズ 3-2) は v1 に「操作中の軽い段」の扱いを足しただけで、v1 の許容誤差・予算・GPU どうしの完全一致は変えていない (下の「v2: 操作中の軽い段」)。
 
 ## 旧方針からの差分
 
@@ -211,3 +213,54 @@ soft の値は 1/255 に量子化した被覆率の平均で、GPU は f32 で�
 |---|---|---|---|
 | v1 導入 | ヘッダーのみ (`catalogVersion` 12 → 13、`policyTable` に `goldenQuantum` と新しい許容誤差) | なし (digest は不変) | 一致方針 v1 |
 | フェーズ 3-1 | 影のスイープ化。ヘッダー (`catalogVersion` 13 → 14: 半解像度の fixture 8 件を既定のソフトスイープの fixture 6 件に置き換え、`visibility-reconstructed` の説明から半解像度を削除) | `shadow-reconstruction-hard-thin-caster` の visibility / specular / lightingColor (他の 30 fixture は digest 不変) | sampling: 旧レイマーチは 0.5 単位ごとの連続位置で 2 次元の双線形補間を読み、幅 1 texel の遮蔽物の縁の傾斜も拾っていた。スイープは主軸方向に texel 中心だけを読むので、影の先端の列が 1 texel 動いた。旧方式との差: visibility 8/384 texel が 0↔1 (最大 1、平均 0.021)、specular 最大 4.9e-3 (平均 1.0e-4)、lightingColor 24/1536 チャンネル (最大 24 段、平均 0.375 段) |
+
+## v2: 操作中の軽い段 (フェーズ 3-2)
+
+`adaptiveQuality` (DOM 層) が光を動かしている間だけ使う軽い品質段 (`RENDER_QUALITY_TIERS.medium` / `.low`、`packages/renderer/src/gpu/quality.ts`)
+の扱い。数値は `test-browser/parity-policy.mjs` の `INTERACTIVE_TIER_POLICY`、比較関数は `compareInteractiveTier`、
+実機テストは `test-browser/quality-tier-parity.mjs` (`npm run test:webgpu -w ukibori-renderer` の中で走る)。
+
+### 方針
+
+- **CPU 参照実装は全品質の意味の基準のまま**。軽い段の CPU 版は作らない。軽い段は「同じ GPU・同じフレームの全品質の出力」と比べる。
+  理由: 軽い段は表示時間 150 ms 程度の一時的な絵で、意味 (どの画素が影か) は全品質と同じであることだけが要る。
+  CPU に同じ近似 (間引いた走査と高さで重みを絞った拡大) を書くと、検証対象のコードが倍になるうえ、CPU 版自体が誤っていても検出できない。
+- **全品質の段は従来と厳密一致**。`quality` を渡さない入力・`RENDER_QUALITY_TIERS.full` を渡した入力・軽い段を挟んでから全品質に戻ったフレームは、
+  キャンバスが 1 バイトも違わない (`compareExactValues`)。全品質の WGSL・uniform・パス構成は変えていない (単体テストで全品質のシェーダー文字列が
+  フェーズ 3-1 と同一であること、モックの GPU で入力・コマンド列が同一であることも固定)。CPU と GPU の比較 (v1) は全品質だけで行う。
+- 軽い段の決定性: 同じ段を新しいパイプラインで描き直すと完全一致 (GPU どうしなので v1 の原則どおり)。
+
+### 軽い段と全品質の差の上限 (`INTERACTIVE_TIER_POLICY`)
+
+| 項目 | medium | low | 意味 |
+|---|---|---|---|
+| 可視性の平均絶対差 | 0.035 | 0.075 | 影の縁が走査 1 texel 程度ずれ、半影がなめらかになる分 |
+| 可視性の差が 0.25 を超える texel の割合 | 4.5 % | 12 % | 縁の帯だけ。縁から離れた場所は一致する |
+| 最終画像 (premultiplied RGBA8) の平均の段差 | 0.75 段 | 1.5 段 | |
+| 16 段を超えるチャンネルを持つ画素の割合 | 4 % | 8 % | |
+| premultiplied の不正値 (r, g, b > a) | 0 | 0 | 厳密 |
+| 全品質で不透明 (alpha 255) な画素の alpha が 16 段を超えて下がる数 | 報告のみ | 報告のみ | 面の被覆は段によらない。透明な床の上で飽和したブルームの光だけが、間引いた和で alpha を変える (下記) |
+
+- 上限は、密な固定シーン (180×120 論理 px に背の高い杭・薄い壁・台座を詰めたもの、縁の比率が実際のページよりずっと大きい) の実測に余裕を持たせた値:
+  medium は最大 0.024 / 3.1 % / 0.42 段 / 2.5 %、low は最大 0.052 / 8.4 % / 0.88 段 / 5.7 %。デモ (A・B 案、2240×1200) のスクリーンショットでは
+  medium の平均 0.03〜0.20 段、low の平均 0.09〜0.26 段 (`FRAME_BENCH.md` の「フェーズ 3-2 後」)。
+- 実機テストのケース: ソフト (DPR 1 / 2、低い光)、ハード + 縁補正 (軽い段では縁補正を飛ばす)、`maxDistance` の窓あり、物理的な床、
+  発光 + ブルーム (DPR 1 / 2、AO・AA あり)。7 ケース × 2 段 + 全品質の完全一致 28 件。
+- ブルームの間引きの alpha: 縦のガウス (σ = 半径/3) を間隔 s (≤ 3/4 σ) で和を取ると、なめらかな入力では全タップの和とほぼ同じだが、
+  発光体の縁 (ブルーム横の出力は縦方向に段差を持つ) では 1 次の誤差が出る。透明な床では glow の最大値がそのまま alpha になるので、
+  発光体のすぐ脇の飽和した画素で alpha が数十段動くことがある (low・DPR 2 の固定シーンで 93 画素)。画素の差としては 16 段超えの割合に入る。
+
+### 予算の例外
+
+なし。
+
+### 例外の追加手順 (軽い段)
+
+軽い段の上限を変えるときは `INTERACTIVE_TIER_POLICY` を変え、`PARITY_POLICY_VERSION` を上げ、この節の表と `src/gpu/parity-policy.test.ts` の固定値を直す。
+全品質の完全一致を緩める例外は作らない。
+
+## v2 導入時の実測 (Apple M4 Pro、Metal、Chrome)
+
+`npm run test:webgpu -w ukibori-renderer` (127 fixture、catalog v14、`parity policy report (v2 ...)`):
+v1 の全項目はフェーズ 3-1 後と同じ (境界の逸脱 0、キャンバス 0 段)。`quality tier parity` は 7 ケース、全品質の完全一致 28 件、
+軽い段の最大値は上の表のとおり。golden は変わっていない (`npm run test:golden -w ukibori-renderer`: 31 fixture / 258 digest、変更なし)。

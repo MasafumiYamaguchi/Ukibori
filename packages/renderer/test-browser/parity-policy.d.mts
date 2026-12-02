@@ -165,3 +165,42 @@ export declare function createParityLedger(): {
     maxBoundaryFraction: number;
   }>;
 };
+
+/** v2: the interactive (lighter) quality tiers against the full tier of the same frame. */
+export interface InteractiveTierBudget {
+  readonly visibilityMean: number;
+  readonly visibilityOver: number;
+  readonly visibilityOverFraction: number;
+  readonly imageMean: number;
+  readonly imageOver: number;
+  readonly imageOverFraction: number;
+}
+export declare const INTERACTIVE_TIER_POLICY: {
+  readonly medium: InteractiveTierBudget;
+  readonly low: InteractiveTierBudget;
+};
+export interface InteractiveTierReport {
+  readonly ok: boolean;
+  readonly problems: readonly string[];
+  readonly measured: {
+    readonly visibilityMean: number;
+    readonly visibilityMax: number;
+    readonly visibilityOverFraction: number;
+    readonly imageMean: number;
+    readonly imageMax: number;
+    readonly imageOverFraction: number;
+    readonly coverageMismatches: number;
+    readonly premultipliedViolations: number;
+    readonly width: number;
+  };
+}
+export declare function compareInteractiveTier(
+  input: {
+    readonly fullImage: Uint8Array;
+    readonly image: Uint8Array;
+    readonly fullVisibility: Float32Array;
+    readonly visibility: Float32Array;
+    readonly width: number;
+  },
+  policy?: InteractiveTierBudget,
+): InteractiveTierReport;

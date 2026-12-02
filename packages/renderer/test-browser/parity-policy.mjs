@@ -17,7 +17,7 @@
 // (browser + optional native Dawn runners), and the vitest unit tests
 // (typed through parity-policy.d.mts).
 
-export const PARITY_POLICY_VERSION = 1;
+export const PARITY_POLICY_VERSION = 2;
 
 /**
  * Default boundary budget: how many texels/pixels may use the boundary
@@ -530,4 +530,98 @@ export function createParityLedger() {
       return Object.fromEntries(rows);
     },
   };
+}
+
+/**
+ * v2 (phase 3-2): the interactive quality tiers. A lighter tier (decimated
+ * shadow sweep, strided bloom gather) has NO CPU reference; it is compared
+ * with the FULL tier of the same frame on the same GPU, with a budget per
+ * tier. The full tier itself stays exact against the pre-3-2 pipeline
+ * (`compareExactValues`).
+ *
+ * - visibility: mean |full - tier| <= `visibilityMean`, and at most
+ *   `visibilityOverFraction` of the texels differ by more than
+ *   `visibilityOver` (the shadow edge moves by up to about one decimated
+ *   texel and the penumbra is smoothed; away from edges the field is equal);
+ * - final image (premultiplied RGBA8): mean channel difference <=
+ *   `imageMean` levels and at most `imageOverFraction` of the pixels with a
+ *   channel more than `imageOver` levels off;
+ * - r, g, b <= a everywhere (premultiplied validity). Opaque full-tier
+ *   pixels whose alpha drops by more than `imageOver` levels are REPORTED
+ *   (`coverageMismatches`) but count only through `imageOverFraction`:
+ *   surfaces are opaque in every tier, but on a transparent floor the
+ *   strided bloom changes the alpha of saturated glow pixels (a step in the
+ *   emitter is a Riemann sum at the stride, not band-limited).
+ *
+ * Measured on the fixtures of `quality-tier-parity.mjs` (dense tall-post
+ * scenes, 180 x 120 logical px: the edge share is far larger than in a page):
+ * medium <= 0.024 / 3.1 % / 0.42 levels / 2.5 %, low <= 0.052 / 8.4 % /
+ * 0.88 levels / 5.7 %.
+ */
+export const INTERACTIVE_TIER_POLICY = Object.freeze({
+  medium: Object.freeze({
+    visibilityMean: 0.035,
+    visibilityOver: 0.25,
+    visibilityOverFraction: 0.045,
+    imageMean: 0.75,
+    imageOver: 16,
+    imageOverFraction: 0.04,
+  }),
+  low: Object.freeze({
+    visibilityMean: 0.075,
+    visibilityOver: 0.25,
+    visibilityOverFraction: 0.12,
+    imageMean: 1.5,
+    imageOver: 16,
+    imageOverFraction: 0.08,
+  }),
+});
+
+/**
+ * Compare a lighter tier's frame with the full tier's frame (same scene, same
+ * GPU). `fullVisibility` / `visibility` are the f32 visibility fields the
+ * composite consumed; `fullImage` / `image` the premultiplied RGBA8 canvases.
+ */
+export function compareInteractiveTier({ fullImage, image, fullVisibility, visibility, width }, policy = INTERACTIVE_TIER_POLICY.medium) {
+  const problems = [];
+  let visSum = 0, visOver = 0, visMax = 0;
+  for (let i = 0; i < fullVisibility.length; i++) {
+    const d = Math.abs(fullVisibility[i] - visibility[i]);
+    if (!Number.isFinite(visibility[i]) || visibility[i] < 0 || visibility[i] > 1) problems.push(`visibility[${i}] = ${visibility[i]} outside [0, 1]`);
+    visSum += d;
+    if (d > policy.visibilityOver) visOver++;
+    if (d > visMax) visMax = d;
+  }
+  let imgSum = 0, imgOver = 0, imgMax = 0, coverage = 0, premultiplied = 0;
+  const pixels = fullImage.length / 4;
+  for (let p = 0; p < pixels; p++) {
+    let over = false;
+    for (let c = 0; c < 4; c++) {
+      const d = Math.abs(fullImage[p * 4 + c] - image[p * 4 + c]);
+      imgSum += d;
+      if (d > imgMax) imgMax = d;
+      if (d > policy.imageOver) over = true;
+    }
+    if (over) imgOver++;
+    const a = image[p * 4 + 3];
+    if (fullImage[p * 4 + 3] === 255 && a < 255 - policy.imageOver) coverage++;
+    if (image[p * 4] > a || image[p * 4 + 1] > a || image[p * 4 + 2] > a) premultiplied++;
+  }
+  const measured = {
+    visibilityMean: visSum / Math.max(1, fullVisibility.length),
+    visibilityMax: visMax,
+    visibilityOverFraction: visOver / Math.max(1, fullVisibility.length),
+    imageMean: imgSum / Math.max(1, fullImage.length),
+    imageMax: imgMax,
+    imageOverFraction: imgOver / Math.max(1, pixels),
+    coverageMismatches: coverage,
+    premultipliedViolations: premultiplied,
+    width,
+  };
+  if (measured.visibilityMean > policy.visibilityMean) problems.push(`visibility mean ${measured.visibilityMean.toFixed(4)} > ${policy.visibilityMean}`);
+  if (measured.visibilityOverFraction > policy.visibilityOverFraction) problems.push(`visibility > ${policy.visibilityOver} on ${(measured.visibilityOverFraction * 100).toFixed(2)}% > ${policy.visibilityOverFraction * 100}%`);
+  if (measured.imageMean > policy.imageMean) problems.push(`image mean ${measured.imageMean.toFixed(3)} levels > ${policy.imageMean}`);
+  if (measured.imageOverFraction > policy.imageOverFraction) problems.push(`image > ${policy.imageOver} levels on ${(measured.imageOverFraction * 100).toFixed(2)}% > ${policy.imageOverFraction * 100}%`);
+  if (premultiplied > 0) problems.push(`${premultiplied} premultiplied violations`);
+  return { ok: problems.length === 0, problems: problems.slice(0, 8), measured };
 }
