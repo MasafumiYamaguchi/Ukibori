@@ -93,7 +93,6 @@ export function Ukibori({
   onError,
   onReady,
   schedule,
-  adaptiveQuality,
   children,
 }: UkiboriProps) {
   // Content versions (structural comparison against a retained snapshot)
@@ -177,23 +176,6 @@ export function Ukibori({
   onReadyRef.current = onReady;
   const scheduleRef = useRef(schedule);
   scheduleRef.current = schedule;
-  // Adaptive quality: keyed by its primitive fields (a fresh object literal
-  // with the same values is not a change).
-  const adaptiveTier = typeof adaptiveQuality === "object" && adaptiveQuality !== null ? adaptiveQuality.tier : undefined;
-  const adaptiveSettleMs = typeof adaptiveQuality === "object" && adaptiveQuality !== null ? adaptiveQuality.settleMs : undefined;
-  const adaptiveEnabled = adaptiveQuality !== false;
-  const adaptiveSetting = useMemo(
-    () =>
-      !adaptiveEnabled
-        ? false
-        : {
-            ...(adaptiveTier !== undefined ? { tier: adaptiveTier } : {}),
-            ...(adaptiveSettleMs !== undefined ? { settleMs: adaptiveSettleMs } : {}),
-          },
-    [adaptiveEnabled, adaptiveTier, adaptiveSettleMs],
-  );
-  const adaptiveSettingRef = useRef(adaptiveSetting);
-  adaptiveSettingRef.current = adaptiveSetting;
 
   const reportError = useMemo(
     () => (error: unknown) => {
@@ -308,7 +290,6 @@ export function Ukibori({
           lightPosition,
           dpr: dprSource,
           schedule: scheduleRef.current,
-          adaptiveQuality: adaptiveSettingRef.current,
           overlay: { stage: stage ?? stageRef.current ?? undefined },
           onError: reportError,
         });
@@ -420,12 +401,6 @@ export function Ukibori({
     if (layer === null) return;
     layer.setDpr(dprSource);
   }, [layer, dprSource]);
-  // A no-op on the layer when the effective setting is unchanged (the
-  // creation options already carry it).
-  useEffect(() => {
-    if (layer === null) return;
-    layer.setAdaptiveQuality(adaptiveSetting);
-  }, [layer, adaptiveSetting]);
 
   useEffect(() => {
     if (layer === null) return;

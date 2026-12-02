@@ -59,7 +59,6 @@ import { runBasePlaneParity } from "./base-plane-parity.mjs";
 import { runCompositeParity } from "./composite-parity.mjs";
 import { runLargeMaskSdfParity } from "./large-mask-sdf-parity.mjs";
 import { runSweepShadowParity } from "./sweep-shadow-parity.mjs";
-import { runQualityTierParity } from "./quality-tier-parity.mjs";
 import { runFrameValuesParity } from "./frame-values-parity.mjs";
 import { runEmissiveEffectsParity } from "./emissive-effects-parity.mjs";
 import { createOracle } from "./oracle.mjs";
@@ -3968,13 +3967,6 @@ async function main() {
     detail.push(`large-mask SDF parity: ${JSON.stringify(summaryData.largeMaskSdf)}`);
     summaryData.sweepShadow = await runSweepShadowParity(api, device);
     detail.push(`sweep shadow parity: ${JSON.stringify(summaryData.sweepShadow)}`);
-    // phase 3-2: the interactive quality tiers (full tier exact; lighter
-    // tiers within the interactive-tier rule against the full tier)
-    summaryData.qualityTiers = await runQualityTierParity(api, device);
-    detail.push(`quality tier parity: ${JSON.stringify({ ...summaryData.qualityTiers, rows: undefined })}`);
-    for (const row of summaryData.qualityTiers.rows) {
-      detail.push(`quality tier ${row.id} ${row.tier}: ${JSON.stringify(row)}`);
-    }
     summaryData.frameValues = await runFrameValuesParity(api, device);
     detail.push(`frame-value fast path / retained results parity: ${JSON.stringify(summaryData.frameValues)}`);
     // the emissive effects kernels (split light term / apply, retained bloom

@@ -33,19 +33,7 @@ declare global {
   interface Window { __ukiboriBench?: { variant: string; layer: UkiboriDom | null } }
 }
 if (bench) window.__ukiboriBench = { variant: variant === "b" ? "b" : "a", layer: null };
-/**
- * ?tier=full|medium|low fixes the adaptive quality tier of every frame and
- * ?adaptive=off disables adaptive quality (bench / comparison hooks; the
- * default is the automatic mode).
- */
-const tierQuery = query.get("tier");
-const adaptiveQuality = query.get("adaptive") === "off"
-  ? false
-  : tierQuery === "full" || tierQuery === "medium" || tierQuery === "low" ? { tier: tierQuery } as const : undefined;
-const benchProps = {
-  ...(bench && benchDpr !== undefined && Number.isFinite(benchDpr) ? { dpr: benchDpr } : {}),
-  ...(adaptiveQuality !== undefined ? { adaptiveQuality } : {}),
-};
+const benchProps = bench ? { ...(benchDpr !== undefined && Number.isFinite(benchDpr) ? { dpr: benchDpr } : {}) } : {};
 
 /**
  * ?profile=1 shows GPU pass timings (timestamp queries, where the browser
@@ -65,8 +53,7 @@ function useProfile() {
       const passes = timing?.status === "ok"
         ? Object.entries(timing.passGpuMs).map(([stage, ms]) => `${stage} ${ms.toFixed(2)}`).join(" · ") + ` · total ${timing.totalGpuMs?.toFixed(2) ?? "—"} ms`
         : state.backend === "webgpu" ? `GPU timing ${timing?.status ?? "pending"}${timing?.reason ? ` (${timing.reason})` : ""}` : `host ${state.lastRenderMs.toFixed(1)} ms`;
-      const adaptive = state.adaptiveQuality;
-      setText(`${state.backend} · ${size} · finish ${finishMode} · ${passes} · quality ${adaptive.lastFrameTier} (${adaptive.mode}, gpu≈${adaptive.gpuMs?.toFixed(1) ?? "—"} / ${adaptive.budgetMs.toFixed(1)} ms)`);
+      setText(`${state.backend} · ${size} · finish ${finishMode} · ${passes}`);
     }, 250);
     return () => clearInterval(id);
   }, []);

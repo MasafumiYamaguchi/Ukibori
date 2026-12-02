@@ -88,8 +88,6 @@ import type {
 import { bytesEqual, computeTileGrid, planPartialScene } from "./tiles";
 import type { BandRegion, PartialPlan } from "./tiles";
 import { parseHeader } from "./encode";
-import { sanitizeRenderQuality } from "./quality";
-import type { EffectiveRenderQuality, GpuRenderQuality } from "./quality";
 
 /**
  * #31 `GpuScenePipeline` — the #29 full-chain orchestrator rebuilt around
@@ -313,21 +311,10 @@ export interface GpuScenePipelineInput {
    */
   readonly debugLightingOutputs?: boolean;
   /**
-   * Phase 3-2 interactive quality tier (`gpu/quality.ts`): a cheaper shadow
-   * sweep raster and bloom gather while the light moves. Absent (or the
-   * `RENDER_QUALITY_TIERS.full` values) is the full-quality frame, identical
-   * to a pipeline without this field. A tier change is an option change
-   * (`shadow-options` / `composite-options`): geometry stays retained and the
-   * frame-value fast path is unaffected. A decimated shadow skips the
-   * hard-path reconstruction.
-   */
-  readonly quality?: GpuRenderQuality;
-  /**
-   * Benchmark-only slow-GPU emulation seam (phase 3-2 `bench:frame
-   * --slowdown`): encode the shadow stage and the composite render pass(es)
-   * this many times per frame (integer 1..16; anything else is 1). The output
-   * is identical (every repetition writes the same values); the GPU time of
-   * those stages, and therefore the savings of a lighter quality tier, scale
+   * Benchmark-only slow-GPU emulation seam (`bench:frame --slowdown`): encode
+   * the shadow stage and the composite render pass(es) this many times per
+   * frame (integer 1..16; anything else is 1). The output is identical (every
+   * repetition writes the same values); the GPU time of those stages scales
    * with the factor, like a GPU that many times slower. Not part of the frame
    * key. Production call paths never set it.
    */
@@ -390,8 +377,6 @@ export interface GpuScenePipelineFrameStats {
   readonly reconstruction: ReconstructionPassDispatchStats;
   /** whether the frame consumed the reconstructed (true) or raw (false) visibility */
   readonly reconstructionActive: boolean;
-  /** phase 3-2: the sanitized quality knobs this frame was keyed and rendered with */
-  readonly quality: EffectiveRenderQuality;
   readonly lighting: LightingPassDispatchStats;
   readonly presentation: PresentationPassStats;
   /** per-frame profiling (allocations, uploaded bytes, dispatches, timings) */
@@ -805,12 +790,8 @@ export class GpuScenePipeline {
       input.shadowOptions?.reconstruction,
       heightSnapshot.dpr,
     );
-    const quality = sanitizeRenderQuality(input.quality);
-    // Phase 3-2: the decimated interactive shadow is consumed raw (its
-    // upsample already softens the edge; the ring rule needs a hard field).
     const reconstructionActive =
-      !softShadowActive && reconEffective.enabled && reconEffective.radiusTexels > 0 &&
-      quality.shadowScale === 1;
+      !softShadowActive && reconEffective.enabled && reconEffective.radiusTexels > 0;
     const reconstructionMode = RECONSTRUCTION_MODE_HARD;
     // Partial-recompute halo: lighting must also cover the rows the
     // refinement rewrote (band + its 1-texel ring).
@@ -866,7 +847,6 @@ export class GpuScenePipeline {
           timestampWrites: repeatTimestamps(shadowTimestamps, r, repeat),
           recorder: this.recorder,
           validated,
-          ...(quality.shadowScale !== 1 ? { scale: quality.shadowScale } : {}),
         });
       }
       const hostMs = performance.now() - t0;
@@ -1044,7 +1024,6 @@ export class GpuScenePipeline {
           endOfPassWriteIndex: timestamps.endOfPassWriteIndex,
         },
         recorder: this.recorder,
-        ...(quality.bloomStride !== 1 ? { bloomStride: quality.bloomStride } : {}),
       });
       presentation = {
         hostEncodeMs: composed.hostEncodeMs,
@@ -1144,7 +1123,6 @@ export class GpuScenePipeline {
       shadow,
       reconstruction,
       reconstructionActive: reconstructionSnapshot !== null,
-      quality,
       lighting,
       presentation,
       frame,

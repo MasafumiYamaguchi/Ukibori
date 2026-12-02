@@ -1,19 +1,4 @@
 export { UkiboriDom } from "./dom-layer";
-export {
-  AdaptiveQualityController,
-  DEFAULT_SETTLE_MS,
-  estimateRefreshPeriod,
-  renderQualityForTier,
-  resolveAdaptiveQuality,
-  snapRefreshPeriod,
-} from "./adaptive-quality";
-export type {
-  AdaptiveQualityMode,
-  AdaptiveQualityOptions,
-  AdaptiveQualitySetting,
-  AdaptiveQualityState,
-  AdaptiveQualityTier,
-} from "./adaptive-quality";
 export type { DomGpuAdapterLike, DomGpuSource, DomLightPosition, UkiboriDomOptions } from "./dom-layer";
 export { SurfaceRegistry } from "./registry";
 export type { SurfaceEntry } from "./registry";

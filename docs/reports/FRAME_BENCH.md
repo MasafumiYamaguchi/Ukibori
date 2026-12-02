@@ -25,15 +25,10 @@ node packages/renderer/scripts/bench-frame.mjs --stress [--frames 20] [--repo-ro
 - `--stress`: 同じ 4 つの光で、光をわずかに揺らしながら `render()` を待たずに連続で投げ、GPU を飽和させた状態の段ごとの中央値を出す。
   操作中の計測は GPU が遊ぶ分だけクロックが下がり (下記)、段の値が水増しされるので、アルゴリズムの比較にはこちらを使う。
 
-フェーズ 3-2 で足したオプション (適応的な品質):
+遅い GPU を模すオプション (フェーズ 3-2 で足し、動的品質の取りやめ後も残している):
 
-- `--tier full|medium|low`: ページを `?tier=` で開き、全フレームの品質段を固定する (`adaptiveQuality={{ tier }}`)。段ごとの計測とスクリーンショットに使う。
-- `--adaptive off`: 適応的な品質を無効にする (`adaptiveQuality={false}`)。
 - `--slowdown N` (1〜16): 遅い GPU を模す。ページが `UkiboriDom.debugSetGpuRepeat(N)` を呼び、毎フレームの shadow 段と composite の
-  レンダーパスを N 回エンコードする (画素は同じ、これらの段の GPU 時間が N 倍)。品質段で軽くなる段がそのまま N 倍になるので、
-  「N 倍遅い GPU で段が下がるか」を確かめられる。height / normal (幾何のフレーム) は模さない。
-- 「Adaptive quality」表: 操作中の GPU フレームの段の内訳、止めた時点の段・段の変化の回数 (最後の変化)、推定した表示周期と予算、
-  GPU 時間の推定値の中央値、止めてから `settleMs + 250` ms 待った間の全品質の描き直しの回数と、その後の最後のフレームの段 (回ごと)。
+  レンダーパスを N 回エンコードする (画素は同じ、これらの段の GPU 時間が N 倍)。height / normal (幾何のフレーム) は模さない。
 
 オプション: `--frames N` (操作中の計測フレーム数、既定 240)、`--gpu-frames N` (GPU 単体、既定 120)、
 `--warmup N` (既定 30)、`--runs N` (既定 2)、`--variants a,b`、`--dprs 1,2`、`--headless`、
@@ -356,6 +351,10 @@ render() CPU は A 0.72 / B 0.57 ms (DPR 2)、アップロードと submit 数�
   影の段だけを比べると増えるが、shadow + reconstruction では 3.23 → 1.56 ms。
 
 ## フェーズ 3-2 後の計測結果 (動的品質)
+
+> **取りやめた**。この節の動的品質 (`adaptiveQuality`、品質段 `medium` / `low`、`--tier` / `--adaptive off`、「Adaptive quality」表) は
+> 削除した。Playground でスライダーを動かすと段が下がって影がガタつくため。ブルームの間引きだけ残す案も採らない。描画は常に全品質で、
+> 全品質の出力は導入前と同じ。以下は経緯として残す。`--slowdown N` は残っている。
 
 - 2026-12-02、commit `a904b83` + 作業ツリー (フェーズ 3-2 = 操作中だけ軽い品質段で描き、止まって 150 ms で全品質を 1 回描く `adaptiveQuality`)。
   同じ機材・条件 (Apple M4 Pro、Chrome 158、ウィンドウ付き、120 Hz、1280×800 CSS px)。

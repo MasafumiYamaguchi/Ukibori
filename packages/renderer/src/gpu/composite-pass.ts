@@ -39,7 +39,6 @@ import type {
 import type { GpuTimestampWritesLike } from "./timestamp-profiler";
 import type { GpuBufferLike } from "./uploader";
 import { validatedHeaderFor } from "./validate";
-import { effectiveBloomStride } from "./quality";
 import type { ValidatedSceneToken } from "./validate";
 
 /**
@@ -135,12 +134,6 @@ export interface CompositePassInput {
    */
   readonly timestampWrites?: GpuTimestampWritesLike;
   readonly recorder?: GpuFrameRecorder;
-  /**
-   * Phase 3-2 interactive tier: the maximum tap stride of the bloom vertical
-   * gather (absent / 1 = full quality). The stride used is
-   * `effectiveBloomStride(bloomStride, bloomRadius * dpr)`.
-   */
-  readonly bloomStride?: number;
 }
 
 export interface CompositePassStats extends PresentationPassStats {
@@ -271,13 +264,7 @@ export class CompositePass {
       }
     }
     const phases: CompositePhase[] = antialias ? ["lit", "finish"] : ["full"];
-    // Phase 3-2 interactive tier: a strided bloom gather is its own module
-    // (stride 1 keeps the full-quality variant and key).
-    const bloomStride = bloom
-      ? effectiveBloomStride(input.bloomStride ?? 1, input.emissive!.bloomRadius * header.dpr)
-      : 1;
-    const plan: CompositeVariant[] = phases.map((phase) =>
-      bloomStride > 1 ? { phase, grain, ao, emissive, bloom, bloomStride } : { phase, grain, ao, emissive, bloom });
+    const plan: CompositeVariant[] = phases.map((phase) => ({ phase, grain, ao, emissive, bloom }));
     const maxStorageBuffers = positive((limits as { maxStorageBuffersPerShaderStage?: number }).maxStorageBuffersPerShaderStage, 8);
     for (const variant of plan) {
       const count = compositeStorageBufferCount(variant);

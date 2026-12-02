@@ -193,9 +193,6 @@ export {
   SHADOW_FINALIZE_WGSL,
   SHADOW_TILE,
   SHADOW_PACK_WGSL,
-  SHADOW_PACK_DECIMATED_WGSL,
-  SHADOW_UPSAMPLE_WGSL,
-  shadowFinalizeWgsl,
   SHADOW_SWEEP_WGSL,
   SHADOW_WORKGROUP_SIZE,
 } from "./gpu/shadow-pass-wgsl";
@@ -509,15 +506,6 @@ export type {
   TileGrid,
   TileRect,
 } from "./gpu/tiles";
-export {
-  FULL_RENDER_QUALITY,
-  RENDER_QUALITY_TIERS,
-  RENDER_QUALITY_TIER_ORDER,
-  effectiveBloomStride,
-  isFullRenderQuality,
-  sanitizeRenderQuality,
-} from "./gpu/quality";
-export type { EffectiveRenderQuality, GpuRenderQuality, RenderQualityTier } from "./gpu/quality";
 export { GpuScenePipeline } from "./gpu/pipeline";
 export type {
   GpuPipelineDeviceLike,

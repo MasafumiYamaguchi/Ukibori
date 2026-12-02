@@ -14,8 +14,6 @@ import {
   applyFinish, sanitizeFinish, scaleFinish, finishActive, createFinishCache,
   sanitizeCompositeOptions,
 } from "ukibori-renderer";
-import { AdaptiveQualityController, renderQualityForTier } from "./adaptive-quality";
-import type { AdaptiveQualitySetting, AdaptiveQualityTier } from "./adaptive-quality";
 import type {
   GpuCanvasContextLike,
   GpuPipelineDeviceLike,
@@ -195,18 +193,6 @@ export interface UkiboriDomOptions {
   /** wire DOM observers (default true; `false` also skips creating the
    * ResizeObserver / MutationObserver instances) */
   observe?: boolean;
-  /**
-   * Phase 3-2 adaptive quality (WebGPU path only; default `true`). While the
-   * light / intensity / environment / exposure / light position change and
-   * the GPU does not fit the display's frame budget, frames render at a
-   * lighter tier (a decimated shadow sweep, a strided bloom gather); `settleMs`
-   * (default 150) after the last such frame one full-quality frame is drawn.
-   * Geometry and static frames are always full quality, and a GPU that fits
-   * the budget never leaves the full tier. `false` = always full quality;
-   * `{ tier }` = render EVERY GPU frame at that tier (testing / debugging).
-   * See `debugState().adaptiveQuality`.
-   */
-  adaptiveQuality?: AdaptiveQualitySetting;
 }
 
 const DEFAULT_MARGIN = 64;
@@ -361,19 +347,6 @@ export class UkiboriDom {
   private gpuRenderSerial = 0;
   /** Debug statistics only: host phase breakdown of the last render() call. */
   private lastRenderPhases: DomRenderPhases = emptyRenderPhases();
-  /** Phase 3-2 adaptive quality (decision logic in `adaptive-quality.ts`). */
-  private readonly adaptive: AdaptiveQualityController;
-  /** a frame value (light / intensity / environment / exposure / light position) changed since the last paint */
-  private interactiveDirty = false;
-  /** the scheduled render is the full-quality settle redraw */
-  private settleRequested = false;
-  private settleTimer: ReturnType<typeof setTimeout> | null = null;
-  /** frame time of the last interactive render (interval samples) */
-  private lastInteractiveAt: number | null = null;
-  /** rAF timestamp of the render being run by the scheduler (null otherwise) */
-  private scheduledFrameTime: number | null = null;
-  /** whether the render loop is the default rAF scheduler (enables the refresh probe) */
-  private readonly defaultSchedule: boolean;
   /** benchmark-only slow-GPU emulation (`debugSetGpuRepeat`) */
   private debugGpuRepeat = 1;
   private lastBuffers: LightingBuffers | null = null;
@@ -389,8 +362,6 @@ export class UkiboriDom {
     this.gpuProfiling = options.gpuProfiling === true;
     this.registry = new SurfaceRegistry();
     this.scheduler = options.schedule ?? defaultScheduler;
-    this.defaultSchedule = options.schedule === undefined;
-    this.adaptive = new AdaptiveQualityController(() => performance.now(), options.adaptiveQuality);
     this.onError = options.onError ?? ((error) => console.error(error));
     const margin = options.margin;
     this.margin =
@@ -594,7 +565,6 @@ export class UkiboriDom {
         },
       );
       this.overlay.setBackend("webgpu");
-      this.probeRefreshRate();
       return true;
     } catch (error) {
       this.gpuFallbackReason = describeError(error);
@@ -602,89 +572,6 @@ export class UkiboriDom {
       this.overlay.setBackend("cpu");
       return false;
     }
-  }
-
-  /**
-   * Phase 3-2: measure the display refresh period with ~20 idle rAF
-   * callbacks (default rAF scheduler only; skipped when the adaptive mode is
-   * not automatic). Best effort, never blocks rendering.
-   */
-  private probeRefreshRate(): void {
-    if (!this.defaultSchedule || typeof requestAnimationFrame !== "function" || this.adaptive.currentMode !== "auto") {
-      return;
-    }
-    const stamps: number[] = [];
-    const step = (time: number): void => {
-      if (this.disposed) return;
-      stamps.push(time);
-      if (stamps.length < 21) {
-        requestAnimationFrame(step);
-        return;
-      }
-      this.adaptive.refreshProbe(stamps.slice(1).map((t, i) => t - stamps[i]));
-    };
-    requestAnimationFrame(step);
-  }
-
-  /**
-   * Replace the adaptive-quality setting (see
-   * `UkiboriDomOptions.adaptiveQuality`). A setting equal to the current one
-   * (after normalization) is a no-op; otherwise the frame is re-presented.
-   */
-  setAdaptiveQuality(setting: AdaptiveQualitySetting | undefined): void {
-    this.throwIfDisposed();
-    const before = this.adaptive.currentMode;
-    if (!this.adaptive.configure(setting)) return; // unchanged: nothing to re-present
-    this.clearSettleTimer();
-    if (this.adaptive.currentMode === "auto" && before !== "auto") this.probeRefreshRate();
-    // re-present at the new setting's static tier
-    this.forceRender = true;
-    this.scheduleRender();
-  }
-
-  private clearSettleTimer(): void {
-    if (this.settleTimer !== null) {
-      clearTimeout(this.settleTimer);
-      this.settleTimer = null;
-    }
-    this.adaptive.settlePending = false;
-  }
-
-  /** Arm (or re-arm) the full-quality redraw after the motion stops. */
-  private armSettleTimer(): void {
-    if (this.settleTimer !== null) clearTimeout(this.settleTimer);
-    this.adaptive.settlePending = true;
-    this.settleTimer = setTimeout(() => {
-      this.settleTimer = null;
-      this.adaptive.settlePending = false;
-      if (this.disposed || this.gpuPipeline === null) return;
-      this.settleRequested = true;
-      this.forceRender = true;
-      this.scheduleRender();
-    }, this.adaptive.settleMs);
-  }
-
-  /**
-   * Record the completion of a GPU frame's queue work (no waiting: the
-   * promise only stamps its resolution time).
-   */
-  private observeGpuCompletion(pipeline: GpuScenePipeline, tier: AdaptiveQualityTier, interactive: boolean, submitAt: number): void {
-    if (this.adaptive.currentMode !== "auto") return;
-    const queue = (this.gpuDevice as { queue?: { onSubmittedWorkDone?: () => Promise<unknown> } } | null)?.queue;
-    if (typeof queue?.onSubmittedWorkDone !== "function") return;
-    let done: Promise<unknown>;
-    try {
-      done = queue.onSubmittedWorkDone();
-    } catch {
-      return;
-    }
-    void done.then(
-      () => {
-        if (this.disposed || this.gpuPipeline !== pipeline) return;
-        this.adaptive.frameCompleted(tier, interactive, submitAt, performance.now());
-      },
-      () => {},
-    );
   }
 
   /** The one-time GPU -> CPU switch (device loss or a failing render). After
@@ -967,7 +854,6 @@ export class UkiboriDom {
       delete this.light.color;
     }
     this.sceneDirty = true;
-    this.interactiveDirty = true;
     this.scheduleRender();
   }
 
@@ -976,7 +862,6 @@ export class UkiboriDom {
     this.light.intensity =
       Number.isFinite(intensity) && intensity >= 0 ? intensity : DEFAULT_INTENSITY;
     this.sceneDirty = true;
-    this.interactiveDirty = true;
     this.scheduleRender();
   }
 
@@ -992,7 +877,6 @@ export class UkiboriDom {
     this.throwIfDisposed();
     this.environment = sanitizeEnvironmentState(environment);
     this.sceneDirty = true;
-    this.interactiveDirty = true;
     this.scheduleRender();
   }
 
@@ -1001,7 +885,6 @@ export class UkiboriDom {
     this.throwIfDisposed();
     this.exposure = Number.isFinite(exposure) && exposure >= 0 ? exposure : DEFAULT_EXPOSURE;
     this.sceneDirty = true;
-    this.interactiveDirty = true;
     this.scheduleRender();
   }
 
@@ -1054,7 +937,6 @@ export class UkiboriDom {
     if (next?.x === current?.x && next?.y === current?.y && next?.z === current?.z) return;
     this.lightPosition = next;
     this.sceneDirty = true;
-    this.interactiveDirty = true;
     this.scheduleRender();
   }
 
@@ -1153,13 +1035,9 @@ export class UkiboriDom {
       return;
     }
     this.renderScheduled = true;
-    this.scheduler((frameTime?: unknown) => {
+    this.scheduler(() => {
       this.renderScheduled = false;
-      // rAF passes the frame's vsync-aligned timestamp (adaptive quality's
-      // interval signal); other schedulers fall back to the render start.
-      this.scheduledFrameTime = typeof frameTime === "number" && Number.isFinite(frameTime) ? frameTime : null;
       this.render();
-      this.scheduledFrameTime = null;
     });
   }
 
@@ -1325,22 +1203,9 @@ export class UkiboriDom {
       this.sceneBuildSerial += 1;
     }
 
-    // Phase 3-2: an interactive frame changed only frame values on the
-    // retained geometry (never a geometry, static or settle frame).
-    const interactive = this.gpuPipeline !== null && reuseGeometry && this.interactiveDirty && !this.settleRequested;
-    const settleFrame = this.settleRequested;
-    this.settleRequested = false;
-    this.interactiveDirty = false;
-    if (interactive) {
-      const frameTime = this.scheduledFrameTime ?? startedAt;
-      if (this.lastInteractiveAt !== null) this.adaptive.frameInterval(frameTime - this.lastInteractiveAt);
-      this.lastInteractiveAt = frameTime;
-    } else {
-      this.lastInteractiveAt = null;
-    }
     const painted =
       this.gpuPipeline !== null
-        ? this.renderGpuScene(scene, region, dpr, startedAt, interactive, settleFrame)
+        ? this.renderGpuScene(scene, region, dpr, startedAt)
         : this.renderCpuScene(scene, region, dpr, startedAt);
     phases.backendMs = performance.now() - backendStartedAt - phases.overlayMs;
     phases.totalMs = performance.now() - startedAt;
@@ -1394,12 +1259,9 @@ export class UkiboriDom {
     region: { x: number; y: number; w: number; h: number },
     dpr: number,
     startedAt: number,
-    interactive = false,
-    settleFrame = false,
   ): boolean {
     try {
       const pipeline = this.gpuPipeline!;
-      const tier = this.adaptive.tierForFrame(interactive);
       // #46 frame-local provenance: this serial advances ONLY when the GPU
       // pipeline is actually invoked — the async gpuTiming readback later
       // replaces `lastGpuFrame` WITHOUT touching it (a consumer must not
@@ -1416,21 +1278,8 @@ export class UkiboriDom {
         shadowOptions: scaleShadowOptions(this.shadowOptions, dpr),
         lightingOptions: this.framePointLight ? { pointLight: this.framePointLight } : undefined,
         compositeOptions: { ...this.compositeOptions, basePlane: this.basePlane, emissive: scaleEmissiveEffects(this.compositeOptions.emissive, dpr), finish: scaleFinish(this.compositeOptions.finish, dpr) },
-        // Phase 3-2: a full-quality frame passes no quality at all (the
-        // pipeline input is exactly the pre-3-2 one).
-        ...(tier !== "full" ? { quality: renderQualityForTier(tier, dpr) } : {}),
         ...(this.debugGpuRepeat !== 1 ? { debugGpuRepeat: this.debugGpuRepeat } : {}),
       });
-      const submitAt = performance.now();
-      this.adaptive.frameRendered(tier, interactive);
-      this.observeGpuCompletion(pipeline, tier, interactive, submitAt);
-      if (this.adaptive.needsSettle(tier, interactive)) {
-        this.armSettleTimer();
-      } else if (!interactive) {
-        // a full-quality (or fixed-tier) frame replaces any degraded one
-        this.clearSettleTimer();
-      }
-      if (settleFrame) this.adaptive.noteSettleRedraw();
       const overlayStartedAt = performance.now();
       this.overlay.setBackend("webgpu");
       // CSS placement only — the backing store was sized by the pipeline
@@ -1584,8 +1433,8 @@ export class UkiboriDom {
    * Benchmark-only slow-GPU emulation: every GPU frame encodes its shadow
    * stage and composite pass(es) `repeat` times (1..16; the pixels are
    * unchanged, the GPU time of those stages scales). `bench:frame
-   * --slowdown N` uses it to check the adaptive quality on a "slow GPU".
-   * Production code never calls it.
+   * --slowdown N` uses it to emulate a slow GPU. Production code never
+   * calls it.
    */
   debugSetGpuRepeat(repeat: number): void {
     this.throwIfDisposed();
@@ -1634,7 +1483,6 @@ export class UkiboriDom {
       svgCacheSize: this.svgPathCache.size,
       lastRenderPhases: { ...this.lastRenderPhases },
       geometryGeneration: this.geometryGeneration,
-      adaptiveQuality: this.adaptive.state(),
     };
   }
 
@@ -1645,7 +1493,6 @@ export class UkiboriDom {
       return;
     }
     this.disposed = true;
-    this.clearSettleTimer();
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", this.onViewportChange);
     }

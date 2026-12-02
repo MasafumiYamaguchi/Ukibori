@@ -84,11 +84,6 @@ export interface CompositeVariant {
   readonly emissive: boolean;
   /** bloom vertical gather (requires emissive) */
   readonly bloom: boolean;
-  /**
-   * Phase 3-2 interactive tier: tap stride of the bloom vertical gather
-   * (absent or 1 = every tap, the full-quality module).
-   */
-  readonly bloomStride?: number;
 }
 
 /** Binding numbers (stable across variants; unused ones are omitted). */
@@ -136,8 +131,7 @@ export function compositeStorageBufferCount(variant: CompositeVariant): number {
 }
 
 export function compositeVariantKey(variant: CompositeVariant): string {
-  const stride = variant.bloom && (variant.bloomStride ?? 1) > 1 ? `s${variant.bloomStride}` : "";
-  return `${variant.phase}:${variant.grain ? "g" : "p"}${variant.ao ? "a" : ""}${variant.emissive ? "e" : ""}${variant.bloom ? "b" : ""}${stride}`;
+  return `${variant.phase}:${variant.grain ? "g" : "p"}${variant.ao ? "a" : ""}${variant.emissive ? "e" : ""}${variant.bloom ? "b" : ""}`;
 }
 
 const DECLARATIONS: Record<CompositeBindingName, (grain: boolean) => string> = {
@@ -295,19 +289,6 @@ fn emissiveApply(g: u32, color: u32) -> u32 {
 `;
 }
 
-/**
- * Phase 3-2 interactive tier: the bloom vertical gather with a tap stride
- * (`bloomStrideWgsl(1)` is never used: stride 1 is `BLOOM_VERTICAL`). The
- * taps are symmetric (`-c..c` step `stride`, `c = count - count % stride`)
- * and the weights are renormalized by their own total, so the result is a
- * Riemann sum of the same Gaussian (`effectiveBloomStride` keeps the stride
- * <= 3/4 sigma).
- */
-function bloomVerticalStrided(stride: number): string {
-  return BLOOM_VERTICAL
-    .replace("  for (var k = -count; k <= count; k++) {", `  let c = count - count % ${stride};\n  for (var k = -c; k <= c; k += ${stride}) {`);
-}
-
 /** emissive-bloom-pass.ts VERTICAL, per pixel. */
 const BLOOM_VERTICAL = /* wgsl */ `
 fn bloomVertical(g: u32, color: u32, x: u32, y: u32) -> u32 {
@@ -402,9 +383,7 @@ export function compositeWgsl(variant: CompositeVariant): string {
     lighting && variant.ao ? AO_APPLY : "",
     variant.phase === "finish" ? AA : "",
     presenting && variant.emissive ? EMISSIVE_TRANSFER + emissiveApply(variant.grain) : "",
-    presenting && variant.bloom
-      ? (variant.bloomStride ?? 1) > 1 ? bloomVerticalStrided(variant.bloomStride!) : BLOOM_VERTICAL
-      : "",
+    presenting && variant.bloom ? BLOOM_VERTICAL : "",
     presenting && !variant.emissive ? PRESENT_PLAIN : "",
     VERTEX,
   ];

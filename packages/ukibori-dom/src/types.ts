@@ -1,4 +1,3 @@
-import type { AdaptiveQualityState } from "./adaptive-quality";
 import type {
   GpuScenePipelineFrameStats,
   GpuTimestampFrameResult,
@@ -379,12 +378,6 @@ export interface DomDebugState {
    * changed keeps it.
    */
   geometryGeneration: number;
-  /**
-   * Phase 3-2 adaptive quality: the current interactive tier, the tier of the
-   * last GPU frame and the evidence behind the decision (refresh period,
-   * budget, GPU-time estimates, last change and its reason).
-   */
-  adaptiveQuality: AdaptiveQualityState;
 }
 
 /** Host wall-clock ms of one dom-layer `render()` call, by phase. */

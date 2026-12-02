@@ -77,22 +77,13 @@ const params = {
 };
 const keepOpen = args.includes("--keep-open");
 /**
- * Phase 3-2: `--tier full|medium|low` fixes the adaptive quality tier of
- * every frame (`?tier=`), `--adaptive off` disables adaptive quality.
- * Without either the page runs the default automatic mode.
- */
-const fixedTier = flag("--tier", null);
-const adaptiveFlag = flag("--adaptive", null);
-if (fixedTier !== null && !["full", "medium", "low"].includes(fixedTier)) throw new Error(`--tier must be full|medium|low, got ${fixedTier}`);
-/**
  * `--slowdown N` (1..16) emulates an N-times slower GPU: the page calls
  * `UkiboriDom.debugSetGpuRepeat(N)`, which encodes the shadow stage and the
- * composite pass N times per frame (same pixels, N-times the GPU time of the
- * stages a quality tier lightens).
+ * composite pass N times per frame (same pixels, N-times the GPU time of
+ * those stages).
  */
 const slowdown = Number(flag("--slowdown", "1"));
-const pageQuery = () =>
-  `${fixedTier !== null ? `&tier=${fixedTier}` : ""}${adaptiveFlag === "off" ? "&adaptive=off" : ""}${slowdown > 1 ? `&slowdown=${slowdown}` : ""}`;
+const pageQuery = () => (slowdown > 1 ? `&slowdown=${slowdown}` : "");
 const outDir = resolve(flag("--out", join(pkgRoot, "bench-results")));
 const screenshotDir = flag("--screenshots", null);
 const screenshotPrefix = flag("--screenshot-prefix", "shot");

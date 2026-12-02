@@ -1,6 +1,5 @@
 import type { ComponentPropsWithRef, CSSProperties, ElementType, ReactNode } from "react";
 import type {
-  AdaptiveQualitySetting,
   CompositeOptions,
   DomEnvironmentState,
   DomShadowOptions,
@@ -179,18 +178,6 @@ export interface UkiboriProps {
   onReady?: (layer: UkiboriDom | null) => void;
   /** Render scheduler forwarded to the layer — test seam. */
   schedule?: (cb: () => void) => void;
-  /**
-   * Adaptive interactive quality (WebGPU only; default `true`). While the
-   * light (or intensity / environment / exposure / light position) is moving
-   * and the GPU does not fit the display's frame budget, frames render at a
-   * lighter tier (coarser shadow sweep, sparser bloom gather), and one
-   * full-quality frame is drawn `settleMs` (default 150 ms) after the motion
-   * stops. Static and geometry frames are always full quality; a GPU within
-   * budget never leaves full quality. `false` disables it; `{ tier: "medium"
-   * | "low" | "full" }` fixes the tier of every frame (testing / debugging).
-   * Changing it keeps the layer.
-   */
-  adaptiveQuality?: AdaptiveQualitySetting;
   children?: ReactNode;
 }
 
