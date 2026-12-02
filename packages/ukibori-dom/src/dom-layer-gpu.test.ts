@@ -940,3 +940,248 @@ describe("UkiboriDom — geometry generation / frame-value frames (phase 1)", ()
     layer.dispose();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Startup: while create() awaits the WebGPU adapter/device nothing is drawn.
+// Observer / font / resize invalidations are deferred (no scheduler callback
+// is queued) and replayed ONCE through the decided backend afterwards.
+// ---------------------------------------------------------------------------
+describe("UkiboriDom — rendering is deferred while create() resolves WebGPU", () => {
+  type RenderSpyTarget = {
+    renderCpuScene: (...args: unknown[]) => unknown;
+    renderGpuScene: (...args: unknown[]) => unknown;
+  };
+
+  /** A GPU seam whose adapter request stays pending until `release()`. */
+  function gatedSeam(outcome: "device" | "no-adapter", device = new MockFullDevice()) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let adapterRequested!: () => void;
+    const requested = new Promise<void>((resolve) => {
+      adapterRequested = resolve;
+    });
+    const gpu: DomGpuSource = {
+      async requestAdapter() {
+        adapterRequested();
+        await gate;
+        if (outcome === "no-adapter") return null;
+        return {
+          async requestDevice() {
+            return device as unknown as GpuPipelineDeviceLike;
+          },
+        };
+      },
+      getPreferredCanvasFormat: () => "rgba8unorm",
+    };
+    return { gpu, release, requested, device };
+  }
+
+  function setup() {
+    stubGetContext();
+    // A base plane gives the still-empty layer something to draw (the
+    // startup case: a floor-only CPU frame of the whole stage).
+    Object.defineProperty(host, "clientWidth", { configurable: true, value: 48 });
+    Object.defineProperty(host, "clientHeight", { configurable: true, value: 32 });
+    stubRectFor(host, { left: 0, top: 0, width: 48, height: 32 });
+    const proto = UkiboriDom.prototype as unknown as RenderSpyTarget;
+    const cpu = vi.spyOn(proto, "renderCpuScene");
+    const gpuDraw = vi.spyOn(proto, "renderGpuScene");
+    const queue: Array<() => void> = [];
+    // The layer is not handed out before create() resolves; capture it at the
+    // start of its GPU initialization to drive requests / dispose meanwhile.
+    const layers: UkiboriDom[] = [];
+    type InitTarget = { tryEnableWebGpu: () => Promise<boolean> };
+    const proto2 = UkiboriDom.prototype as unknown as InitTarget;
+    const originalInit = proto2.tryEnableWebGpu;
+    vi.spyOn(proto2, "tryEnableWebGpu").mockImplementation(function (this: InitTarget) {
+      layers.push(this as unknown as UkiboriDom);
+      return originalInit.call(this);
+    });
+    const options = (
+      gpu: DomGpuSource,
+      backend: "auto" | "webgpu" = "auto",
+      observe = false,
+    ): UkiboriDomOptions => ({
+      backend,
+      gpu,
+      basePlaneColor: "#808080",
+      overlay: { stage: host },
+      dpr: 1,
+      observe,
+      schedule: (cb) => {
+        queue.push(cb);
+      },
+    });
+    const flush = () => {
+      while (queue.length > 0) queue.shift()!();
+    };
+    // Mixed invalidation sources: public setters and explicit scheduling.
+    const invalidate = (times: number) => {
+      const layer = layers[layers.length - 1]!;
+      for (let i = 0; i < times; i += 1) {
+        layer.setIntensity(1 + i * 0.1);
+        layer.scheduleRender();
+      }
+    };
+    return { cpu, gpuDraw, queue, layers, options, flush, invalidate };
+  }
+
+  it("draws nothing during initialization and exactly one GPU frame after success", async () => {
+    const t = setup();
+    const seam = gatedSeam("device");
+    const pending = UkiboriDom.create(t.options(seam.gpu, "auto", true));
+    await seam.requested;
+
+    // The startup case: viewport/observer invalidations while the adapter is
+    // still resolving, plus setter-driven requests.
+    for (let i = 0; i < 3; i += 1) window.dispatchEvent(new Event("resize"));
+    t.invalidate(5);
+    expect(t.layers).toHaveLength(1);
+    // Deferred, not merely coalesced: no timer / rAF is queued at all.
+    expect(t.queue).toHaveLength(0);
+    // A direct render() during initialization is deferred as well.
+    t.layers[0]!.render();
+    expect(t.cpu).not.toHaveBeenCalled();
+    expect(t.gpuDraw).not.toHaveBeenCalled();
+    expect(t.layers[0]!.debugState().renderSerial).toBe(0);
+
+    seam.release();
+    const layer = await pending;
+    expect(layer).toBe(t.layers[0]);
+    expect(layer.debugState().backend).toBe("webgpu");
+    // Every deferred request (+ the direct render()) collapses into ONE replay.
+    expect(t.queue).toHaveLength(1);
+    t.flush();
+    expect(t.gpuDraw).toHaveBeenCalledTimes(1);
+    expect(t.cpu).not.toHaveBeenCalled();
+    expect(layer.debugState().renderSerial).toBe(1);
+    expect(seam.device.submits.length).toBeGreaterThan(0);
+    layer.dispose();
+  });
+
+  it("falls back to exactly one CPU frame when no adapter is available (auto)", async () => {
+    const t = setup();
+    const seam = gatedSeam("no-adapter");
+    const pending = UkiboriDom.create(t.options(seam.gpu));
+    await seam.requested;
+    t.invalidate(3);
+    expect(t.queue).toHaveLength(0);
+    expect(t.cpu).not.toHaveBeenCalled();
+
+    seam.release();
+    const layer = await pending;
+    expect(layer.debugState().backend).toBe("cpu");
+    expect(t.queue).toHaveLength(1);
+    t.flush();
+    expect(t.cpu).toHaveBeenCalledTimes(1);
+    expect(t.gpuDraw).not.toHaveBeenCalled();
+    layer.dispose();
+  });
+
+  it("does not render when nothing was requested during initialization", async () => {
+    const t = setup();
+    const seam = gatedSeam("device");
+    const pending = UkiboriDom.create(t.options(seam.gpu));
+    await seam.requested;
+    seam.release();
+    const layer = await pending;
+    expect(t.queue).toHaveLength(0);
+    expect(t.cpu).not.toHaveBeenCalled();
+    expect(t.gpuDraw).not.toHaveBeenCalled();
+    // Ordinary scheduling resumes after initialization.
+    layer.setIntensity(2);
+    expect(t.queue).toHaveLength(1);
+    t.flush();
+    expect(t.gpuDraw).toHaveBeenCalledTimes(1);
+    layer.dispose();
+  });
+
+  it("explicit webgpu failure throws and disposes without drawing the deferred frame", async () => {
+    const t = setup();
+    const seam = gatedSeam("no-adapter");
+    const pending = UkiboriDom.create(t.options(seam.gpu, "webgpu"));
+    await seam.requested;
+    t.invalidate(2);
+    seam.release();
+    await expect(pending).rejects.toThrow(/WebGPU requested but unavailable/);
+    t.flush();
+    expect(t.queue).toHaveLength(0);
+    expect(t.cpu).not.toHaveBeenCalled();
+    expect(t.gpuDraw).not.toHaveBeenCalled();
+    expect(host.querySelectorAll("canvas")).toHaveLength(0);
+  });
+
+  it("dispose during initialization draws nothing and leaves no scheduled frame or GPU canvas", async () => {
+    const t = setup();
+    const seam = gatedSeam("device");
+    const pending = UkiboriDom.create(t.options(seam.gpu));
+    await seam.requested;
+    t.invalidate(2);
+    const layer = t.layers[0]!;
+    layer.dispose();
+
+    seam.release();
+    const created = await pending;
+    expect(created).toBe(layer);
+    expect(t.queue).toHaveLength(0);
+    expect(t.cpu).not.toHaveBeenCalled();
+    expect(t.gpuDraw).not.toHaveBeenCalled();
+    // No device is requested and no GPU canvas is re-created after dispose.
+    expect(seam.device.submits).toHaveLength(0);
+    expect(created.debugState().backend).toBe("cpu");
+    expect(created.debugState().gpuFallbackReason).toContain("disposed");
+    expect(host.querySelectorAll("canvas")).toHaveLength(0);
+  });
+
+  it("dispose while the device is being requested destroys the late device", async () => {
+    const t = setup();
+    const device = new MockFullDevice();
+    const destroy = vi.fn();
+    (device as unknown as { destroy: () => void }).destroy = destroy;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let deviceRequested!: () => void;
+    const requested = new Promise<void>((resolve) => {
+      deviceRequested = resolve;
+    });
+    const gpu: DomGpuSource = {
+      async requestAdapter() {
+        return {
+          async requestDevice() {
+            deviceRequested();
+            await gate;
+            return device as unknown as GpuPipelineDeviceLike;
+          },
+        };
+      },
+      getPreferredCanvasFormat: () => "rgba8unorm",
+    };
+    const pending = UkiboriDom.create(t.options(gpu));
+    await requested;
+    t.invalidate(1);
+    t.layers[0]!.dispose();
+    release();
+    const layer = await pending;
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(layer.debugState().backend).toBe("cpu");
+    expect(t.queue).toHaveLength(0);
+    expect(t.cpu).not.toHaveBeenCalled();
+    expect(t.gpuDraw).not.toHaveBeenCalled();
+    expect(host.querySelectorAll("canvas")).toHaveLength(0);
+  });
+
+  it("backend cpu keeps rendering through the scheduler immediately (no deferral)", async () => {
+    const t = setup();
+    const layer = await UkiboriDom.create({ ...t.options(gatedSeam("device").gpu), backend: "cpu" });
+    expect(t.layers).toHaveLength(0);
+    layer.scheduleRender();
+    expect(t.queue).toHaveLength(1);
+    t.flush();
+    expect(t.cpu).toHaveBeenCalledTimes(1);
+    layer.dispose();
+  });
+});

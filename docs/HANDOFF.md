@@ -61,7 +61,8 @@ npm run test:webgpu -w ukibori-renderer   # 実機 WebGPU の一致検証（Mac 
 
 ## 検証の状況
 
-- 単体テストは全件通過（レンダラー 1,169 / DOM 222 / React 239。renderer の `mask.test.ts` の速度閾値 1 件は全体実行の負荷で落ちることがあり、単独では通る）
+- A 案の初回表示（vite dev）が DPR 1 で約 3.6 秒→0.6 秒、DPR 2 で約 14 秒→0.3 秒になった。原因は 2 つで、GPU の準備中に CPU で全画面を描いていたこと（`create()` 中の描画は保留する）と、React dev の props 差分の記録がマスク配列を走査していたこと（`UkiboriText` の `alpha` を列挙されないプロパティにした）
+- 単体テストは全件通過（レンダラー 1,169 / DOM 229 / React 239。renderer の `mask.test.ts` の速度閾値 1 件は全体実行の負荷で落ちることがあり、単独では通る）
 - CI の実機 WebGPU テスト（golden gate）は最新コミット `230199c` まで成功
 - Playground で形状（Elevation・Radius など）を動かしたときの描画が 60 fps から 120 fps になった（M4 Pro、DPR 2。`docs/reports/FRAME_BENCH.md` 末尾）
 - 高さの合成を 5 パスから 2 パス（owners と attributes）にまとめ、`composePasses` は 2 になった。所有者の解決は 1 テクセルにつき 1 回

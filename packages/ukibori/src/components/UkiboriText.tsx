@@ -416,8 +416,17 @@ function rasterizeText(text: string, element: HTMLElement, font: string | undefi
   for (let i = 0; i < alpha.length; i++) {
     alpha[i] = data[i * 4 + 3] / 255;
   }
+  // Non-enumerable `alpha`: React dev's props diff (Performance Tracks) walks
+  // enumerable keys only, so it never scans this ~600k-element array.
+  const mask = { width: raster.width, height: raster.height } as MaskSource;
+  Object.defineProperty(mask, "alpha", {
+    value: alpha,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
   return {
-    mask: { width: raster.width, height: raster.height, alpha },
+    mask,
     canDelegateInk,
     fingerprint: typographyFingerprint(typography),
     cssWidth,

@@ -55,6 +55,13 @@ describe("UkiboriText glyph integration", () => {
     if (entry.options.shape.kind === "mask") {
       expect(entry.options.shape.mask.width).toBeGreaterThan(0);
       expect(entry.options.shape.mask.height).toBeGreaterThan(0);
+      // alpha is non-enumerable (keeps React dev's props diff from scanning it)
+      // but still readable as the same typed array.
+      const mask = entry.options.shape.mask;
+      expect(Object.keys(mask)).not.toContain("alpha");
+      expect(Object.getOwnPropertyDescriptor(mask, "alpha")?.enumerable).toBe(false);
+      expect(mask.alpha).toBeInstanceOf(Float32Array);
+      expect(mask.alpha.length).toBe(mask.width * mask.height);
     }
 
     // The scene rendered with the glyph as physical geometry (buffers exist).

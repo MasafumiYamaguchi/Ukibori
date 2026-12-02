@@ -277,6 +277,16 @@ export class UkiboriDom {
   private readonly mutationObserver: MutationObserver | null;
 
   private renderScheduled = false;
+  /**
+   * True while `create()` awaits `tryEnableWebGpu()`. During that window no
+   * frame is drawn (neither scheduled nor direct): the backend is not decided
+   * yet, and a CPU frame of the still-empty scene would block the main thread
+   * (and the adapter resolution itself) for seconds. Requests are only
+   * recorded in `renderDeferred` and replayed once by `flushDeferredRender()`.
+   */
+  private gpuInitializing = false;
+  /** a render was requested while `gpuInitializing` (replayed once after) */
+  private renderDeferred = false;
   private disposed = false;
   /** Something that feeds the next frame changed (geometry or frame values). */
   private sceneDirty = true;
@@ -505,13 +515,34 @@ export class UkiboriDom {
     // The synchronous constructor is CPU-only by contract; enable the GPU
     // through the async path here.
     const layer = new UkiboriDom({ ...options, backend: "cpu" });
-    const ok = await layer.tryEnableWebGpu();
+    // Observers / font events that fire while the adapter is being resolved
+    // must not paint a CPU frame: defer them until the backend is decided.
+    layer.gpuInitializing = true;
+    let ok: boolean;
+    try {
+      ok = await layer.tryEnableWebGpu();
+    } finally {
+      layer.gpuInitializing = false;
+    }
     if (!ok && backend === "webgpu") {
       const reason = layer.gpuFallbackReason ?? "unknown GPU initialization failure";
+      // dispose() drops the deferred request: nothing is drawn.
       layer.dispose();
       throw new Error(`UkiboriDom: WebGPU requested but unavailable (${reason})`);
     }
+    layer.flushDeferredRender();
     return layer;
+  }
+
+  /** Replay (once) a render requested during GPU initialization, through the
+   * now-decided backend (WebGPU on success, the CPU fallback otherwise). Any
+   * number of deferred requests collapse into this single schedule. */
+  private flushDeferredRender(): void {
+    if (!this.renderDeferred) {
+      return;
+    }
+    this.renderDeferred = false;
+    this.scheduleRender();
   }
 
   /** Request the WebGPU adapter/device and wire the `GpuScenePipeline`.
@@ -529,6 +560,12 @@ export class UkiboriDom {
       if (adapter === null) {
         throw new Error("no WebGPU adapter available");
       }
+      if (this.disposed) {
+        // Disposed while the adapter was resolving: never create the GPU
+        // canvas (dispose() already removed the overlay) nor a device.
+        this.gpuFallbackReason = DISPOSED_DURING_GPU_INIT;
+        return false;
+      }
       let device: GpuPipelineDeviceLike & { destroy?: () => void };
       if (this.gpuProfiling && adapter.features?.has("timestamp-query") === true) {
         try {
@@ -542,6 +579,15 @@ export class UkiboriDom {
         // Default production path: no timestamp feature, query resolve, GPU
         // buffer mapping, or per-frame telemetry overhead.
         device = await adapter.requestDevice();
+      }
+      if (this.disposed) {
+        this.gpuFallbackReason = DISPOSED_DURING_GPU_INIT;
+        try {
+          device.destroy?.();
+        } catch {
+          // disposal must never mask the primary outcome
+        }
+        return false;
       }
       const canvas = this.overlay.gpuCanvas();
       const context = canvas.getContext("webgpu") as unknown as GpuCanvasContextLike | null;
@@ -569,7 +615,9 @@ export class UkiboriDom {
     } catch (error) {
       this.gpuFallbackReason = describeError(error);
       this.disposeGpuResources();
-      this.overlay.setBackend("cpu");
+      if (!this.disposed) {
+        this.overlay.setBackend("cpu");
+      }
       return false;
     }
   }
@@ -1034,6 +1082,12 @@ export class UkiboriDom {
     if (this.disposed || this.renderScheduled) {
       return;
     }
+    if (this.gpuInitializing) {
+      // No scheduler callback (timer / rAF) is queued while the backend is
+      // undecided; `create()` replays the request once afterwards.
+      this.renderDeferred = true;
+      return;
+    }
     this.renderScheduled = true;
     this.scheduler(() => {
       this.renderScheduled = false;
@@ -1048,10 +1102,17 @@ export class UkiboriDom {
    * to the WebGPU canvas when available, otherwise the CPU reference pipeline
    * composited onto the Canvas2D canvas. A GPU render failure switches ONCE
    * to the CPU path (recorded in `gpuFallbackReason`) and re-renders the same
-   * frame through it.
+   * frame through it. While `create()` is still resolving the WebGPU backend
+   * nothing is drawn: the request is deferred and replayed once afterwards.
    */
   render(): void {
     if (this.disposed) {
+      return;
+    }
+    if (this.gpuInitializing) {
+      // Same deferral as scheduleRender(): never draw before the backend is
+      // decided (the layer is not yet handed out by create() at this point).
+      this.renderDeferred = true;
       return;
     }
     const startedAt = performance.now();
@@ -1493,6 +1554,7 @@ export class UkiboriDom {
       return;
     }
     this.disposed = true;
+    this.renderDeferred = false;
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", this.onViewportChange);
     }
@@ -1562,6 +1624,8 @@ export class UkiboriDom {
     }
   }
 }
+
+const DISPOSED_DURING_GPU_INIT = "layer disposed during WebGPU initialization";
 
 function emptyRenderPhases(): DomRenderPhases {
   return {

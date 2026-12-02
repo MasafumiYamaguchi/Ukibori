@@ -52,6 +52,7 @@ React層は薄いlifecycle/API層であり、rendererのセマンティクスを
 
 実セマンティック要素をenhanceします。`id`はmounted lifetimeで安定(既定は`useId()`)。prop更新はretained `updateSurface`パス(**unregister/registerしない**ためscene挿入/塗り順が安定)。
 マスクの `alpha` や素材の表をその場で書き換えた場合、WebGPU 経路では光だけが変わるフレームに反映されません。`UkiboriDom.updateSurface(id, { shape })` で同じマスクを渡し直すか、`setMaterials` を呼んでください(`<Surface>` と `UkiboriText` は毎回新しいマスクを渡すので不要)。
+自分で大きなマスクを渡す場合、React の dev ではprops の差分記録(Performance Tracks)が `alpha` を要素ごとに走査して遅くなります。回避策として `Object.defineProperty(mask, "alpha", { value: alpha, enumerable: false })` で列挙されないようにできます(`UkiboriText` は既にそうしています)。
 
 - 物理props: `shape`(`{ kind: "roundedRect", radius }` | `{ kind: "mask", mask }` | `{ kind: "svgPath", d, viewBox, fillRule? }`、radius省略時はCSS `border-radius`を計測) / `elevation`(絶対scene z, #13) / `thickness` / `bevelWidth` / `profile` / `material`(renderer ref: silicone / matte / metal) / `castsShadow` / `receivesShadow`
 
