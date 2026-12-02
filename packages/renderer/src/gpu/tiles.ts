@@ -14,7 +14,7 @@ import {
 import { sanitizeShadowOptions } from "./shadow-pass";
 import type { ShadowOptions } from "../shadow";
 import {
-  computeSoftSampleDirectionVariants,
+  computeShadowSweepDirections,
   sanitizeAngularRadius,
 } from "../shadow-sampling";
 
@@ -70,12 +70,10 @@ import {
  *   ray can pass through a changed region, so a changed caster can never
  *   leave a stale shadow texel outside the dirty region. `maxDistance` is
  *   the SANITIZED effective shadow option (ONE shared scalar for every ray).
- *   The direction set is the ShadowPass's REAL march set: the CENTER light
- *   direction on the hard path (#17/#27), and the UNION of every #41/#43
- *   area-light sample direction (all kernel variants x samples, the exact
- *   canonical `computeSoftSampleDirectionVariants` arrays) on the soft path —
- *   a center-only halo would miss receivers reached only by slanted sample
- *   rays and leave stale soft-shadow texels outside the partial region.
+ *   The direction set is the ShadowPass's REAL sweep set (phase 3-1): the
+ *   CENTER light direction on the hard path and every light-disk sweep
+ *   direction (`computeShadowSweepDirections`) on the soft path, widened by
+ *   the sweep's 2-texel discretization margin.
  * - `expandTexelRect` applies the 1-texel halo that covers the normal
  *   kernel (central difference reads `H(T +/- 1)`) and the bevel/profile
  *   boundary support.
@@ -395,35 +393,31 @@ export function shadowHalo(lightX: number, lightY: number, maxDistance: number):
 }
 
 /**
- * #43 conservative shadow halo of the SOFT path: the component-wise UNION of
- * `shadowHalo(dir.x, dir.y, maxDistance)` over EVERY area-light sample
- * direction the ShadowPass actually marches on a soft frame — all
- * `SHADOW_KERNEL_VARIANTS` kernel variants x `samples` Vogel-disk cone
- * directions, computed by the EXACT canonical host helper the pass uses
- * (`computeSoftSampleDirectionVariants`; identical f32 components), never a
- * planner-local approximation. The CENTER direction's halo is included as
- * the baseline, so the result is always a superset of the historical
- * hard-path `shadowHalo(L)` — a soft plan can only widen the dirty region,
- * never shrink it.
+ * Conservative shadow halo of the phase 3-1 SWEEP shadow: the component-wise
+ * UNION of `shadowHalo(dir.x * |xy|, dir.y * |xy|, maxDistance)` over every
+ * sweep direction the ShadowPass evaluates (`computeShadowSweepDirections`,
+ * the exact host helper the pass uses: the hard path is the single center
+ * direction), widened on every side by `marginSceneUnits`. The margin covers
+ * the sweep's discretization: a receiver reads the line within half a texel
+ * of it and the line's occluder sample interpolates the two nearest minor
+ * texels, so occluders up to 1.5 texels off the exact ray contribute (the
+ * planner passes 2 render texels, `2 / dpr`).
  *
- * `maxDistance` semantics match the ShadowPass exactly: the pass packs ONE
- * sanitized scalar (the center-direction default `sceneDiagonal / |L.xy|`
- * when unconfigured) and every sample ray marches that SAME distance, so the
- * union reuses it verbatim instead of deriving per-sample defaults.
- *
- * Pure and deterministic: the same canonical direction inputs always produce
- * the same halo. Cost is bounded (<= SHADOW_KERNEL_VARIANTS * 16 directions,
- * host-only, per partial planning call).
+ * `maxDistance` is the ONE sanitized scalar the pass converts into every
+ * sweep's horizontal reach (`maxDistance * |xy|`), so the union reuses it.
+ * Pure and deterministic; at most SHADOW_MAX_SAMPLES directions.
  */
 export function sampledShadowHaloUnion(
   lightDirection: { x: number; y: number; z: number },
   angularRadius: number,
   samples: number,
   maxDistance: number,
+  marginSceneUnits = 0,
 ): ShadowHalo {
   if (!Number.isFinite(maxDistance) || maxDistance < 0) {
     throw new RangeError(`maxDistance must be finite and >= 0, got ${maxDistance}`);
   }
+  const margin = Number.isFinite(marginSceneUnits) && marginSceneUnits > 0 ? marginSceneUnits : 0;
   // Conservative baseline: the center direction itself.
   const center = shadowHalo(lightDirection.x, lightDirection.y, maxDistance);
   const union = {
@@ -432,30 +426,20 @@ export function sampledShadowHaloUnion(
     top: center.top,
     bottom: center.bottom,
   };
-  // The EXACT canonical per-variant direction arrays the ShadowPass packs
-  // into its uniform (same f32 components, same variant rotations).
-  const variants = computeSoftSampleDirectionVariants(
-    lightDirection,
-    angularRadius,
-    samples,
-  );
-  for (const dirs of variants) {
-    for (let i = 0; i + 2 < dirs.length; i += 3) {
-      const dx = dirs[i]!;
-      const dy = dirs[i + 1]!;
-      if (dx > 0) {
-        union.left = Math.max(union.left, maxDistance * dx);
-      } else if (dx < 0) {
-        union.right = Math.max(union.right, maxDistance * -dx);
-      }
-      if (dy > 0) {
-        union.top = Math.max(union.top, maxDistance * dy);
-      } else if (dy < 0) {
-        union.bottom = Math.max(union.bottom, maxDistance * -dy);
-      }
-    }
+  const soft = angularRadius > 0 && samples > 1;
+  for (const d of computeShadowSweepDirections(lightDirection, soft ? angularRadius : 0, soft ? samples : 1)) {
+    const halo = shadowHalo(d.dirX * d.horizontal, d.dirY * d.horizontal, maxDistance);
+    union.left = Math.max(union.left, halo.left);
+    union.right = Math.max(union.right, halo.right);
+    union.top = Math.max(union.top, halo.top);
+    union.bottom = Math.max(union.bottom, halo.bottom);
   }
-  return union;
+  return {
+    left: union.left + margin,
+    right: union.right + margin,
+    top: union.top + margin,
+    bottom: union.bottom + margin,
+  };
 }
 
 /** Expand a scene rect by a shadow halo (returns a fresh rect). */
@@ -756,22 +740,18 @@ export function planPartialScene(input: PlanPartialInput): PartialPlan {
     sceneDiagonal,
     lightXYLength,
   });
-  // #43 the shadow dirty halo must cover EVERY direction the ShadowPass
-  // actually marches. On the soft path (positive sanitized angular radius
-  // AND samples > 1) that is the full kernel-variant x sample cone — the
-  // union of all canonical sample-direction halos; on the hard path it stays
-  // exactly the historical center-direction expansion. Both branches share
-  // the ONE sanitized effective maxDistance the pass packs for every ray.
+  // Phase 3-1: the shadow dirty halo covers every sweep direction the
+  // ShadowPass evaluates (hard: the center direction) plus the sweep's
+  // 2-render-texel discretization margin, all with the ONE sanitized
+  // maxDistance the pass converts into each sweep's reach.
   const angularRadius = sanitizeAngularRadius(header.lightAngularRadius);
-  const halo =
-    angularRadius > 0 && effective.samples > 1
-      ? sampledShadowHaloUnion(
-          header.lightDirection,
-          angularRadius,
-          effective.samples,
-          effective.maxDistance,
-        )
-      : shadowHalo(header.lightDirection.x, header.lightDirection.y, effective.maxDistance);
+  const halo = sampledShadowHaloUnion(
+    header.lightDirection,
+    angularRadius,
+    effective.samples,
+    effective.maxDistance,
+    2 / input.dpr,
+  );
   const expanded = expandSceneRect(diff.dirtySceneRect, halo);
   const raw = sceneRectToTexelRect(expanded, input.dpr, input.renderWidth, input.renderHeight);
   if (raw === null) {

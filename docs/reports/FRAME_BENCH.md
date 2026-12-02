@@ -11,6 +11,20 @@ npm run bench:frame                      # A/B × DPR 1/2、240 フレーム × 
 node packages/renderer/scripts/bench-frame.mjs --variants b --dprs 2 --runs 1
 ```
 
+フェーズ 3-1 で足したモード (計測の合否には使わない):
+
+```
+node packages/renderer/scripts/bench-frame.mjs --screenshots <dir> [--screenshot-prefix after] [--repo-root <checkout>] [--dprs 2]
+node packages/renderer/scripts/screenshot-diff.mjs <dir> --before before --after after
+node packages/renderer/scripts/bench-frame.mjs --stress [--frames 20] [--repo-root <checkout>]
+```
+
+- `--screenshots`: A・B を固定の 4 つの光 (`low` / `high` / `diagonal` / `grazing`、`SCREENSHOT_LIGHTS`) で描き、ステージを PNG で保存する。
+  `--repo-root` に別のチェックアウト (例: `git worktree add` した古いコミットに node_modules をリンクしたもの) を渡すと、そのデモを撮る。
+  `screenshot-diff.mjs` は同名の 2 組を比べ、RGBA8 の段差の最大・平均・1/2/8 段超えの割合を出し、差を赤で示した `diff-*.png` を書く。
+- `--stress`: 同じ 4 つの光で、光をわずかに揺らしながら `render()` を待たずに連続で投げ、GPU を飽和させた状態の段ごとの中央値を出す。
+  操作中の計測は GPU が遊ぶ分だけクロックが下がり (下記)、段の値が水増しされるので、アルゴリズムの比較にはこちらを使う。
+
 オプション: `--frames N` (操作中の計測フレーム数、既定 240)、`--gpu-frames N` (GPU 単体、既定 120)、
 `--warmup N` (既定 30)、`--runs N` (既定 2)、`--variants a,b`、`--dprs 1,2`、`--headless`、
 `--no-trace` (メインスレッドのトレースを取らない)、`--keep-open`、`--out <dir>`。`CHROME_PATH` で Chrome を差し替えられる。
@@ -274,3 +288,59 @@ compute dispatch は光だけのフレームで 2 (shadow、reconstruction) に�
 - 残りの 4 ms 超過分は shadow と reconstruction (A で合わせて約 4.6 ms、B で約 3.2 ms) で、フェーズ 3 の対象。
 - B の composite の大半はブルーム縦の 33 タップ (radius 8 × DPR 2)。テクスチャ化では縮まなかった。ハードウェアの線形補間で
   隣り合うタップを 1 回の読みにまとめる手 (タップ数がほぼ半分) は、ブルームのアルゴリズム (CPU 参照実装) を変えるので今回はやっていない。
+
+## フェーズ 3-1 後の計測結果 (影のスイープ化)
+
+- 2026-12-02、commit `8b21de7` + 作業ツリー (影を受け手ごとのレイマーチから光の方向に沿ったスイープに置き換え。
+  半解像度の影・タイル最大高さ・ソフトのノイズ除去をやめ、ソフトシャドウは 4 本の走査 × 4 段の仰角を補間)。
+  同じ機材・条件 (Apple M4 Pro、Chrome 158、ウィンドウ付き、120 Hz、1280×800 CSS px)。
+- 変更前は同じ日に同じ手順で取った `8b21de7` の値。
+
+#### GPU を飽和させた計測 (`--stress`、DPR 2、20 フレームの中央値、ms)
+
+| 条件 | 光 | 変更前 shadow + reconstruction | 変更後 shadow (reconstruction 0) | 変更前 GPU 計 | 変更後 GPU 計 |
+|---|---|---|---|---|---|
+| A | low | 2.83 + 2.32 = 5.15 | 1.19 | 5.56 | 1.61 |
+| A | high | 1.41 + 2.31 = 3.72 | 1.02 | 4.14 | 1.45 |
+| A | diagonal | 2.75 + 2.31 = 5.06 | 0.86 | 5.48 | 1.28 |
+| A | grazing (窓あり) | 3.68 + 2.31 = 5.99 | 2.37 | 6.40 | 2.79 |
+| B | low | 0.93 + 2.31 = 3.24 | 1.17 | 4.48 | 2.41 |
+| B | high | 0.65 + 2.31 = 2.96 | 1.01 | 4.20 | 2.26 |
+| B | diagonal | 0.92 + 2.31 = 3.23 | 0.84 | 4.47 | 2.09 |
+| B | grazing | 1.17 + 2.31 = 3.48 | 1.20 | 4.71 | 2.44 |
+
+composite は変更前後で同じ (A 0.42、B 1.24)。`grazing` (ステージの外の極端に低い光) は A の杭の影が `maxDistance` 420 px を超えるので
+窓付きの最大値 (前後 2 回の走査) になり、約 2 倍重い。
+
+#### サンプル数と時間 (A・DPR 2、`--stress`、shadow の中央値、ms)
+
+| `samples` | 走査 × 仰角 | low | high | diagonal | 見た目 |
+|---|---|---|---|---|---|
+| 1 (ハード) | 1 × 1 | 1.15 (+ 縁補正 0.26) | 1.01 | 0.77 | — |
+| **4 (既定)** | 4 × 4 | 1.19 | 1.02 | 0.86 | 変更前とほぼ同じ |
+| 8 | 8 × 4 | 1.61 | 1.52 | 1.46 | 4 と見分けがつかない |
+| 16 | 16 × 4 | 2.92 | 2.72 | 2.60 | — |
+
+1 と 4 の時間がほぼ同じなのは、走査の線が少ないと GPU が埋まらず、1 本の線を歩く逐次の時間 (最大 2240 歩) で決まるため。
+4 本からは線の数に比例して増える。
+
+#### 操作中の計測 (`npm run bench:frame`、240 フレーム × 2 回、中央値、ms)
+
+| 条件 | 変更前 shadow / reconstruction / composite / 計 (フェーズ 2-2 後) | 変更後 shadow / reconstruction / composite / 計 |
+|---|---|---|
+| A · DPR 1 | 1.49 / 0.58 / 0.28 / 2.40 | 1.24 / 0.00 / 0.45 / 1.72 |
+| A · DPR 2 | 2.06 / 2.57 / 0.42 / 5.03 | 1.87 / 0.00 / 0.94 / 2.86 |
+| B · DPR 1 | 0.66 / 0.61 / 0.61 / 2.05 | 1.19 / 0.00 / 1.07 / 2.25 |
+| B · DPR 2 | 0.79 / 2.44 / 1.32 / 4.60 | 1.56 / 0.00 / 2.15 / 3.73 |
+
+render() CPU は A 0.72 / B 0.57 ms (DPR 2)、アップロードと submit 数は変わらない (A 0.3 KB・B 4.6 KB、1 submit)。
+
+### 読み取れること (事実のみ)
+
+- GPU を飽和させた計測では、DPR 2 の shadow + reconstruction は A 3.7〜5.2 → 0.86〜1.19 ms、B 3.0〜3.2 → 0.84〜1.17 ms
+  (`grazing` を除く)。目標の 1.5 ms 以下に入った。GPU 計は A 1.3〜1.6 ms、B 2.1〜2.4 ms。
+- 操作中の計測では GPU 計が A 5.03 → 2.86 ms、B 4.60 → 3.73 ms で 4 ms 以下。ただし shadow は A 1.87、B 1.56 ms で 1.5 ms を超えた。
+  同じ計測で **コードを変えていない composite が A 0.42 → 0.94 ms、B 1.32 → 2.15 ms に増えている** ので、
+  GPU の仕事が減ってフレームの合間に遊ぶ時間が増え、GPU のクロックが下がったと考えられる (未検証。飽和させた計測では composite は変わらない)。
+- B の操作中の shadow が 0.79 → 1.56 ms に増えたのは、変更前の B はソフトの影を半解像度で計算していた (再構成 2.44 ms に拡大を含む) ため。
+  影の段だけを比べると増えるが、shadow + reconstruction では 3.23 → 1.56 ms。

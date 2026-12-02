@@ -1,34 +1,21 @@
 import type { HostBuffer } from "./buffer";
 import type { Scene } from "./scene";
-import { computeDecimatedVisibility } from "./shadow";
+import { computeVisibility } from "./shadow";
 import type { VisibilityOptions } from "./shadow";
-import {
-  reconstructVisibility,
-  refineHardEdgeVisibility,
-  sanitizeReconstructionOptions,
-  upsampleVisibility,
-} from "./shadow-reconstruct";
-import {
-  sanitizeAngularRadius,
-  sanitizeShadowResolution,
-  sanitizeShadowSamples,
-  shadowDecimation,
-} from "./shadow-sampling";
+import { refineHardEdgeVisibility, sanitizeReconstructionOptions } from "./shadow-reconstruct";
+import { sanitizeAngularRadius, sanitizeShadowSamples } from "./shadow-sampling";
 
 /** Which display-field stage produced `DisplayVisibility.display`. */
-export type DisplayVisibilityStage = "raw" | "soft" | "hard" | "upsample";
+export type DisplayVisibilityStage = "raw" | "hard";
 
 export interface DisplayVisibility {
-  /**
-   * The raw visibility field: full resolution, or the half-resolution soft
-   * raster (`decimation` 2, `ceil(W / 2) x ceil(H / 2)`).
-   */
+  /** The raw (render-resolution) sweep visibility field. */
   readonly raw: HostBuffer;
   /** The render-extent field lighting/presentation consume. */
   readonly display: HostBuffer;
-  /** Raw raster decimation (1 = full resolution, 2 = half resolution). */
-  readonly decimation: 1 | 2;
-  /** The display-field stage that ran (`raw` = reconstruction bypassed). */
+  /** Always 1 since phase 3-1 (the half-resolution raster was removed). */
+  readonly decimation: 1;
+  /** The display-field stage that ran (`raw` = no post-process). */
   readonly stage: DisplayVisibilityStage;
 }
 
@@ -36,12 +23,11 @@ export interface DisplayVisibility {
  * The CPU display-visibility chain shared by `lightScene` and the WASM
  * fallback — the same branch the GPU pipeline takes:
  *
- * - soft path + `resolution: "half"` -> half-resolution raw march, then the
- *   mandatory upsample (`upsampleVisibility`, even with reconstruction
- *   disabled);
- * - otherwise the full-resolution raw march, then the soft value-bilateral
- *   reconstruction (soft path) or the hard ring refinement (hard path) when
- *   reconstruction is enabled with a positive radius, else the raw field.
+ * - the sweep visibility at render resolution (`computeVisibility`);
+ * - hard path with reconstruction enabled and a positive radius: the #53
+ *   ring edge refinement (`refineHardEdgeVisibility`);
+ * - otherwise (soft path, or reconstruction disabled) the raw field. Soft
+ *   sweeps are noise-free, so the soft bilateral filter no longer runs.
  */
 export function computeDisplayVisibility(
   scene: Scene,
@@ -53,32 +39,10 @@ export function computeDisplayVisibility(
   );
   const samples = sanitizeShadowSamples(options.samples);
   const softActive = angularRadius > 0 && samples > 1;
-  const decimation = shadowDecimation(
-    angularRadius,
-    samples,
-    sanitizeShadowResolution(options.resolution),
-  );
-  const raw = computeDecimatedVisibility(scene, height, options, decimation);
-  const guidance = { objectId: options.objectId, dpr: options.dpr };
-  if (decimation === 2) {
-    return {
-      raw,
-      display: upsampleVisibility(raw, height, guidance, options.reconstruction),
-      decimation,
-      stage: "upsample",
-    };
-  }
+  const raw = computeVisibility(scene, height, options);
   const reconstruction = sanitizeReconstructionOptions(options.reconstruction, options.dpr);
-  if (!reconstruction.enabled || reconstruction.radiusTexels <= 0) {
-    return { raw, display: raw, decimation, stage: "raw" };
+  if (softActive || !reconstruction.enabled || reconstruction.radiusTexels <= 0) {
+    return { raw, display: raw, decimation: 1, stage: "raw" };
   }
-  if (softActive) {
-    return {
-      raw,
-      display: reconstructVisibility(raw, height, guidance, options.reconstruction),
-      decimation,
-      stage: "soft",
-    };
-  }
-  return { raw, display: refineHardEdgeVisibility(raw), decimation, stage: "hard" };
+  return { raw, display: refineHardEdgeVisibility(raw), decimation: 1, stage: "hard" };
 }

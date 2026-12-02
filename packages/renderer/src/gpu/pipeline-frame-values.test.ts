@@ -375,23 +375,25 @@ describe("GpuScenePipeline — retained geometry-only GPU results", () => {
     return entries.filter((entry) => entry === `pipeline:${label}`).length;
   }
 
-  it("keeps the emissive light term, bloom horizontal pass, AO factor and shadow tile bounds across light-only frames", () => {
+  it("keeps the emissive light term, bloom horizontal pass, AO factor and shadow height pairs across light-only frames", () => {
     const { device, pipeline } = setup();
     const first = pipeline.render({ ...OPTIONS, scene: frame({}), dpr: 1, geometryGeneration: 1 });
     const firstWork = lastFramePipelines(device);
-    expect(first.shadow.tileBoundBuilds).toBe(1);
+    expect(first.shadow.packBuilds).toBe(1);
     const light = pipeline.render({ ...OPTIONS, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1 });
     expect(light.invalidation.reasons).toContain("light-direction");
-    expect(light.shadow.tileBoundBuilds).toBe(0);
+    expect(light.shadow.packBuilds).toBe(0);
     // light-direction frame: shadow march and reconstruction, then the
     // composite render passes (lighting + AO apply, then AA + emissive apply
     // + bloom vertical) — but no AO factor, no light term and no bloom
     // horizontal pass
     // (the profile counts the shadow stage as one dispatch either way)
     expect(light.frame.dispatchCount).toBe(first.frame.dispatchCount - 5 /* height */ - 1 /* normal */ - 3 /* AO factor, light term, bloom horizontal */);
-    // the recorded compute pipelines also drop the caster tile-bound build
+    // the recorded compute pipelines also drop the shadow pass's packed
+    // height pairs (retained per height field)
     expect(lastFramePipelines(device).length).toBe(firstWork.length - 10);
-    expect(count(lastFramePipelines(device), "ukibori-shadow-pass")).toBeGreaterThan(0);
+    expect(count(lastFramePipelines(device), "ukibori-shadow-sweep")).toBe(1);
+    expect(count(lastFramePipelines(device), "ukibori-shadow-pack")).toBe(0);
   });
 
   it("invalidates each retained result by its own inputs", () => {
@@ -429,7 +431,7 @@ describe("GpuScenePipeline — retained geometry-only GPU results", () => {
     const geometry = pipeline.render({ ...OPTIONS, scene: moved, dpr: 1 });
     expect(geometry.invalidation.reasons).toContain("scene");
     expect(geometry.frame.dispatchCount).toBe(steady);
-    expect(geometry.shadow.tileBoundBuilds).toBe(1);
+    expect(geometry.shadow.packBuilds).toBe(1);
   });
 
   it("phase 2-2: a light-only frame writes no full-resolution color buffer (composite render passes only)", () => {
@@ -438,11 +440,11 @@ describe("GpuScenePipeline — retained geometry-only GPU results", () => {
     const created = device.created.length;
     const light = pipeline.render({ ...OPTIONS, scene: frame(FRAME_VALUE_SEQUENCE[1]), dpr: 1, geometryGeneration: 1 });
     const log = device.encoders.at(-1)!.log;
-    // compute work: only the shadow march and its reconstruction; no
+    // compute work: only the shadow sweep and its reconstruction; no
     // lighting, AO apply, AA, emissive apply or bloom vertical kernels
     const computePipelines = log.filter((entry) => entry.startsWith("pipeline:"));
     expect(computePipelines.length).toBeGreaterThan(0);
-    expect(computePipelines.every((entry) => entry === "pipeline:ukibori-shadow-pass" || entry === "pipeline:ukibori-reconstruction-pass")).toBe(true);
+    expect(computePipelines.every((entry) => entry.startsWith("pipeline:ukibori-shadow-") || entry === "pipeline:ukibori-reconstruction-pass")).toBe(true);
     // AA on: lighting + AO into the r32uint intermediate, then AA + effects
     // + floor into the swapchain
     expect(log.filter((entry) => entry === "render")).toHaveLength(2);

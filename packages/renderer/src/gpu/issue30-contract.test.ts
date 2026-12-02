@@ -87,9 +87,11 @@ interface PolicyEntry {
 const policyEntries = POLICY_TABLE as PolicyEntry[];
 
 describe("#30 catalog — every fixture has explicit metadata", () => {
-  it("pins the catalog version and fixture totals (129 compute + 22 presentation)", () => {
-    expect(CATALOG_VERSION).toBe(13);
-    expect(catalog.computeFixtures.length).toBe(129);
+  it("pins the catalog version and fixture totals (127 compute + 22 presentation)", () => {
+    // v14 (phase 3-1): the half-resolution fixtures became default soft
+    // sweep fixtures and the two half-raster reconstruction variants went
+    expect(CATALOG_VERSION).toBe(14);
+    expect(catalog.computeFixtures.length).toBe(127);
     expect(catalog.presentationFixtures.length).toBe(22);
   });
 

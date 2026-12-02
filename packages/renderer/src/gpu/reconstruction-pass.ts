@@ -28,15 +28,12 @@ import type { LightingFieldBinding } from "./lighting-pass";
 import type { PresentationInputBinding } from "./presentation-pass";
 import {
   sanitizeReconstructionOptions,
-  upsampleTapRadius,
   RECONSTRUCTION_VALUE_SIGMA,
 } from "../shadow-reconstruct";
-import { decimatedExtent } from "../shadow-sampling";
 import type { ShadowReconstructionOptions } from "../shadow-reconstruct";
 import {
   RECONSTRUCTION_MODE_HARD,
   RECONSTRUCTION_MODE_SOFT,
-  RECONSTRUCTION_MODE_UPSAMPLE,
   RECONSTRUCTION_OUTPUT_BYTES_PER_TEXEL,
   RECONSTRUCTION_PARAMS_BYTE_LENGTH,
   RECONSTRUCTION_PASS_WGSL,
@@ -58,14 +55,10 @@ import {
  *   {0,1} raw hard field (a 1-texel display antialiasing ramp of dyadic
  *   k/16 values, compared with the CPU reference under the parity policy,
  *   docs/reports/PARITY_POLICY.md; raw bytes keep the historical contract).
- * - mode 2 (UPSAMPLE): the edge-aware upsample of the HALF-RESOLUTION soft
- *   raw raster (`ceil(W / 2) x ceil(H / 2)`) to the render extent of the
- *   height/objectId fields. It is mandatory for that raster, so it runs even
- *   when the options disable reconstruction (at the minimum tap radius 1).
  *
- * The pipeline selects the mode from the shadow path (soft vs hard, and the
- * soft raster resolution); the pass itself never inspects the shadow
- * options.
+ * The pipeline selects the mode from the shadow path; since phase 3-1 it
+ * dispatches only the hard mode (the soft sweep output is noise-free). The
+ * pass itself never inspects the shadow options.
  *
  * ## Inputs bound DIRECTLY (never copied)
  *
@@ -121,10 +114,8 @@ export interface ReconstructionPassInput {
   /**
    * #53 reconstruction mode: 0 = soft value-bilateral penumbra
    * reconstruction (the area-light path, default), 1 = hard ring-rule
-   * binomial edge refinement (the single-ray path), 2 = upsample of the
-   * half-resolution soft raster (`rawVisibility` is then
-   * `ceil(W / 2) x ceil(H / 2)` of the `W x H` height field). The mode
-   * selects the WGSL kernel; all mirror the CPU oracle in
+   * binomial edge refinement (the single-ray path). The mode selects the
+   * WGSL kernel; both mirror the CPU oracle in
    * `shadow-reconstruct.ts`.
    */
   readonly mode?: number;
@@ -163,10 +154,8 @@ export interface ReconstructionPassLastDispatch {
   readonly workgroupCountX: number;
   /** sanitized integer filter radius actually run (soft mode) */
   readonly radiusTexels: number;
-  /** #53 kernel mode actually run: 0 = soft bilateral, 1 = hard refinement, 2 = upsample */
+  /** #53 kernel mode actually run: 0 = soft bilateral, 1 = hard refinement */
   readonly mode: number;
-  /** mode 2 tap radius in half-resolution texels (0 in modes 0/1) */
-  readonly upsampleRadius: number;
 }
 
 export interface ReconstructionPassSnapshot {
@@ -273,18 +262,13 @@ export class ReconstructionPass {
    */
   dispatch(input: ReconstructionPassInput): ReconstructionPassDispatchStats {
     const { rawVisibility, height, objectId } = input;
-    // #53 mode: 0 = soft bilateral (default), 1 = hard ring-binomial, 2 =
-    // half-resolution upsample. The hard mode ignores radiusTexels/heightGate
-    // (fixed 3x3 ring semantics).
+    // #53 mode: 0 = soft bilateral (default), 1 = hard ring-binomial. The
+    // hard mode ignores radiusTexels/heightGate (fixed 3x3 ring semantics).
     const mode =
-      input.mode === RECONSTRUCTION_MODE_HARD
-        ? RECONSTRUCTION_MODE_HARD
-        : input.mode === RECONSTRUCTION_MODE_UPSAMPLE
-          ? RECONSTRUCTION_MODE_UPSAMPLE
-          : RECONSTRUCTION_MODE_SOFT;
+      input.mode === RECONSTRUCTION_MODE_HARD ? RECONSTRUCTION_MODE_HARD : RECONSTRUCTION_MODE_SOFT;
     this.assertFields(rawVisibility, height, objectId);
     // The output (render) extent is the guidance fields' extent; the raw
-    // field matches it, or is the half-resolution raster in mode 2.
+    // field matches it.
     const width = height.width;
     const h = height.height;
     const texelCount = width * h;
@@ -302,10 +286,8 @@ export class ReconstructionPass {
         `objectId extent ${objectId.width}x${objectId.height} != height extent ${width}x${h}`,
       );
     }
-    const expectedRawWidth =
-      mode === RECONSTRUCTION_MODE_UPSAMPLE ? decimatedExtent(width, 2) : width;
-    const expectedRawHeight =
-      mode === RECONSTRUCTION_MODE_UPSAMPLE ? decimatedExtent(h, 2) : h;
+    const expectedRawWidth = width;
+    const expectedRawHeight = h;
     if (rawVisibility.width !== expectedRawWidth || rawVisibility.height !== expectedRawHeight) {
       throw new Error(
         `rawVisibility extent ${rawVisibility.width}x${rawVisibility.height} != expected ` +
@@ -317,19 +299,13 @@ export class ReconstructionPass {
         ? input.dpr
         : 1;
     const options = sanitizeReconstructionOptions(input.options ?? {}, dpr);
-    // The half-resolution raster MUST be upsampled, so mode 2 never bypasses
-    // (its tap radius has the floor 1); modes 0/1 are skipped by the caller.
-    if (
-      mode !== RECONSTRUCTION_MODE_UPSAMPLE &&
-      (!options.enabled || options.radiusTexels <= 0)
-    ) {
+    // A bypassed filter is skipped by the caller.
+    if (!options.enabled || options.radiusTexels <= 0) {
       throw new Error(
         "reconstruction pass dispatched with the filter bypassed: callers must skip " +
           "the stage instead (the raw field keeps the historical bytes)",
       );
     }
-    const upsampleRadius =
-      mode === RECONSTRUCTION_MODE_UPSAMPLE ? upsampleTapRadius(options) : 0;
     const region = assertBandRegion(input.region, h);
     const bandRows = region === null ? h : region.y1 - region.y0 + 1;
     const bandTexels = width * bandRows;
@@ -389,7 +365,7 @@ export class ReconstructionPass {
 
     let submissions = 0;
     if (chunks === null) {
-      this.packUniform(width, h, options, yOffset, regionEnd, mode, rawVisibility.width, rawVisibility.height, upsampleRadius);
+      this.packUniform(width, h, options, yOffset, regionEnd, mode);
       this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
       const encoder = stageEncoder(this.device, input.recorder, "ukibori-reconstruction-pass");
       const pass = encoder.beginComputePass(
@@ -413,9 +389,6 @@ export class ReconstructionPass {
           chunkYOffset,
           chunkYOffset + chunk.texels,
           mode,
-          rawVisibility.width,
-          rawVisibility.height,
-          upsampleRadius,
         );
         this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
         const encoder = stageEncoder(this.device, input.recorder, "ukibori-reconstruction-pass");
@@ -436,7 +409,6 @@ export class ReconstructionPass {
       workgroupCountX: dispatchCountX,
       radiusTexels: options.radiusTexels,
       mode,
-      upsampleRadius,
     };
     this.lastOptions = options;
     this.lastDpr = dpr;
@@ -631,9 +603,6 @@ export class ReconstructionPass {
     yOffset: number,
     regionEnd: number,
     mode: number,
-    lowWidth: number,
-    lowHeight: number,
-    upsampleRadius: number,
   ): void {
     const view = new DataView(this.uniformBytes.buffer);
     view.setUint32(0, width, true);
@@ -648,14 +617,12 @@ export class ReconstructionPass {
     // #53 value-bilateral sigma (soft mode only; the CPU oracle weighs from
     // the same f32 constant).
     view.setFloat32(24, Math.fround(RECONSTRUCTION_VALUE_SIGMA), true);
-    // #53 mode: 0 = soft bilateral, 1 = hard ring-rule binomial refinement,
-    // 2 = half-resolution upsample.
+    // #53 mode: 0 = soft bilateral, 1 = hard ring-rule binomial refinement.
     view.setUint32(28, mode, true);
-    // mode 2 raw raster extent and tap radius (raw extent == render extent
-    // and radius 0 in modes 0/1).
-    view.setUint32(32, lowWidth, true);
-    view.setUint32(36, lowHeight, true);
-    view.setUint32(40, upsampleRadius, true);
+    // reserved (formerly the half-resolution upsample's extent and radius)
+    view.setUint32(32, 0, true);
+    view.setUint32(36, 0, true);
+    view.setUint32(40, 0, true);
     view.setUint32(44, 0, true);
   }
 

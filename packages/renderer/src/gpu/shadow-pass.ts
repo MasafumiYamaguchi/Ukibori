@@ -14,7 +14,7 @@ import {
 } from "./layout";
 import type { GpuBufferLike, SceneBindings } from "./uploader";
 import type { BandRegion } from "./tiles";
-import { assertBandRegion, planDispatchChunks } from "./tiles";
+import { assertBandRegion } from "./tiles";
 import type { GpuTimestampWritesLike } from "./timestamp-profiler";
 import { validatedHeaderFor } from "./validate";
 import type { ValidatedSceneToken } from "./validate";
@@ -27,11 +27,8 @@ import {
 } from "./height-pass";
 import type {
   GpuBindGroupLayoutLike,
-  GpuBindGroupLike,
   GpuComputeDeviceLike,
-  GpuComputePassEncoderLike,
   GpuComputePipelineLike,
-  GpuLimitsLike,
   GpuPipelineLayoutLike,
   GpuShaderModuleLike,
   HeightPassProvenance,
@@ -39,149 +36,71 @@ import type {
 } from "./height-pass";
 import type { ShadowOptions } from "../shadow";
 import {
-  computeSoftSampleDirectionVariants,
-  decimatedExtent,
+  computeShadowSweepDirections,
+  planShadowSweeps,
   sanitizeAngularRadius,
-  sanitizeShadowResolution,
   sanitizeShadowSamples,
-  shadowDecimation,
 } from "../shadow-sampling";
-import type { ShadowResolution } from "../shadow-sampling";
+import type { ShadowResolution, ShadowSweepFramePlan } from "../shadow-sampling";
 import {
-  MAX_SHADOW_STEP_COUNT,
-  SHADOW_KERNEL_VARIANTS,
-  SHADOW_MAX_SAMPLES,
+  SHADOW_FINALIZE_WGSL,
+  SHADOW_FINALIZE_WORKGROUP_SIZE,
+  SHADOW_TILE,
+  SHADOW_PACK_WGSL,
+  shadowPlaneWords,
+  SHADOW_MAX_ELEVATIONS,
+  SHADOW_MAX_SWEEPS,
   SHADOW_OUTPUT_BYTES_PER_TEXEL,
   SHADOW_PARAMS_BYTE_LENGTH,
-  SHADOW_PASS_WGSL,
-  SHADOW_TILE_MAX_WGSL,
-  SHADOW_TILE_WORKGROUP_SIZE,
+  SHADOW_SWEEP_RECORD_BYTES,
+  SHADOW_SWEEP_WGSL,
   SHADOW_WORKGROUP_SIZE,
-  shadowTileCount,
 } from "./shadow-pass-wgsl";
 
 /**
- * #27 GPU shadow visibility stage — a real WebGPU compute pass that
- * produces the reusable, GPU-resident hard shadow visibility field from the
- * #25 height/ownership data with NO height/ownership/visibility readback in
- * normal execution. The CPU implementation (`shadow.ts`) stays as the
- * reference and fallback; this module mirrors it exactly (see the fixed
- * semantics in `shadow-pass-wgsl.ts`).
+ * GPU shadow visibility stage (phase 3-1: height-field SWEEPS) — a WebGPU
+ * compute pass that produces the GPU-resident visibility field from the #25
+ * height / caster-height / object-id fields with no readback. The CPU
+ * reference is `shadow.ts` (`computeVisibility`); the shared sweep plan comes
+ * from `planShadowSweeps`, so both walk identical lines with identical f32
+ * slopes. See `shadow-pass-wgsl.ts` for the kernels.
  *
- * ## Direct #25/#24 bindings
+ * ## One compute pass
  *
- * `dispatch()` binds the EXACT `HeightPass.getSnapshot()` height,
- * casterHeight and objectId buffers (built with
- * `shadowHeightBindingsFromHeightPass`, never copied into new input
- * allocations) plus the exact uploaded surface records
- * (`input.bindings.surfaces`), which are consulted ONLY for the
- * `FLAG_RECEIVES_SHADOW` bit. These fields are never copied into
- * JavaScript arrays or replacement GPU inputs.
+ * 0. pack (only when the height fields changed since the last build): the
+ *    (caster, receiver) height pairs in row-major and column-major layout,
+ *    retained across light-only frames;
+ * 1. sweep: one invocation per (sweep, line) — `ceil(totalLines / 64)`
+ *    workgroups — writing per-step occlusion bits into per-sweep bit planes
+ *    (line layout, no atomics; skipped when the scene has no casting
+ *    surface);
+ * 2. finalize: one invocation per texel, which gathers the bits of every
+ *    sweep into the f32 visibility (receiver rules applied).
  *
- * ## Provenance / structural checks before ANY device call
+ * The output is always the full render extent: a shadow reaches far along
+ * the light, and the sweep costs the same for any band, so a #32 band
+ * `region` is accepted and ignored (the whole field is recomputed; texels
+ * outside the band come out identical to what a full frame computes).
  *
- * In order, before any allocation/write/pipeline/bind-group/encoder call:
+ * ## Validation before any device call
  *
- * 1. strict byte-level `validateEncodedScene` (rejected with the collected
- *    errors)
- * 2. `bindings.provenance` must be the exact `scene.bytes` object (O(1)
- *    identity), and `bindings.sceneByteLength` must equal the header total
- * 3. the surfaces section byte length must equal
- *    `surfaceCount * SURFACE_STRIDE` and the buffer must be large enough
- * 4. height/casterHeight/objectId must share the exact per-dispatch
- *    `HeightPassSnapshot.provenance` object, whose `sceneBytes` must be the
- *    exact `scene.bytes`; this rejects FOREIGN scenes and MIXED fields from
- *    separate dispatches of the same scene before any device call
- * 5. render width/height positive integers; the render texel count must
- *    fit safe integers and u32 (it is packed into the uniform and used by
- *    in-shader u32 products)
- * 6. the height/casterHeight/objectId bindings must match the header
- *    extent (width/height), their formats (`f32`/`u32`), logical byte
- *    lengths (`width * height * 4`) and STORAGE usage, and their buffer
- *    sizes must cover the logical bytes
- * 7. workgroup-size limits (`maxComputeWorkgroupSizeX`,
- *    `maxComputeInvocationsPerWorkgroup`) and dispatch-count limits
- *    (`maxComputeWorkgroupsPerDimension`)
- * 8. every explicit storage binding range is bounded by
- *    `maxStorageBufferBindingSize`, and pass-owned allocations are also
- *    bounded by `maxBufferSize`
- * 9. the sanitized march `stepCount` must be within `MAX_SHADOW_STEP_COUNT`
- *    (a scene so large that even the stable defaults exceed the cap is
- *    rejected before any device call, and a custom step that rounds to
- *    zero or forces an absurd step count already fell back to the default)
+ * Unchanged from the ray-march pass: strict scene validation, binding
+ * provenance (exact scene bytes, one HeightPass dispatch for every field),
+ * extents / formats / usages / sizes of the height fields, the surfaces
+ * section, storage binding and allocation limits.
  *
- * ## Effective option sanitization (documented and pinned by tests)
+ * ## Options
  *
- * `sanitizeShadowOptions` maps each option to a finite f32 value. Every
- * option is judged AFTER f32 rounding (`Math.fround`):
+ * `sanitizeShadowOptions` maps the options to finite f32 values: `bias`
+ * (default 0.5, >= 0), `maxDistance` (default `sceneDiagonal / |L.xy|`),
+ * `samples` ({1,4,8,16}, default 4). `stepSize` and `resolution` are
+ * deprecated and ignored (reported as 0.5 / "full").
  *
- * - non-finite raw values (NaN, +/-Infinity) fall back to the stable
- *   default (`stepSize` 0.5, `bias` f32(0.5), `maxDistance`
- *   `sceneDiagonal / |L.xy|` when `|L.xy| > 1e-6`, else `sceneDiagonal`)
- * - raw finite values that round to a non-finite f32 fall back (they
- *   cannot be packed into a finite f32)
- * - `stepSize`/`maxDistance` must round strictly positive and `bias`
- *   non-negative, else the default is used; a step that would require more
- *   than `MAX_SHADOW_STEP_COUNT` iterations (e.g. a positive subnormal)
- *   also falls back to 0.5 so a zero/underflowed value can never create a
- *   non-terminating WGSL loop
- * - representable finite values are rounded to f32 and packed into the
- *   uniform little-endian
+ * ## Retention
  *
- * ## Conservative maxCasterHeight (no GPU readback)
- *
- * `maxCasterHeight = max(f32(elevation) + f32(thickness))` over the CASTING
- * ABI surface records is derived from the already CPU-resident, strictly
- * validated `scene.bytes` (host-side DataView reads; the f32 sums use the
- * exact packed values, so the bound equals the shader's f32 flat-top
- * value). The GPU height field is NEVER scanned on the host. Because it is
- * an upper bound on every caster-field sample, the early-exit test
- * `rayZ > maxCasterHeight + bias` cannot change visibility.
- *
- * ## Output
- *
- * One tightly packed row-major scalar f32 per OUTPUT texel
- * (`SHADOW_OUTPUT_BYTES_PER_TEXEL = 4` logical bytes per texel). The output
- * raster is the render extent, except on the SOFT path with the sanitized
- * `resolution: "half"` (the default), where it is the half-resolution
- * `ceil(W / 2) x ceil(H / 2)` raster whose texel `(ox, oy)` holds exactly the
- * full-resolution value of render texel `(2ox, 2oy)` (see `shadowDecimation`);
- * the reconstruction pass's upsample mode brings it back to the render
- * extent. The snapshot reports `decimation` and the output extent. The
- * production allocation is `STORAGE | COPY_SRC | COPY_DST`, never mapped,
- * and exposed through the stable read-only snapshot. Normal-frame execution
- * performs only a uniform upload and a compute submission — no map, no
- * readback. Updating only shadow options rewrites the bounded uniform and
- * redispatches; all input/output allocations and the cached pipeline are
- * reused.
- *
- * ## #48 marcher acceleration
- *
- * The WGSL marcher clips each direction to its exact in-bounds integer-step
- * prefix with a monotone binary search. It also receives a conservative union
- * AABB of casting surface footprints (packed into the direction table's w
- * padding lanes) and skips empty-space bilinear reads when the zero base plane
- * cannot occlude. These are conservative hints only: the caster height field
- * remains the source of truth and the retained/partial scheduling contract is
- * unchanged.
- *
- * ## Tile empty-space skip
- *
- * Every dispatch (full frame, band and limit-split alike) first rebuilds a
- * small pass-owned `casterTileMax` buffer — one conservative caster-height
- * upper bound per `SHADOW_TILE_SIZE`-square tile — from the bound caster
- * field, in the SAME compute pass right before the march dispatch (on a
- * limit-split frame, inside the first chunk's pass, so it completes before
- * any march chunk). Nothing is retained across dispatches, so a stale bound
- * can never be read. The march binds it read-only and skips rising-ray steps
- * the bound proves lit; see `shadow-pass-wgsl.ts` for the proof.
- *
- * ## Structural device interface
- *
- * The class drives the same narrow structural `GpuComputeDeviceLike` mirror
- * as `HeightPass` (the real `GPUDevice` cast is the only boundary; the Node
- * test mock implements the same surface, so no fabricated WebGPU methods
- * exist).
+ * The packed (caster, receiver) height pairs are retained while the HeightPass
+ * provenance (one per height dispatch) and the buffers are unchanged. Every
+ * bit-plane word a texel maps to is rewritten each frame (no clearing).
  */
 export const SHADOW_PASS_OUTPUT_USAGE =
   GPU_USAGE_STORAGE | GPU_USAGE_COPY_SRC | GPU_USAGE_COPY_DST;
@@ -198,7 +117,7 @@ const DEFAULT_MAX_WORKGROUPS = 65535;
 /** Smallest legal allocation for pass-owned buffers. */
 const MIN_PASS_ALLOCATION_BYTES = 16;
 
-const DEFAULT_STEP_SIZE = 0.5;
+const DEPRECATED_STEP_SIZE = 0.5;
 const DEFAULT_BIAS = 0.5;
 
 /** Host binding view of a #25 scalar field output (narrow structural type). */
@@ -225,20 +144,17 @@ export interface ShadowFieldBinding {
 
 /** Effective (sanitized + f32-rounded) shadow options actually dispatched. */
 export interface ShadowEffectiveOptions {
+  /** deprecated: always 0.5 (the sweep has no step option) */
   readonly stepSize: number;
   readonly bias: number;
   readonly maxDistance: number;
-  /** #41 sanitized area-light sample count ({1,4,8,16}; default 4) */
+  /** sanitized area-light sample count ({1,4,8,16}; default 4): azimuth sweeps */
   readonly samples: number;
-  /**
-   * Sanitized soft-shadow raster resolution (default `"half"`). Only
-   * effective on the soft path (see `shadowDecimation`), but it participates
-   * in the scheduler's option fingerprint either way.
-   */
+  /** deprecated: always "full" (the field is always render resolution) */
   readonly resolution: ShadowResolution;
 }
 
-/** Sanitization context: the #17-compatible stable defaults. */
+/** Sanitization context. */
 export interface ShadowSanitizeContext {
   /** logical scene diagonal in scene units (maxDistance default base) */
   readonly sceneDiagonal: number;
@@ -260,38 +176,24 @@ export interface ShadowPassInput {
   /** CPU-compatible shadow options; sanitized like the oracle */
   readonly options?: ShadowOptions;
   /**
-   * #32 optional dispatch region (inclusive RENDER texel rows): only those
-   * rows are computed — on a half-resolution soft raster, the output rows
-   * `floor(y0 / 2) .. floor(y1 / 2)` (every output row whose render row lies
-   * in the band, plus at most one recomputed row above it) (`ceil(bandTexels / SHADOW_WORKGROUP_SIZE)` workgroups;
-   * the in-shader index adds `y0 * width`), so texels outside the band are
-   * never written. The march samples the retained height fields outside the
-   * band (the scheduler guarantees they are unaffected). Bounds-safe by
-   * construction; `undefined` keeps the historical full-frame dispatch.
+   * #32 band (inclusive render rows). Validated and then IGNORED: the sweep
+   * always recomputes the whole field (identical values outside the band).
    */
   readonly region?: BandRegion;
   /** Optional real GPU timestamp-query writes for this compute pass. */
   readonly timestampWrites?: GpuTimestampWritesLike;
-  /**
-   * Frame recorder: encode into the frame's shared command encoder instead
-   * of submitting a per-pass encoder (`GpuScenePipeline` single submission).
-   */
+  /** Frame recorder: encode into the frame's shared command encoder. */
   readonly recorder?: GpuFrameRecorder;
-  /**
-   * Proof that `scene.bytes` was already strictly validated this frame
-   * (`validateSceneOnce`); an absent/untrusted token re-validates here.
-   */
+  /** Proof that `scene.bytes` was already strictly validated this frame. */
   readonly validated?: ValidatedSceneToken;
 }
 
 /** Stable read-only output binding for later lighting/presentation. */
 export interface ShadowOutputBinding {
-  /** GPU allocation (never undefined after the first dispatch) */
   readonly buffer: GpuBufferLike;
   /** logical bytes == 4 * width * height (tightly packed f32 scalars) */
   readonly byteLength: number;
   readonly format: "f32";
-  /** one tightly packed f32 scalar per texel */
   readonly channels: 1;
   /** `STORAGE | COPY_SRC | COPY_DST` */
   readonly usage: number;
@@ -300,45 +202,44 @@ export interface ShadowOutputBinding {
 export interface ShadowPassLastDispatch {
   readonly renderWidth: number;
   readonly renderHeight: number;
-  /** output raster decimation: 1 = render extent, 2 = half-resolution soft raster */
+  /** always 1 (render-resolution field) */
   readonly decimation: number;
-  /** output raster extent (`ceil(render extent / decimation)`) */
   readonly outputWidth: number;
   readonly outputHeight: number;
-  /** ceil(texels / SHADOW_WORKGROUP_SIZE) */
+  /** sweep workgroups (ceil(totalLines / SHADOW_WORKGROUP_SIZE); 0 without casters) */
   readonly workgroupCountX: number;
-  /** sanitized in-shader march iteration count (<= MAX_SHADOW_STEP_COUNT) */
+  /** finalize workgroups (grid stride over texels) */
+  readonly finalizeWorkgroups: number;
+  /** deprecated: 0 (no march steps) */
   readonly stepCount: number;
+  /** active sweeps / lines over all sweeps */
+  readonly sweepCount: number;
+  readonly lineCount: number;
+  /** whether any sweep had a finite maxDistance window */
+  readonly windowed: boolean;
   readonly surfaceCount: number;
   /** number of ABI surfaces with FLAG_CASTS_SHADOW */
   readonly casterSurfaceCount: number;
   /** host-derived conservative caster-top bound (f32) */
   readonly maxCasterHeight: number;
-  /** false when every invocation returns 1.0 without marching */
+  /** false when every texel is lit without sweeping */
   readonly hasCasters: boolean;
 }
 
 /** Stable read-only snapshot of the visibility field after the last dispatch. */
 export interface ShadowPassSnapshot {
-  /** render extent (the input fields' extent) */
   readonly width: number;
   readonly height: number;
   readonly dpr: number;
   readonly workgroupSize: number;
-  /** output raster decimation (1 = render extent, 2 = half-resolution soft raster) */
+  /** always 1 (render-resolution field) */
   readonly decimation: number;
-  /** output raster extent (`ceil(width / decimation) x ceil(height / decimation)`) */
   readonly outputWidth: number;
   readonly outputHeight: number;
   readonly output: ShadowOutputBinding;
-  /** the effective (sanitized, f32-rounded) options that ran */
   readonly options: ShadowEffectiveOptions;
   readonly lastDispatch: ShadowPassLastDispatch;
-  /**
-   * The per-HeightPass-dispatch provenance propagated from the #25 height
-   * bindings (#28): the lighting stage requires every field to share this
-   * exact token so foreign/mixed fields are rejected before any device call.
-   */
+  /** the per-HeightPass-dispatch provenance of the consumed height bindings */
   readonly provenance: HeightPassProvenance;
 }
 
@@ -346,47 +247,22 @@ export interface ShadowPassDispatchStats {
   readonly newAllocations: number;
   readonly allocationCount: number;
   readonly totalAllocationBytes: number;
-  /**
-   * The workgroup count THIS dispatch invocation actually dispatched:
-   * `ceil(bandTexels / SHADOW_WORKGROUP_SIZE)` for a partial band (== the
-   * single `dispatchWorkgroups` call), `ceil(fullTexels / WG)` for a full
-   * frame, and the LOGICAL band total on a limit-split chunked frame (the
-   * chunks tile the band; `submissions` reports the chunk count). Never the
-   * full-frame count of a partial band.
-   */
+  /** sweep workgroups dispatched (0 when the scene has no casters) */
   readonly workgroupCountX: number;
-  /**
-   * queue.submit calls performed by this dispatch: 1 on the historical
-   * single-submission path, more when the band was limit-split into
-   * sequential row chunks (`planDispatchChunks`). 0 when the work was
-   * recorded into a frame recorder (the pipeline submits the frame once).
-   */
+  /** queue.submit calls (0 when recorded into a frame recorder) */
   readonly submissions: number;
   /**
-   * Caster tile-bound builds encoded by this dispatch: 1 when the bounds
-   * were (re)built from the caster-height field, 0 when the retained bounds
-   * were reused (same height field). Absent on skipped-stage reports.
+   * Column-major height-field copies built by this dispatch: 1 when rebuilt
+   * (an x-major sweep runs and the height fields changed), 0 when retained or
+   * not needed. Absent on skipped-stage reports.
    */
-  readonly tileBoundBuilds?: number;
+  readonly packBuilds?: number;
 }
 
 /**
- * Sanitize `ShadowOptions` to the effective values packed to the GPU (see
- * class docs for the policy). Defaults stay #17-compatible: `stepSize =
- * 0.5`, `bias = f32(0.5)`, `maxDistance = sceneDiagonal / |L.xy|` when
- * `|L.xy| > 1e-6`, else `sceneDiagonal`.
- *
- * Every option — INCLUDING the default/fallback `maxDistance` — is
- * f32-packed (`Math.fround`) BEFORE the step count, snapshot and uniform
- * are derived, so the snapshot's effective options, the packed uniform and
- * the in-shader termination count always agree exactly.
- *
- * Every raw option is judged AFTER f32 rounding (`Math.fround`): the
- * rounded value must be finite and preserve the required sign (strictly
- * positive for step/maxDistance, non-negative for bias), else the default
- * is used. A step whose packed f32 rounds to zero (or one that would
- * require more than `MAX_SHADOW_STEP_COUNT` iterations) falls back to 0.5,
- * so a non-terminating WGSL loop is impossible.
+ * Sanitize `ShadowOptions` to the effective values. `maxDistance` defaults
+ * to `sceneDiagonal / |L.xy|` (or `sceneDiagonal` for a vertical light);
+ * every value is judged after f32 rounding.
  */
 export function sanitizeShadowOptions(
   options: ShadowOptions = {},
@@ -395,28 +271,12 @@ export function sanitizeShadowOptions(
   const defaultMaxDistance = Math.fround(
     ctx.lightXYLength > 1e-6 ? ctx.sceneDiagonal / ctx.lightXYLength : ctx.sceneDiagonal,
   );
-  let maxDistance = sanitizeF32StrictPositive(options.maxDistance, defaultMaxDistance);
-  let stepSize = sanitizeF32StrictPositive(options.stepSize, DEFAULT_STEP_SIZE);
-  let stepCount = shadowStepCount(maxDistance, stepSize);
-  if (stepCount > MAX_SHADOW_STEP_COUNT) {
-    stepSize = DEFAULT_STEP_SIZE;
-    stepCount = shadowStepCount(maxDistance, stepSize);
-  }
-  if (stepCount > MAX_SHADOW_STEP_COUNT) {
-    maxDistance = defaultMaxDistance;
-    stepCount = shadowStepCount(maxDistance, stepSize);
-  }
   return {
-    stepSize,
+    stepSize: DEPRECATED_STEP_SIZE,
     bias: sanitizeF32NonNegative(options.bias, DEFAULT_BIAS),
-    maxDistance,
-    // #41 area-light sample count ({1,4,8,16}; default 4). Only effective
-    // when the scene light carries angularRadius > 0 (the shader's hard
-    // path ignores it), but the sanitized value participates in the
-    // scheduler's option fingerprint either way.
+    maxDistance: sanitizeF32StrictPositive(options.maxDistance, defaultMaxDistance),
     samples: sanitizeShadowSamples(options.samples),
-    // soft-shadow raster resolution (default "half"); same fingerprint rule
-    resolution: sanitizeShadowResolution(options.resolution),
+    resolution: "full",
   };
 }
 
@@ -447,29 +307,27 @@ export function shadowHeightBindingsFromHeightPass(snapshot: HeightPassSnapshot)
   };
 }
 
-type ShadowAllocationName = "uniform" | "outVisibility" | "casterTileMax";
+type ShadowAllocationName = "uniform" | "outVisibility" | "planes" | "fields";
 
 interface CachedShadowPipeline {
-  layout: GpuBindGroupLayoutLike;
-  pipelineLayout: GpuPipelineLayoutLike;
-  pipeline: GpuComputePipelineLike;
-  module: GpuShaderModuleLike;
-  /** caster tile-bound build (runs before the march in the same pass) */
-  tileLayout: GpuBindGroupLayoutLike;
-  tilePipelineLayout: GpuPipelineLayoutLike;
-  tilePipeline: GpuComputePipelineLike;
-  tileModule: GpuShaderModuleLike;
+  sweepLayout: GpuBindGroupLayoutLike;
+  sweepPipelineLayout: GpuPipelineLayoutLike;
+  sweepPipeline: GpuComputePipelineLike;
+  sweepModule: GpuShaderModuleLike;
+  finalizeLayout: GpuBindGroupLayoutLike;
+  finalizePipelineLayout: GpuPipelineLayoutLike;
+  finalizePipeline: GpuComputePipelineLike;
+  finalizeModule: GpuShaderModuleLike;
+  packLayout: GpuBindGroupLayoutLike;
+  packPipelineLayout: GpuPipelineLayoutLike;
+  packPipeline: GpuComputePipelineLike;
+  packModule: GpuShaderModuleLike;
 }
 
 interface CasterInfo {
   readonly hasCasters: boolean;
   readonly casterSurfaceCount: number;
   readonly maxCasterHeight: number;
-  /** conservative scene-space union of casting surface AABBs */
-  readonly minX: number;
-  readonly minY: number;
-  readonly maxX: number;
-  readonly maxY: number;
 }
 
 export class ShadowPass {
@@ -482,34 +340,31 @@ export class ShadowPass {
   private lastDpr = 0;
   private lastProvenance: HeightPassProvenance | null = null;
   private cached: CachedShadowPipeline | null = null;
-  private readonly marchGroup = new BindGroupCache();
-  private readonly tileGroupCache = new BindGroupCache();
+  private readonly sweepGroup = new BindGroupCache();
+  private readonly finalizeGroup = new BindGroupCache();
+  private readonly packGroup = new BindGroupCache();
   /**
-   * The caster tile-max bounds depend ONLY on the caster-height field (and
-   * its extent): they are rebuilt when the HeightPass provenance token (one
-   * per height dispatch, so a new token == a new height field), the caster
-   * buffer or the bounds allocation changed, and retained otherwise (light,
-   * option and angular-radius changes never touch them).
+   * The packed height pairs depend only on the height fields:
+   * rebuilt when the HeightPass provenance (one per height dispatch), an
+   * input buffer or the copy allocation changed, retained otherwise.
    */
-  private tileMaxSource: {
+  private packSource: {
     readonly provenance: HeightPassProvenance;
+    readonly height: GpuBufferLike;
     readonly casterHeight: GpuBufferLike;
-    readonly tileMax: GpuBufferLike;
+    readonly fields: GpuBufferLike;
     readonly width: number;
-    readonly height: number;
+    readonly height_: number;
   } | null = null;
-  /** tile-bound builds performed by the last dispatch (0 when retained) */
-  private lastTileBuilds = 0;
+  private lastPackBuilds = 0;
 
   constructor(private readonly device: GpuComputeDeviceLike) {}
 
   /**
-   * Compute the hard shadow visibility field for one #25 snapshot bound to
-   * the exact encoded scene/upload. Validation, limits and allocation
-   * bounds all run BEFORE any device call; execution then performs only a
-   * uniform upload and one compute submission (no map, no readback).
-   * Updating options reuses the same input/output allocations: it only
-   * re-packs the bounded uniform and reruns the pass.
+   * Compute the visibility field for one #25 snapshot bound to the exact
+   * encoded scene/upload. Validation, limits and allocation bounds run
+   * BEFORE any device call; execution is one uniform write and one compute
+   * pass (sweep + finalize).
    */
   dispatch(input: ShadowPassInput): ShadowPassDispatchStats {
     const scene = input.scene;
@@ -527,72 +382,60 @@ export class ShadowPass {
     }
     this.assertSurfacesSection(header.surfaceCount, input.bindings);
     this.assertExtent(header, scene.bytes, input);
+    assertBandRegion(input.region, header.renderHeight);
 
-    const parsed = header;
-    const texelCount = header.renderWidth * header.renderHeight;
-    const sceneDiagonal = Math.hypot(header.renderWidth / header.dpr, header.renderHeight / header.dpr);
-    const lightXYLength = Math.hypot(parsed.lightDirection.x, parsed.lightDirection.y);
+    const width = header.renderWidth;
+    const height = header.renderHeight;
+    const texelCount = width * height;
+    const lightXYLength = Math.hypot(header.lightDirection.x, header.lightDirection.y);
+    const sceneDiagonal = Math.hypot(width / header.dpr, height / header.dpr);
     const options = sanitizeShadowOptions(input.options, { sceneDiagonal, lightXYLength });
-    const stepCount = shadowStepCount(options.maxDistance, options.stepSize);
-    if (stepCount > MAX_SHADOW_STEP_COUNT) {
+    const angularRadius = sanitizeAngularRadius(header.lightAngularRadius);
+    const soft = angularRadius > 0 && options.samples > 1;
+    const caster = this.readCasterInfo(scene.bytes, header);
+    const plan = planShadowSweeps(
+      computeShadowSweepDirections(header.lightDirection, soft ? angularRadius : 0, soft ? options.samples : 1),
+      width,
+      height,
+      header.dpr,
+      options.maxDistance,
+      { maxCasterHeight: caster.maxCasterHeight, bias: options.bias },
+    );
+    if (plan.sweeps.length > SHADOW_MAX_SWEEPS || plan.elevations > SHADOW_MAX_ELEVATIONS) {
+      throw new Error(`shadow plan exceeds the uniform capacity (${plan.sweeps.length} sweeps, ${plan.elevations} elevations)`);
+    }
+    const windowed = plan.sweeps.some((s) => s.window !== 0);
+    let totalLines = 0;
+    let planeWords = 0;
+    const planeOffsets: number[] = [];
+    for (const sweep of plan.sweeps) {
+      totalLines += sweep.lineCount;
+      planeOffsets.push(planeWords);
+      planeWords += shadowPlaneWords(sweep.xMajor ? width : height, sweep.lineCount);
+    }
+
+    const sweepWorkgroups = caster.hasCasters ? Math.ceil(totalLines / SHADOW_WORKGROUP_SIZE) : 0;
+
+    const maxWorkgroups = this.assertDeviceLimits();
+    if (sweepWorkgroups > maxWorkgroups) {
       throw new Error(
-        `shadow step count ${stepCount} exceeds the termination cap ${MAX_SHADOW_STEP_COUNT}: ` +
-          `the scene diagonal/options are too large for a terminating march`,
+        `shadow sweep needs ${sweepWorkgroups} workgroups > maxComputeWorkgroupsPerDimension ${maxWorkgroups}`,
       );
     }
-    // #41 area-light sampling state: the light's angular radius comes from
-    // the encoded scene header (scene-level truth, f32-packed), the sample
-    // count from the sanitized options. A degenerate cone (radius 0 or a
-    // single sample) selects the hard path in the shader.
-    const angularRadius = sanitizeAngularRadius(parsed.lightAngularRadius);
-    const softActive = angularRadius > 0 && options.samples > 1;
-    // Output raster: the render extent, or the half-resolution soft raster
-    // (output texel (ox, oy) = render texel (2ox, 2oy)).
-    const decimation = shadowDecimation(angularRadius, options.samples, options.resolution);
-    const outWidth = decimatedExtent(header.renderWidth, decimation);
-    const outHeight = decimatedExtent(header.renderHeight, decimation);
-    const outTexelCount = outWidth * outHeight;
-    // #32 region dispatch: only the band rows are dispatched; the in-shader
-    // guard is the exclusive region end, so the band stays in bounds and its
-    // dispatch padding never writes a retained texel. The region names
-    // RENDER rows; on a decimated raster it maps to the output rows
-    // floor(y0 / d) .. floor(y1 / d) — a superset of the output rows whose
-    // render row lies in the band (the extra row above recomputes values the
-    // planner proved unchanged, so it is harmless) that is never empty.
-    const renderRegion = assertBandRegion(input.region, header.renderHeight);
-    const region =
-      renderRegion === null
-        ? null
-        : {
-            y0: Math.floor(renderRegion.y0 / decimation),
-            y1: Math.floor(renderRegion.y1 / decimation),
-          };
-    const bandRows = region === null ? outHeight : region.y1 - region.y0 + 1;
-    const bandTexels = outWidth * bandRows;
-    const dispatchCountX = Math.ceil(bandTexels / SHADOW_WORKGROUP_SIZE);
-    const yOffset = region === null ? 0 : region.y0 * outWidth;
-    // exclusive texel end of the dispatched region: 0 = full-frame sentinel;
-    // on a band the shader guard regionEnd != 0 && g >= regionEnd stops the
-    // dispatch padding from ever writing a retained texel outside the band
-    const regionEnd = region === null ? 0 : yOffset + bandTexels;
-    // The per-dimension workgroup cap applies to EVERY dispatch dimension;
-    // an oversized 1D dispatch is SPLIT into sequential band chunks (each
-    // re-packing its yOffset/regionEnd params before its own submission).
-    // null = the whole band fits one dispatch (historical path).
-    const maxWorkgroups = this.assertDeviceLimits(dispatchCountX);
-    const chunks = planDispatchChunks(
-      region === null ? 0 : region.y0,
-      region === null ? outHeight - 1 : region.y1,
-      outWidth,
-      SHADOW_WORKGROUP_SIZE,
-      maxWorkgroups,
+    const tilesX = Math.ceil(width / SHADOW_TILE);
+    const tilesY = Math.ceil(height / SHADOW_TILE);
+    if (tilesX > maxWorkgroups || tilesY > maxWorkgroups) {
+      throw new Error(`shadow pack tiles ${tilesX}x${tilesY} exceed maxComputeWorkgroupsPerDimension ${maxWorkgroups}`);
+    }
+    const finalizeWorkgroups = Math.max(
+      1,
+      Math.min(Math.ceil(texelCount / SHADOW_FINALIZE_WORKGROUP_SIZE), maxWorkgroups),
     );
-    const outputBytes = outTexelCount * SHADOW_OUTPUT_BYTES_PER_TEXEL;
+    const needsPack = caster.hasCasters && plan.sweeps.length > 0;
+    const fieldsBytes = texelCount * 2 * 8;
+    const outputBytes = texelCount * SHADOW_OUTPUT_BYTES_PER_TEXEL;
     const fieldBindingBytes = texelCount * 4;
-    const tileCount = shadowTileCount(header.renderWidth) * shadowTileCount(header.renderHeight);
-    const tileMaxBytes = tileCount * 4;
-    // Grid-stride build: never more workgroups than one dimension allows.
-    const tileWorkgroups = Math.min(Math.ceil(tileCount / SHADOW_TILE_WORKGROUP_SIZE), maxWorkgroups);
+    const planeBytes = Math.max(planeWords * 4, MIN_PASS_ALLOCATION_BYTES);
     const surfacesBindingBytes = Math.max(header.surfaceCount * SURFACE_STRIDE, SURFACE_STRIDE);
     this.assertStorageBindingsWithinLimit([
       ["height input", fieldBindingBytes],
@@ -600,186 +443,113 @@ export class ShadowPass {
       ["objectId input", fieldBindingBytes],
       ["surfaces input", surfacesBindingBytes],
       ["shadow output", outputBytes],
-      ["caster tile max", tileMaxBytes],
+      ["shadow bit planes", planeBytes],
+      ["shadow packed heights", fieldsBytes],
+
     ]);
     this.assertAllocationWithinLimits(SHADOW_PARAMS_BYTE_LENGTH, "params uniform");
     this.assertAllocationWithinLimits(outputBytes, "shadow output");
-    this.assertAllocationWithinLimits(tileMaxBytes, "caster tile max");
-
-    const caster = this.readCasterInfo(scene.bytes, header);
+    this.assertAllocationWithinLimits(planeBytes, "shadow bit planes");
 
     this.ensureAllocation("uniform", SHADOW_PARAMS_BYTE_LENGTH, GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST);
     this.ensureAllocation("outVisibility", outputBytes, SHADOW_PASS_OUTPUT_USAGE);
-    // COPY_SRC only so tests can inspect the bounds; never mapped.
-    this.ensureAllocation("casterTileMax", tileMaxBytes, GPU_USAGE_STORAGE | GPU_USAGE_COPY_SRC);
+    this.ensureAllocation("planes", planeBytes, GPU_USAGE_STORAGE);
+    this.assertAllocationWithinLimits(fieldsBytes, "shadow packed heights");
+    this.ensureAllocation("fields", fieldsBytes, GPU_USAGE_STORAGE | GPU_USAGE_COPY_SRC);
+
     const uniform = this.allocation("uniform");
-    const tileMax = this.allocation("casterTileMax");
-
+    const planes = this.allocation("planes");
+    const fields = this.allocation("fields");
     const cached = this.ensurePipeline();
-    const group = this.marchGroup.get(this.device, {
-      label: "ukibori-shadow-pass",
-      layout: cached.layout,
+    const sweepGroup = this.sweepGroup.get(this.device, {
+      label: "ukibori-shadow-sweep",
+      layout: cached.sweepLayout,
       entries: [
-        {
-          binding: 0,
-          resource: { buffer: uniform, size: SHADOW_PARAMS_BYTE_LENGTH },
-        },
-        // #25/#27 outputs are consumed DIRECTLY (narrow structural casts at
-        // this boundary, never copies into new input allocations).
-        {
-          binding: 1,
-          resource: { buffer: input.height.buffer, size: fieldBindingBytes },
-        },
-        {
-          binding: 2,
-          resource: { buffer: input.casterHeight.buffer, size: fieldBindingBytes },
-        },
-        {
-          binding: 3,
-          resource: { buffer: input.objectId.buffer, size: fieldBindingBytes },
-        },
-        // Uploaded surface records: only the receivesShadow flag is read.
-        {
-          binding: 4,
-          resource: { buffer: input.bindings.surfaces.buffer, size: surfacesBindingBytes },
-        },
-        {
-          binding: 5,
-          resource: { buffer: this.allocation("outVisibility"), size: outputBytes },
-        },
-        {
-          binding: 6,
-          resource: { buffer: tileMax, size: tileMaxBytes },
-        },
+        { binding: 0, resource: { buffer: uniform, size: SHADOW_PARAMS_BYTE_LENGTH } },
+        { binding: 1, resource: { buffer: fields, size: fieldsBytes } },
+        { binding: 2, resource: { buffer: planes, size: planeBytes } },
       ],
     });
-    const tileGroup = this.tileGroupCache.get(this.device, {
-      label: "ukibori-shadow-tile-max",
-      layout: cached.tileLayout,
+    const packGroup = this.packGroup.get(this.device, {
+      label: "ukibori-shadow-pack",
+      layout: cached.packLayout,
       entries: [
-        {
-          binding: 0,
-          resource: { buffer: uniform, size: SHADOW_PARAMS_BYTE_LENGTH },
-        },
-        {
-          binding: 1,
-          resource: { buffer: input.casterHeight.buffer, size: fieldBindingBytes },
-        },
-        {
-          binding: 2,
-          resource: { buffer: tileMax, size: tileMaxBytes },
-        },
+        { binding: 0, resource: { buffer: uniform, size: SHADOW_PARAMS_BYTE_LENGTH } },
+        { binding: 1, resource: { buffer: input.height.buffer, size: fieldBindingBytes } },
+        { binding: 2, resource: { buffer: input.casterHeight.buffer, size: fieldBindingBytes } },
+        { binding: 3, resource: { buffer: fields, size: fieldsBytes } },
       ],
     });
-    // The build reads only width/height from the uniform, which every chunk
-    // packs identically. A compute pass makes each dispatch its own usage
-    // scope, so the march dispatch that follows observes the build's writes.
-    const retainedTiles = this.tileMaxSource;
-    const buildTiles =
-      retainedTiles === null ||
-      retainedTiles.provenance !== input.casterHeight.provenance ||
-      retainedTiles.casterHeight !== input.casterHeight.buffer ||
-      retainedTiles.tileMax !== tileMax ||
-      retainedTiles.width !== header.renderWidth ||
-      retainedTiles.height !== header.renderHeight;
-    // A failed encode/submit must never leave bounds that were not rebuilt
+    const retained = this.packSource;
+    const buildPack =
+      needsPack &&
+      (retained === null ||
+        retained.provenance !== input.height.provenance ||
+        retained.height !== input.height.buffer ||
+        retained.casterHeight !== input.casterHeight.buffer ||
+        retained.fields !== fields ||
+        retained.width !== width ||
+        retained.height_ !== height);
+    // A failed encode/submit must never leave copies that were not rebuilt
     // marked as current.
-    if (buildTiles) this.tileMaxSource = null;
-    const encodeTileBuild = (pass: GpuComputePassEncoderLike): void => {
-      if (!buildTiles) return;
-      pass.setPipeline(cached.tilePipeline);
-      pass.setBindGroup(0, tileGroup);
-      pass.dispatchWorkgroups(tileWorkgroups);
-    };
+    if (buildPack) this.packSource = null;
+    const finalizeGroup = this.finalizeGroup.get(this.device, {
+      label: "ukibori-shadow-finalize",
+      layout: cached.finalizeLayout,
+      entries: [
+        { binding: 0, resource: { buffer: uniform, size: SHADOW_PARAMS_BYTE_LENGTH } },
+        { binding: 1, resource: { buffer: planes, size: planeBytes } },
+        { binding: 2, resource: { buffer: input.objectId.buffer, size: fieldBindingBytes } },
+        { binding: 3, resource: { buffer: input.bindings.surfaces.buffer, size: surfacesBindingBytes } },
+        { binding: 4, resource: { buffer: this.allocation("outVisibility"), size: outputBytes } },
+      ],
+    });
 
-    let submissions = 0;
-    // The cone directions are computed ONCE here — identical f32 components
-    // to the CPU oracle's array — so both backends march the same directions.
-    const sampleCount = softActive ? options.samples : 1;
-    // #43 ALL kernel variants' direction arrays — identical f32 components
-    // to the CPU oracle's per-variant arrays, so both backends trace byte-
-    // identical directions while each texel selects its variant through the
-    // mirrored integer hash.
-    const sampleDirVariants = softActive
-      ? computeSoftSampleDirectionVariants(parsed.lightDirection, angularRadius, options.samples)
-      : null;
-    if (chunks === null) {
-      // Historical frame: one params write + one encoder + one submission.
-      this.packUniform(header, parsed, options, stepCount, caster, yOffset, regionEnd, angularRadius, sampleCount, sampleDirVariants, decimation, outWidth);
-      this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-      const encoder = stageEncoder(this.device, input.recorder, "ukibori-shadow-pass");
-      const pass = encoder.beginComputePass(
-        input.timestampWrites === undefined
-          ? undefined
-          : { timestampWrites: input.timestampWrites },
-      );
-      encodeTileBuild(pass);
-      pass.setPipeline(cached.pipeline);
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(dispatchCountX);
-      pass.end();
-      submissions = endStage(this.device, input.recorder, encoder, false);
-    } else {
-      // Limit-split frame: queue operations execute in issue order, so each
-      // chunk's params write lands after the previous submission and before
-      // its own pass — each texel row is computed by exactly one chunk.
-      //
-      // Timestamps span the WHOLE stage across chunks: the beginning query
-      // lands on the FIRST chunk's pass and the end query on the LAST
-      // chunk's pass (identical to the single-chunk path when no split
-      // happens).
-      for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
-        const chunk = chunks[chunkIndex];
-        const chunkYOffset = chunk.y0 * outWidth;
-        this.packUniform(
-          header,
-          parsed,
-          options,
-          stepCount,
-          caster,
-          chunkYOffset,
-          chunkYOffset + chunk.texels,
-          angularRadius,
-          sampleCount,
-          sampleDirVariants,
-          decimation,
-          outWidth,
-        );
-        this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
-        const encoder = stageEncoder(this.device, input.recorder, "ukibori-shadow-pass");
-        const pass = encoder.beginComputePass(
-          chunkTimestampDescriptor(input.timestampWrites, chunkIndex === 0, chunkIndex === chunks.length - 1),
-        );
-        if (chunkIndex === 0) {
-          // Rebuilt once per dispatch, ahead of every march chunk.
-          encodeTileBuild(pass);
-        }
-        pass.setPipeline(cached.pipeline);
-        pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(chunk.workgroups);
-        pass.end();
-        submissions += endStage(this.device, input.recorder, encoder, true);
-      }
+    this.packUniform(header, options, plan, caster, totalLines, windowed, planeOffsets);
+    this.device.queue.writeBuffer(uniform, 0, this.uniformBytes);
+    const encoder = stageEncoder(this.device, input.recorder, "ukibori-shadow-pass");
+    const pass = encoder.beginComputePass(
+      input.timestampWrites === undefined ? undefined : { timestampWrites: input.timestampWrites },
+    );
+    if (buildPack) {
+      pass.setPipeline(cached.packPipeline);
+      pass.setBindGroup(0, packGroup);
+      pass.dispatchWorkgroups(tilesX, tilesY);
     }
-    if (buildTiles) {
-      this.tileMaxSource = {
-        provenance: input.casterHeight.provenance,
+    if (sweepWorkgroups > 0) {
+      pass.setPipeline(cached.sweepPipeline);
+      pass.setBindGroup(0, sweepGroup);
+      pass.dispatchWorkgroups(sweepWorkgroups);
+    }
+    pass.setPipeline(cached.finalizePipeline);
+    pass.setBindGroup(0, finalizeGroup);
+    pass.dispatchWorkgroups(finalizeWorkgroups);
+    pass.end();
+    const submissions = endStage(this.device, input.recorder, encoder, false);
+    if (buildPack) {
+      this.packSource = {
+        provenance: input.height.provenance,
+        height: input.height.buffer,
         casterHeight: input.casterHeight.buffer,
-        tileMax,
-        width: header.renderWidth,
-        height: header.renderHeight,
+        fields,
+        width,
+        height_: height,
       };
     }
-    this.lastTileBuilds = buildTiles ? 1 : 0;
+    this.lastPackBuilds = buildPack ? 1 : 0;
 
     this.lastDispatch = {
-      renderWidth: header.renderWidth,
-      renderHeight: header.renderHeight,
-      decimation,
-      outputWidth: outWidth,
-      outputHeight: outHeight,
-      workgroupCountX: dispatchCountX,
-      stepCount,
+      renderWidth: width,
+      renderHeight: height,
+      decimation: 1,
+      outputWidth: width,
+      outputHeight: height,
+      workgroupCountX: sweepWorkgroups,
+      finalizeWorkgroups,
+      stepCount: 0,
+      sweepCount: plan.sweeps.length,
+      lineCount: totalLines,
+      windowed,
       surfaceCount: header.surfaceCount,
       casterSurfaceCount: caster.casterSurfaceCount,
       maxCasterHeight: caster.maxCasterHeight,
@@ -788,32 +558,25 @@ export class ShadowPass {
     this.lastOptions = options;
     this.lastDpr = header.dpr;
     this.lastProvenance = input.height.provenance;
-
     const stats: ShadowPassDispatchStats = {
       newAllocations: this.newAllocations,
       allocationCount: this.allocations.size,
       totalAllocationBytes: sumOf(this.allocationSizes),
-      // #43 review: report the workgroup count THIS invocation actually
-      // dispatched (ceil(bandTexels / WG) on a partial band, matching
-      // lastDispatch.workgroupCountX and the other field passes; the LOGICAL
-      // band total on a limit-split chunked frame, with `submissions`
-      // reporting the chunk count) — never the full-frame count of a
-      // partial band.
-      workgroupCountX: dispatchCountX,
+      workgroupCountX: sweepWorkgroups,
       submissions,
-      tileBoundBuilds: this.lastTileBuilds,
+      packBuilds: this.lastPackBuilds,
     };
     this.newAllocations = 0;
     return stats;
   }
 
   /**
-   * Forget the retained caster tile bounds so the next dispatch rebuilds
-   * them (called by the pipeline when a frame failed before its recorded
-   * work was submitted).
+   * Forget the retained packed height pairs so the next dispatch
+   * rebuilds them (called by the pipeline when a frame failed before its
+   * recorded work was submitted).
    */
   discardRetained(): void {
-    this.tileMaxSource = null;
+    this.packSource = null;
   }
 
   /** Stable read-only snapshot; throws before the first successful dispatch. */
@@ -827,7 +590,7 @@ export class ShadowPass {
       height: this.lastDispatch.renderHeight,
       dpr: this.lastDpr,
       workgroupSize: SHADOW_WORKGROUP_SIZE,
-      decimation: this.lastDispatch.decimation,
+      decimation: 1,
       outputWidth: this.lastDispatch.outputWidth,
       outputHeight: this.lastDispatch.outputHeight,
       output: {
@@ -850,9 +613,10 @@ export class ShadowPass {
     }
     this.allocations.clear();
     this.allocationSizes.clear();
-    this.marchGroup.clear();
-    this.tileGroupCache.clear();
-    this.tileMaxSource = null;
+    this.sweepGroup.clear();
+    this.finalizeGroup.clear();
+    this.packGroup.clear();
+    this.packSource = null;
     this.newAllocations = 0;
     this.lastDispatch = null;
     this.lastOptions = null;
@@ -973,19 +737,15 @@ export class ShadowPass {
     }
   }
 
-  /**
-   * Device-capability checks. Returns the effective
-   * `maxComputeWorkgroupsPerDimension` so the caller can SPLIT an oversized
-   * 1D dispatch into sequential band chunks (`planDispatchChunks`) instead
-   * of failing.
-   */
-  private assertDeviceLimits(workgroupCountX: number): number {
+  /** Device-capability checks; returns `maxComputeWorkgroupsPerDimension`. */
+  private assertDeviceLimits(): number {
     const limits = this.device.limits;
     const maxWorkgroupX = positiveLimit(limits.maxComputeWorkgroupSizeX, 256);
     const maxInvocations = positiveLimit(limits.maxComputeInvocationsPerWorkgroup, 256);
-    if (SHADOW_WORKGROUP_SIZE > maxWorkgroupX || SHADOW_WORKGROUP_SIZE > maxInvocations) {
+    const largest = Math.max(SHADOW_WORKGROUP_SIZE, SHADOW_FINALIZE_WORKGROUP_SIZE, SHADOW_TILE * SHADOW_TILE);
+    if (largest > maxWorkgroupX || largest > maxInvocations) {
       throw new Error(
-        `workgroup size ${SHADOW_WORKGROUP_SIZE} exceeds device limits ` +
+        `workgroup size ${largest} exceeds device limits ` +
           `(maxComputeWorkgroupSizeX ${maxWorkgroupX}, ` +
           `maxComputeInvocationsPerWorkgroup ${maxInvocations})`,
       );
@@ -1026,55 +786,28 @@ export class ShadowPass {
   }
 
   /**
-   * Derive the conservative caster bound from the CPU-resident, strictly
-   * validated ABI surface records (never a GPU scan): `maxCasterHeight =
-   * max(f32(elevation) + f32(thickness))` over casting surfaces, summed in
-   * f64 and f32-rounded so the uniform equals the shader's f32 flat-top
-   * value. `hasCasters` drives the shader's no-caster early exit.
+   * The conservative caster bound and caster presence from the CPU-resident,
+   * strictly validated ABI surface records (never a GPU scan).
    */
   private readCasterInfo(
     bytes: Uint8Array,
     header: { surfaceCount: number },
   ): CasterInfo {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let hasCasters = false;
     let casterSurfaceCount = 0;
     let maxCasterHeight = 0;
-    let minX = Number.POSITIVE_INFINITY;
-    let minY = Number.POSITIVE_INFINITY;
-    let maxX = Number.NEGATIVE_INFINITY;
-    let maxY = Number.NEGATIVE_INFINITY;
     for (let i = 0; i < header.surfaceCount; i++) {
       const record = HEADER_SIZE + i * SURFACE_STRIDE;
       const flags = view.getUint32(record + SURFACE_OFFSET_FLAGS, true);
       if ((flags & FLAG_CASTS_SHADOW) === 0) {
         continue;
       }
-      hasCasters = true;
       casterSurfaceCount += 1;
       const elevation = view.getFloat32(record + SURFACE_OFFSET_ELEVATION, true);
       const thickness = view.getFloat32(record + SURFACE_OFFSET_THICKNESS, true);
       maxCasterHeight = Math.max(maxCasterHeight, Math.fround(elevation + thickness));
-      // SurfaceRecord.bounds is a validated conservative AABB of the
-      // transformed footprint.  The union is used only as an empty-space
-      // culling hint in the shadow shader; the caster field remains the sole
-      // source of occlusion truth.
-      minX = Math.min(minX, view.getFloat32(record + SURFACE_OFFSET_BOUNDS, true));
-      minY = Math.min(minY, view.getFloat32(record + SURFACE_OFFSET_BOUNDS + 4, true));
-      maxX = Math.max(maxX, view.getFloat32(record + SURFACE_OFFSET_BOUNDS + 8, true));
-      maxY = Math.max(maxY, view.getFloat32(record + SURFACE_OFFSET_BOUNDS + 12, true));
     }
-    return {
-      hasCasters,
-      casterSurfaceCount,
-      maxCasterHeight,
-      // Keep the no-caster sentinel finite because the values are packed into
-      // the uniform even though the shader exits before consulting them.
-      minX: hasCasters ? Math.fround(minX) : 0,
-      minY: hasCasters ? Math.fround(minY) : 0,
-      maxX: hasCasters ? Math.fround(maxX) : 0,
-      maxY: hasCasters ? Math.fround(maxY) : 0,
-    };
+    return { hasCasters: casterSurfaceCount > 0, casterSurfaceCount, maxCasterHeight };
   }
 
   // -- allocations ----------------------------------------------------------
@@ -1111,262 +844,138 @@ export class ShadowPass {
 
   private packUniform(
     header: { dpr: number; surfaceCount: number; renderWidth: number; renderHeight: number },
-    parsed: ReturnType<typeof parseHeader>,
     options: ShadowEffectiveOptions,
-    stepCount: number,
+    plan: ShadowSweepFramePlan,
     caster: CasterInfo,
-    yOffset: number,
-    regionEnd: number,
-    angularRadius: number,
-    sampleCount: number,
-    sampleDirVariants: Float32Array[] | null,
-    decimation: number,
-    outWidth: number,
+    totalLines: number,
+    windowed: boolean,
+    planeOffsets: readonly number[],
   ): void {
     const view = new DataView(this.uniformBytes.buffer);
+    this.uniformBytes.fill(0);
     view.setFloat32(0, header.dpr, true);
-    view.setFloat32(4, 0, true);
-    view.setFloat32(8, 0, true);
-    view.setFloat32(12, 0, true);
-    view.setFloat32(16, parsed.lightDirection.x, true);
-    view.setFloat32(20, parsed.lightDirection.y, true);
-    view.setFloat32(24, parsed.lightDirection.z, true);
-    view.setFloat32(28, 0, true);
-    view.setFloat32(32, options.stepSize, true);
-    view.setFloat32(36, options.bias, true);
-    view.setFloat32(40, options.maxDistance, true);
-    view.setFloat32(44, caster.maxCasterHeight, true);
-    view.setUint32(48, header.renderWidth, true);
-    view.setUint32(52, header.renderHeight, true);
-    view.setUint32(56, SHADOW_WORKGROUP_SIZE, true);
-    view.setUint32(60, header.surfaceCount, true);
-    view.setUint32(64, stepCount, true);
-    view.setUint32(68, caster.hasCasters ? 1 : 0, true);
-    view.setUint32(72, yOffset, true);
-    view.setUint32(76, regionEnd, true);
-    // #41/#43 area-light sampling state. On the hard path the shader ignores
-    // these fields (angularRadius 0 / sampleCount 1), and every variant's
-    // direction array is zero-filled.  The w lanes of the first four entries
-    // are reserved for the caster AABB culling hint; direction code consumes
-    // xyz only.
-    view.setFloat32(80, angularRadius, true);
-    view.setUint32(84, sampleCount, true);
-    // output raster decimation + width (the shader derives the output height)
-    view.setUint32(88, decimation, true);
-    view.setUint32(92, outWidth, true);
-    if (sampleDirVariants === null) {
-      for (let offset = 96; offset < SHADOW_PARAMS_BYTE_LENGTH; offset += 4) {
-        view.setFloat32(offset, 0, true);
+    view.setFloat32(4, options.bias, true);
+    view.setUint32(8, header.renderWidth, true);
+    view.setUint32(12, header.renderHeight, true);
+    view.setUint32(16, plan.sweeps.length, true);
+    view.setUint32(20, totalLines, true);
+    view.setUint32(24, windowed ? 1 : 0, true);
+    view.setUint32(28, caster.hasCasters ? 1 : 0, true);
+    view.setUint32(32, plan.litSamples, true);
+    view.setUint32(36, plan.totalSamples, true);
+    view.setUint32(40, plan.elevations, true);
+    view.setUint32(44, header.surfaceCount, true);
+    let lineOffset = 0;
+    plan.sweeps.forEach((sweep, s) => {
+      const o = 64 + s * SHADOW_SWEEP_RECORD_BYTES;
+      view.setInt32(o, sweep.slopeFixed, true);
+      view.setUint32(o + 4, sweep.xMajor ? 1 : 0, true);
+      view.setUint32(o + 8, sweep.up ? 1 : 0, true);
+      view.setUint32(o + 12, sweep.window, true);
+      view.setInt32(o + 16, sweep.lineMin, true);
+      view.setUint32(o + 20, sweep.lineCount, true);
+      view.setUint32(o + 24, lineOffset, true);
+      view.setUint32(o + 28, planeOffsets[s] ?? 0, true);
+      for (let e = 0; e < sweep.slopeSteps.length; e++) {
+        view.setFloat32(o + 32 + e * 4, sweep.slopeSteps[e], true);
       }
-    } else {
-      // Variant v's sample s packs at vec4 index v * SHADOW_MAX_SAMPLES + s
-      // (the exact index the WGSL `variantBase + s` lookup reads).
-      for (let v = 0; v < SHADOW_KERNEL_VARIANTS; v++) {
-        const dirs = sampleDirVariants[v];
-        for (let i = 0; i < SHADOW_MAX_SAMPLES; i++) {
-          const out = 96 + (v * SHADOW_MAX_SAMPLES + i) * 16;
-          const has = dirs !== undefined && i < sampleCount;
-          view.setFloat32(out, has ? dirs[i * 3] : 0, true);
-          view.setFloat32(out + 4, has ? dirs[i * 3 + 1] : 0, true);
-          view.setFloat32(out + 8, has ? dirs[i * 3 + 2] : 0, true);
-          view.setFloat32(out + 12, 0, true);
-        }
-      }
-    }
-    view.setFloat32(96 + 12, caster.minX, true);
-    view.setFloat32(112 + 12, caster.minY, true);
-    view.setFloat32(128 + 12, caster.maxX, true);
-    view.setFloat32(144 + 12, caster.maxY, true);
+      lineOffset += sweep.lineCount;
+    });
   }
 
-  // -- pipeline and bind group ----------------------------------------------
+  // -- pipelines ------------------------------------------------------------
 
   private ensurePipeline(): CachedShadowPipeline {
     if (this.cached !== null) {
       return this.cached;
     }
-    // Explicit layouts only (never layout: "auto"). Storage count per
-    // stage: the march binds 5 read-only (height, casterHeight, objectId,
-    // surfaces, casterTileMax) + 1 output = 6, the tile build 1 read-only +
-    // 1 read_write = 2; both are below the spec-minimum 8.
-    const layout = this.device.createBindGroupLayout({
-      label: "ukibori-shadow-pass",
+    const uniformEntry = {
+      binding: 0,
+      visibility: COMPUTE_STAGE_VISIBILITY,
+      buffer: { type: "uniform", hasDynamicOffset: false, minBindingSize: SHADOW_PARAMS_BYTE_LENGTH },
+    } as const;
+    const storage = (binding: number, type: "storage" | "read-only-storage", minBindingSize: number) =>
+      ({
+        binding,
+        visibility: COMPUTE_STAGE_VISIBILITY,
+        buffer: { type, hasDynamicOffset: false, minBindingSize },
+      }) as const;
+    const sweepLayout = this.device.createBindGroupLayout({
+      label: "ukibori-shadow-sweep",
       entries: [
-        {
-          binding: 0,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "uniform",
-            hasDynamicOffset: false,
-            minBindingSize: SHADOW_PARAMS_BYTE_LENGTH,
-          },
-        },
-        {
-          binding: 1,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "read-only-storage",
-            hasDynamicOffset: false,
-            minBindingSize: 4, // at least one f32 height texel
-          },
-        },
-        {
-          binding: 2,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "read-only-storage",
-            hasDynamicOffset: false,
-            minBindingSize: 4, // at least one f32 caster texel
-          },
-        },
-        {
-          binding: 3,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "read-only-storage",
-            hasDynamicOffset: false,
-            minBindingSize: 4, // at least one u32 object-id texel
-          },
-        },
-        {
-          binding: 4,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "read-only-storage",
-            hasDynamicOffset: false,
-            minBindingSize: SURFACE_STRIDE, // at least one SurfaceRecord
-          },
-        },
-        {
-          binding: 5,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "storage",
-            hasDynamicOffset: false,
-            minBindingSize: SHADOW_OUTPUT_BYTES_PER_TEXEL, // one f32 scalar
-          },
-        },
-        {
-          binding: 6,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "read-only-storage",
-            hasDynamicOffset: false,
-            minBindingSize: 4, // at least one f32 tile bound
-          },
-        },
+        uniformEntry,
+        storage(1, "read-only-storage", 8),
+        storage(2, "storage", 4),
       ],
     });
-    const module = this.device.createShaderModule({
-      code: SHADOW_PASS_WGSL,
-      label: "ukibori-shadow-pass",
-    });
-    const pipelineLayout = this.device.createPipelineLayout({
-      label: "ukibori-shadow-pass",
-      bindGroupLayouts: [layout],
-    });
-    const pipeline = this.device.createComputePipeline({
-      label: "ukibori-shadow-pass",
-      layout: pipelineLayout,
-      compute: { module, entryPoint: "main" },
-    });
-    const tileLayout = this.device.createBindGroupLayout({
-      label: "ukibori-shadow-tile-max",
+    const packLayout = this.device.createBindGroupLayout({
+      label: "ukibori-shadow-pack",
       entries: [
-        {
-          binding: 0,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "uniform",
-            hasDynamicOffset: false,
-            minBindingSize: SHADOW_PARAMS_BYTE_LENGTH,
-          },
-        },
-        {
-          binding: 1,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "read-only-storage",
-            hasDynamicOffset: false,
-            minBindingSize: 4, // at least one f32 caster texel
-          },
-        },
-        {
-          binding: 2,
-          visibility: COMPUTE_STAGE_VISIBILITY,
-          buffer: {
-            type: "storage",
-            hasDynamicOffset: false,
-            minBindingSize: 4, // at least one f32 tile bound
-          },
-        },
+        uniformEntry,
+        storage(1, "read-only-storage", 4),
+        storage(2, "read-only-storage", 4),
+        storage(3, "storage", 8),
       ],
     });
-    const tileModule = this.device.createShaderModule({
-      code: SHADOW_TILE_MAX_WGSL,
-      label: "ukibori-shadow-tile-max",
+    const finalizeLayout = this.device.createBindGroupLayout({
+      label: "ukibori-shadow-finalize",
+      entries: [
+        uniformEntry,
+        storage(1, "read-only-storage", 4),
+        storage(2, "read-only-storage", 4),
+        storage(3, "read-only-storage", SURFACE_STRIDE),
+        storage(4, "storage", SHADOW_OUTPUT_BYTES_PER_TEXEL),
+      ],
     });
-    const tilePipelineLayout = this.device.createPipelineLayout({
-      label: "ukibori-shadow-tile-max",
-      bindGroupLayouts: [tileLayout],
+    const sweepModule = this.device.createShaderModule({ code: SHADOW_SWEEP_WGSL, label: "ukibori-shadow-sweep" });
+    const finalizeModule = this.device.createShaderModule({ code: SHADOW_FINALIZE_WGSL, label: "ukibori-shadow-finalize" });
+    const sweepPipelineLayout = this.device.createPipelineLayout({
+      label: "ukibori-shadow-sweep",
+      bindGroupLayouts: [sweepLayout],
     });
-    const tilePipeline = this.device.createComputePipeline({
-      label: "ukibori-shadow-tile-max",
-      layout: tilePipelineLayout,
-      compute: { module: tileModule, entryPoint: "main" },
+    const finalizePipelineLayout = this.device.createPipelineLayout({
+      label: "ukibori-shadow-finalize",
+      bindGroupLayouts: [finalizeLayout],
+    });
+    const sweepPipeline = this.device.createComputePipeline({
+      label: "ukibori-shadow-sweep",
+      layout: sweepPipelineLayout,
+      compute: { module: sweepModule, entryPoint: "main" },
+    });
+    const packModule = this.device.createShaderModule({ code: SHADOW_PACK_WGSL, label: "ukibori-shadow-pack" });
+    const packPipelineLayout = this.device.createPipelineLayout({
+      label: "ukibori-shadow-pack",
+      bindGroupLayouts: [packLayout],
+    });
+    const packPipeline = this.device.createComputePipeline({
+      label: "ukibori-shadow-pack",
+      layout: packPipelineLayout,
+      compute: { module: packModule, entryPoint: "main" },
+    });
+    const finalizePipeline = this.device.createComputePipeline({
+      label: "ukibori-shadow-finalize",
+      layout: finalizePipelineLayout,
+      compute: { module: finalizeModule, entryPoint: "main" },
     });
     this.cached = {
-      layout,
-      pipelineLayout,
-      pipeline,
-      module,
-      tileLayout,
-      tilePipelineLayout,
-      tilePipeline,
-      tileModule,
+      sweepLayout,
+      sweepPipelineLayout,
+      sweepPipeline,
+      sweepModule,
+      finalizeLayout,
+      finalizePipelineLayout,
+      finalizePipeline,
+      finalizeModule,
+      packLayout,
+      packPipelineLayout,
+      packPipeline,
+      packModule,
     };
     return this.cached;
   }
 }
 
 // -- helpers ----------------------------------------------------------------
-
-function shadowStepCount(maxDistance: number, stepSize: number): number {
-  const quotient = maxDistance / stepSize;
-  if (!Number.isFinite(quotient) || quotient <= 0) {
-    return MAX_SHADOW_STEP_COUNT + 1;
-  }
-  const count = Math.floor(quotient);
-  return Number.isSafeInteger(count) ? count : MAX_SHADOW_STEP_COUNT + 1;
-}
-
-/**
- * Timestamp descriptor for ONE chunk of a limit-split stage: the beginning
- * query is recorded only by the first chunk's pass and the end query only by
- * the last chunk's pass, so the profiler measures the whole stage exactly
- * like the unsplit single-pass path. Mirrors height-pass's
- * `timestampDescriptor` semantics.
- */
-function chunkTimestampDescriptor(
-  writes: GpuTimestampWritesLike | undefined,
-  isFirstChunk: boolean,
-  isLastChunk: boolean,
-): { readonly timestampWrites: GpuTimestampWritesLike } | undefined {
-  if (writes === undefined || (!isFirstChunk && !isLastChunk)) {
-    return undefined;
-  }
-  return {
-    timestampWrites: {
-      querySet: writes.querySet,
-      ...(isFirstChunk && writes.beginningOfPassWriteIndex !== undefined
-        ? { beginningOfPassWriteIndex: writes.beginningOfPassWriteIndex }
-        : {}),
-      ...(isLastChunk && writes.endOfPassWriteIndex !== undefined
-        ? { endOfPassWriteIndex: writes.endOfPassWriteIndex }
-        : {}),
-    },
-  };
-}
 
 function sanitizeF32StrictPositive(v: number | undefined, fallback: number): number {
   if (typeof v !== "number" || !Number.isFinite(v)) {

@@ -58,7 +58,7 @@ import { runDynamicMaterialParity } from "./dynamic-material-parity.mjs";
 import { runBasePlaneParity } from "./base-plane-parity.mjs";
 import { runCompositeParity } from "./composite-parity.mjs";
 import { runLargeMaskSdfParity } from "./large-mask-sdf-parity.mjs";
-import { runTileSkipShadowParity } from "./tile-skip-shadow-parity.mjs";
+import { runSweepShadowParity } from "./sweep-shadow-parity.mjs";
 import { runFrameValuesParity } from "./frame-values-parity.mjs";
 import { runEmissiveEffectsParity } from "./emissive-effects-parity.mjs";
 import { createOracle } from "./oracle.mjs";
@@ -67,6 +67,7 @@ import {
   FINAL_IMAGE_POLICY,
   PARITY_POLICY_VERSION,
   VISIBILITY_POLICY,
+  budgetFor,
   compareExactValues,
   createParityLedger,
 } from "./parity-policy.mjs";
@@ -689,17 +690,12 @@ async function runFixture(device, fixture) {
         dpr,
         shadowSnapshot.options,
         fixture.shadowThresholdExact === true,
+        budgetFor(fixture, "visibility"),
       );
-      // Half-resolution soft raster: the GPU output is the decimated raster
-      // (decimation derived independently on the CPU side and cross-checked
-      // against the pass snapshot); the raw comparison stays EXACT.
-      const decimation = oracle.shadowDecimationFor(fixture.scene, shadowSnapshot.options);
-      if (shadowSnapshot.decimation !== decimation) {
-        throw new Error(
-          `shadow decimation ${shadowSnapshot.decimation} != oracle decimation ${decimation}`,
-        );
+      // Phase 3-1: the sweep output is always the render extent.
+      if (shadowSnapshot.decimation !== 1) {
+        throw new Error(`shadow decimation ${shadowSnapshot.decimation} != 1`);
       }
-      const halfResolution = decimation === 2;
       result.shadowTexels = shadowSnapshot.outputWidth * shadowSnapshot.outputHeight;
       result.shadow = oracle.compareVisibility(
         fixture,
@@ -719,14 +715,9 @@ async function runFixture(device, fixture) {
       // ring-rule binomial refinement of the BINARY field) and are compared
       // against the refineHardEdgeVisibility oracle under the
       // `visibility-reconstructed-hard` policy entry (same bounds).
-      // Half-resolution fixtures ALWAYS run the mode 2 upsample (the raster
-      // must be brought back to the render extent), compared against the
-      // actual upsampleVisibility with the same tolerance.
-      let upsampledVisibility = null;
-      let reconstructionSnapshotForLighting = null;
-      if (fixture.reconstructionOptions !== undefined || halfResolution) {
+      if (fixture.reconstructionOptions !== undefined) {
         const hardMode = fixture.reconstructionMode === 1;
-        const reconMode = halfResolution ? 2 : hardMode ? 1 : 0;
+        const reconMode = hardMode ? 1 : 0;
         const reconstructionPass = new api.ReconstructionPass(device);
         reconstructionPass.dispatch({
           rawVisibility: {
@@ -744,7 +735,6 @@ async function runFixture(device, fixture) {
           mode: reconMode,
         });
         const reconstructionSnapshot = reconstructionPass.getSnapshot();
-        reconstructionSnapshotForLighting = reconstructionSnapshot;
         const [reconstructedBytes] = await Promise.all([
           readback(
             device,
@@ -768,9 +758,6 @@ async function runFixture(device, fixture) {
           fixture.reconstructionOptions,
           reconMode,
         );
-        if (halfResolution) {
-          upsampledVisibility = reconstructed;
-        }
         result.reconstructionTexels = cpu.rw * cpu.rh;
         result.reconstruction = hardMode
           ? oracle.compareReconstructedVisibility(
@@ -809,11 +796,7 @@ async function runFixture(device, fixture) {
         bindings,
         materialId: api.lightingMaterialIdBindingFromHeightPass(snapshot),
         normal: api.lightingNormalBindingFromNormalPass(normalPass.getSnapshot()),
-        // a half-resolution raster is consumed through its upsample (the
-        // raw raster is not a render-extent field)
-        visibility: halfResolution
-          ? api.lightingVisibilityBindingFromReconstructionPass(reconstructionSnapshotForLighting)
-          : api.lightingVisibilityBindingFromShadowPass(shadowSnapshot),
+        visibility: api.lightingVisibilityBindingFromShadowPass(shadowSnapshot),
         options: fixture.lightingOptions,
         // the #28 debug fields are compared against the oracle below
         debugOutputs: true,
@@ -862,10 +845,7 @@ async function runFixture(device, fixture) {
         cpu.rh,
         cpuNormalOracle,
         cpu.objectId,
-        // half resolution: the lighting stage is checked against the SAME
-        // (GPU-upsampled) visibility it consumed; the upsample itself is
-        // compared with the reconstruction tolerance above
-        halfResolution ? upsampledVisibility : visibilityOracle,
+        visibilityOracle,
         { ambient: lightingSnapshot.ambient },
       );
       result.lightingTexels = cpu.rw * cpu.rh;
@@ -888,7 +868,7 @@ async function runFixture(device, fixture) {
         // the reference fields the oracle color was shaded from
         color: oracle.compareColor(fixture, lightingOracle.color, colorBytes, cpu.rw, {
           boundaryMask: oracle.boundaryMaskFromFields(
-            [cpu.objectId, halfResolution ? upsampledVisibility : visibilityOracle],
+            [cpu.objectId, visibilityOracle],
             cpu.rw,
             cpu.rh,
           ),
@@ -963,7 +943,9 @@ async function checkShaders(device) {
     ["COMPOSE_MATERIAL_ID_WGSL", api.COMPOSE_MATERIAL_ID_WGSL],
     ["COMPOSE_CASTER_HEIGHT_WGSL", api.COMPOSE_CASTER_HEIGHT_WGSL],
     ["NORMAL_PASS_WGSL", api.NORMAL_PASS_WGSL],
-    ["SHADOW_PASS_WGSL", api.SHADOW_PASS_WGSL],
+    ["SHADOW_SWEEP_WGSL", api.SHADOW_SWEEP_WGSL],
+    ["SHADOW_FINALIZE_WGSL", api.SHADOW_FINALIZE_WGSL],
+    ["SHADOW_PACK_WGSL", api.SHADOW_PACK_WGSL],
     // #43: the reconstruction stage must compile-check too (an unresolved
     // host-constant interpolation here once produced an invalid module whose
     // dispatches were silently dropped, zeroing the reconstructed field).
@@ -2333,7 +2315,8 @@ async function runPartialParity(device) {
         problems.push("partial frame reported zero dirty tiles/texels");
       }
       const moveSnapshot = pipeline.getSnapshot();
-      for (const stage of ["height", "normal", "shadow", "lighting"]) {
+      // (the shadow pass always recomputes the whole field since phase 3-1)
+      for (const stage of ["height", "normal", "lighting"]) {
         const workgroups = moveSnapshot[`${stage}Pass`].lastDispatch.workgroupCountX;
         if (workgroups >= fullWorkgroups[stage]) {
           problems.push(
@@ -2687,19 +2670,20 @@ async function runPartialParity(device) {
  *    reconstruction wrote is fully recomputed downstream (reconstructed
  *    visibility -> lighting -> presentation), never a stale seam.
  */
-async function runPartialReconstructionParity(device, resolution = "full") {
+async function runPartialReconstructionParity(device, variant = "hard") {
   const allProblems = [];
-  // `resolution: "half"` runs the same edit through the half-resolution
-  // soft raster + mode 2 upsample (its halo is the upsample band
-  // 2*(floor(y0/2) - r) .. 2*(floor(y1/2) + r) + 1).
-  const half = resolution === "half";
+  // Phase 3-1: the HARD variant runs the #53 refinement (reconstruction
+  // active, 1-texel halo); the SOFT variant runs the sweep without any
+  // reconstruction stage. Both must reproduce a forced full recompute
+  // byte-for-byte (the shadow pass always recomputes the whole field).
+  const soft = variant === "soft";
   const problems = {
-    push: (...items) => allProblems.push(...items.map((item) => `[${resolution}] ${item}`)),
+    push: (...items) => allProblems.push(...items.map((item) => `[${variant}] ${item}`)),
   };
   // A soft variant of the #32 parity scene: same geometry, positive angular
   // radius + 8 samples + reconstruction enabled, bounded shadow so the dirty
   // band stays below the partial threshold.
-  const base = partialReconstructionScene(undefined, resolution);
+  const base = partialReconstructionScene(undefined, variant);
   let pipeline = null;
   let canvas = null;
   try {
@@ -2718,24 +2702,19 @@ async function runPartialReconstructionParity(device, resolution = "full") {
     if (frameBase.planning.mode !== "full") {
       problems.push(`recon baseline plan ${frameBase.planning.mode} (expected full/first-frame)`);
     }
-    if (frameBase.reconstructionActive !== true) {
-      problems.push("recon baseline did not run the reconstruction stage");
+    if (frameBase.reconstructionActive !== !soft) {
+      problems.push(`recon baseline reconstructionActive ${frameBase.reconstructionActive} (expected ${!soft})`);
     }
     const baselineSnapshot = pipeline.getSnapshot();
     const fullWorkgroups = {
       height: baselineSnapshot.heightPass.lastDispatch.workgroupCountX,
       normal: baselineSnapshot.normalPass.lastDispatch.workgroupCountX,
-      shadow: baselineSnapshot.shadowPass.lastDispatch.workgroupCountX,
-      reconstruction: baselineSnapshot.reconstructionPass.lastDispatch.workgroupCountX,
+      reconstruction: baselineSnapshot.reconstructionPass?.lastDispatch.workgroupCountX ?? 0,
       lighting: baselineSnapshot.lightingPass.lastDispatch.workgroupCountX,
     };
-    const expectedRadiusTexels = baselineSnapshot.reconstructionPass.options.radiusTexels;
-    if (expectedRadiusTexels <= 0) {
-      problems.push(`recon baseline radiusTexels ${expectedRadiusTexels} (expected > 0)`);
-    }
 
     // small local edit: partial plan + halo-expanded downstream bands
-    const move = partialReconstructionScene("move", resolution);
+    const move = partialReconstructionScene("move", variant);
     const frameMove = pipeline.render({
       scene: move.scene,
       dpr: 1,
@@ -2793,7 +2772,8 @@ async function runPartialReconstructionParity(device, resolution = "full") {
       );
     } else {
       const moveSnapshot = pipeline.getSnapshot();
-      for (const stage of ["height", "shadow", "reconstruction", "lighting"]) {
+      // (the shadow pass always recomputes the whole field since phase 3-1)
+      for (const stage of soft ? ["height", "lighting"] : ["height", "reconstruction", "lighting"]) {
         const workgroups = moveSnapshot[`${stage}Pass`].lastDispatch.workgroupCountX;
         if (workgroups >= fullWorkgroups[stage]) {
           problems.push(
@@ -2802,30 +2782,11 @@ async function runPartialReconstructionParity(device, resolution = "full") {
           );
         }
       }
-      if (moveSnapshot.reconstructionPass.options.radiusTexels !== expectedRadiusTexels) {
-        problems.push(
-          `recon partial radiusTexels ${moveSnapshot.reconstructionPass.options.radiusTexels} ` +
-            `!= baseline ${expectedRadiusTexels}`,
-        );
+      if (moveSnapshot.shadowPass.lastDispatch.workgroupCountX !== baselineSnapshot.shadowPass.lastDispatch.workgroupCountX) {
+        problems.push("recon partial shadow pass did not recompute the whole field");
       }
-      // the reconstruction halo must be strictly INSIDE the frame (the
-      // expansion is clipped, never wraps)
-      const band = frameMove.planning.band;
-      if (half && (moveSnapshot.shadowPass.decimation !== 2 ||
-          moveSnapshot.reconstructionPass.lastDispatch.mode !== 2)) {
-        problems.push("half partial frame did not run the half raster + mode 2 upsample");
-      }
-      if (band !== null) {
-        const tap = moveSnapshot.reconstructionPass.lastDispatch.upsampleRadius;
-        const haloY0 = half
-          ? Math.max(0, 2 * (Math.floor(band.y0 / 2) - tap))
-          : Math.max(0, band.y0 - expectedRadiusTexels);
-        const haloY1 = half
-          ? Math.min(frameMove.renderHeight - 1, 2 * (Math.floor(band.y1 / 2) + tap) + 1)
-          : Math.min(frameMove.renderHeight - 1, band.y1 + expectedRadiusTexels);
-        if (haloY0 >= haloY1) {
-          problems.push(`recon partial halo ${haloY0}..${haloY1} degenerate`);
-        }
+      if (!soft && moveSnapshot.reconstructionPass?.lastDispatch.mode !== 1) {
+        problems.push("recon partial hard frame did not run the mode 1 refinement");
       }
     }
     const partialCanvas = await capturePresented(
@@ -2964,9 +2925,10 @@ async function runPartialReconstructionParity(device, resolution = "full") {
 }
 
 /**
- * #43 soft + reconstruction scene for `runPartialReconstructionParity`:
- * mirrors `partialParityScene` with a positive angular radius, 8 samples
- * and reconstruction enabled (radius 2 scene units at dpr 1 -> 2 texels).
+ * Scene for `runPartialReconstructionParity`: mirrors `partialParityScene`
+ * with reconstruction enabled (radius 2 scene units) and either a hard light
+ * (the #53 refinement runs) or a positive angular radius with 8 samples
+ * (soft sweep, no reconstruction stage).
  *
  * The SMALL local edit must keep the partial path even under the #43
  * sampled-direction UNION shadow halo (a center-only halo would be enough
@@ -2976,7 +2938,7 @@ async function runPartialReconstructionParity(device, resolution = "full") {
  * deliberately NOT used here — with the union halo its band crosses 0.5 and
  * legitimately plans full, which would defeat the "partial" assertion).
  */
-function partialReconstructionScene(edit, resolution = "full") {
+function partialReconstructionScene(edit, variant = "hard") {
   // The move edit is built from the BASE scene (btn-a stays put) so the diff
   // is exactly ONE small surface (the badge): a two-surface edit would widen
   // the dirty band far past the partial threshold under the union halo.
@@ -2995,12 +2957,11 @@ function partialReconstructionScene(edit, resolution = "full") {
   return {
     scene: api.createScene({
       ...scene,
-      light: { ...scene.light, angularRadius: SHADOW_BENCH_ANGULAR_RADIUS },
+      light: { ...scene.light, angularRadius: variant === "soft" ? SHADOW_BENCH_ANGULAR_RADIUS : 0 },
     }),
     shadowOptions: {
       ...base.shadowOptions,
       samples: 8,
-      resolution,
       reconstruction: { enabled: true, radius: 2 },
     },
   };
@@ -3918,9 +3879,9 @@ async function main() {
     const reconPartialProblems = [];
     let reconPartialFailure = null;
     try {
-      reconPartialProblems.push(...(await runPartialReconstructionParity(device)));
-      // the same edit through the half-resolution soft raster (default)
-      reconPartialProblems.push(...(await runPartialReconstructionParity(device, "half")));
+      reconPartialProblems.push(...(await runPartialReconstructionParity(device, "hard")));
+      // the same edit on the soft sweep (no reconstruction stage)
+      reconPartialProblems.push(...(await runPartialReconstructionParity(device, "soft")));
     } catch (error) {
       reconPartialFailure = String(error?.stack ?? error);
     }
@@ -4004,8 +3965,8 @@ async function main() {
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
     summaryData.largeMaskSdf = await runLargeMaskSdfParity(api, device);
     detail.push(`large-mask SDF parity: ${JSON.stringify(summaryData.largeMaskSdf)}`);
-    summaryData.tileSkipShadow = await runTileSkipShadowParity(api, device);
-    detail.push(`tile-skip shadow parity: ${JSON.stringify(summaryData.tileSkipShadow)}`);
+    summaryData.sweepShadow = await runSweepShadowParity(api, device);
+    detail.push(`sweep shadow parity: ${JSON.stringify(summaryData.sweepShadow)}`);
     summaryData.frameValues = await runFrameValuesParity(api, device);
     detail.push(`frame-value fast path / retained results parity: ${JSON.stringify(summaryData.frameValues)}`);
     // the emissive effects kernels (split light term / apply, retained bloom

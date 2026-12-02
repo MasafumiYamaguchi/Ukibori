@@ -257,79 +257,53 @@ alpha mask -> 0.5 coverage contour as a sub-pixel polyline (marching squares)
   (`toCategoryRgba`), shadow mask, final color. The demo page renders a
   panel / button / badge three-layer scene.
 
-## Cast shadows (#17)
+## Cast shadows (#17; height-field sweeps since phase 3-1)
 
 ```
-height -> per-pixel ray march toward the light -> hard 0/1 visibility mask
+height + caster height -> sweeps along the light's horizontal direction -> visibility
 ```
 
-- `computeVisibility`: from each pixel center, march `P.xy + L.xy * t` while
-  the ray stays inside the scene and below `maxHeight + bias`; the pixel is
-  occluded when a bilinear height sample exceeds the f32 threshold
-  `f32(rayZ + bias)`. Sampling is bilinear with clamped (replicate)
-  texture-boundary policy. Defaults: `stepSize = 0.5`, `bias = 0.5`
-  (self-shadow acne).
-- `prepareShadowContext` computes the pass-wide state (maxHeight, sanitized
-  options, light data) once; every pixel trace shares it.
-- default `maxDistance = sceneDiagonal / |L.xy|`: `t` advances along the
-  normalized 3D light vector while XY advances by only `|L.xy| * t`, so a
-  scene-diagonal XY traversal needs `sceneDiagonal / |L.xy|`. A near-vertical
-  light falls back to the scene diagonal (its rays terminate via the
-  maxHeight early exit or the bounds check).
-- `traceShadowRay` (single ray summary) and `marchShadowRay` (all marched
-  samples, including the blocking one) power tests and the demo ray
-  visualization.
+- `computeVisibility`: a receiver `p` is occluded when an upstream caster
+  point `u = p + s d` (`d` the horizontal light direction, `0 < s <= reach`)
+  satisfies `Hc(u) > h(p) + bias + k s` (`k` the light slope; strict). Along
+  a line parallel to `d`, walked from the light side one render texel per
+  step, that is a running maximum of `Hc + k * dist`, so ONE walk decides
+  every receiver on the line: the cost is texels x sweeps, independent of
+  how far shadows reach. Lines are one texel apart along the minor axis;
+  every texel belongs to the line within half a texel of its center
+  (integer line geometry, identical on CPU and GPU). Occluder samples read
+  the caster field at the major texel center, linear along the minor axis.
+  Defaults: `bias = 0.5`, `maxDistance` unbounded (`sceneDiagonal / |L.xy|`);
+  a finite `maxDistance` becomes an exact window (van Herk / Gil-Werman).
+  `stepSize` is deprecated and ignored.
+- Soft shadows (#41): a light with `angularRadius > 0` is sampled with
+  `samples` sweeps across the disk (equal-area strips; default 4), each
+  evaluating `SHADOW_SWEEP_ELEVATIONS` (4) slopes along the light at once;
+  the occluded fraction is interpolated between the elevation samples, so
+  the penumbra is continuous along the light and noise-free (no per-texel
+  randomization, no denoising filter). `samples: 1` or `angularRadius: 0`
+  is the hard path (exactly 0 or 1).
+- `ShadowPass` (GPU) runs the same plan (`planShadowSweeps`): one invocation
+  per line, coverage written to per-sweep planes without atomics, then a
+  per-texel gather; the whole field is recomputed every time it runs (a
+  partial frame's band is ignored by this pass).
+- `traceShadowRay` / `marchShadowRay` trace one receiver with the sweep's
+  meaning (debug and demo ray visualization; `computeVisibility` does not
+  use them).
 - visibility scales the direct (diffuse + specular) terms in the lighting
   pass; fully shadowed pixels keep only their ambient base color.
 - This is a real visibility test on the height field — `box-shadow` /
   `drop-shadow` / translated silhouettes are never used.
-- Soft shadows (#41): a finite apparent light size (`angularRadius > 0`)
-  samples a deterministic golden-angle disk cone around the center direction
-  per texel and writes the lit fraction `visibleRayCount / sampleCount` as a
-  continuous visibility scalar. Sample counts are restricted to the dyadic
-  set `{1, 4, 8, 16}` so every fraction is exactly representable.
-- Decorrelated sampling (#43): neighboring texels select one of 8
-  precomputed f32 rotations of the disk pattern through a stateless integer
-  hash of their render texel coordinates (mirrored exactly in CPU and WGSL),
-  so the sampled shadow silhouettes become spatially decorrelated sampling
-  error instead of layered hard shadows.
-- Reconstruction (#43/#53): the raw visibility field passes through the
-  reconstruction stage (`reconstructVisibility` / `ReconstructionPass`)
-  before lighting/presentation, with ONE kernel per shadow path selected
-  automatically:
-  - soft path — a small VALUE-BILATERAL box filter (a Gaussian weight in
-    visibility value, sigma `RECONSTRUCTION_VALUE_SIGMA = 0.25`, on top of
-    the fixed height and ownership edge gates). The value weight keeps
-    narrow dark bands and glyph strokes at full strength (a plain box
-    average washes them out) while smoothing the sampling salt-and-pepper;
-    it never creates the penumbra shape (the #41 ray geometry does) and
-    never enlarges the footprint beyond its radius.
-  - hard path — the #53 ring-rule binomial edge refinement
-    (`refineHardEdgeVisibility`): a texel is refined only when its
-    8-neighbor ring shows exactly two value transitions with both arcs at
-    least `RING_EDGE_MIN_ARC` elements, and a 3/5 split is refined only when
-    the center belongs to the majority arc (a single straight-ish boundary,
-    not a one-texel tip/spur); the refinement value is the separable
-    (1,2,1)²/16 binomial — an exact dyadic k/16 rational — producing a
-    1-2 texel antialiasing ramp centered on the same occlusion boundary.
-    Narrow features, corners, speckle and the 1-texel frame border keep
-    the raw {0, 1} value verbatim.
-  - `enabled: false` bypasses BOTH kernels (the raw field is displayed
-    and the historical bytes are preserved). The raw field stays available
-    for debugging and parity (`reconstructionActive` on the pipeline frame
-    stats reports which field lighting consumed). `radius` and
-    `heightGate` are SCENE-UNIT lengths; the DOM layer owns the CSS-space
-    policy (defaults, [0, 4] clamp) and maps them through the display DPR
-    exactly once, so the footprint and edge preservation are DPR-invariant
-    in CSS space.
-- Cross-backend parity: RAW #41 visibility keeps its exact dyadic
-  zero-tolerance contract on both backends. SOFT reconstructed visibility
-  uses a SEPARATE documented portable tolerance (|diff| <= 2e-6, finite,
-  [0, 1]) — the value-weighted quotient `sum(w*v) / sum(w)` is not dyadic,
-  so bit-identity is never promised for it (the browser harness reports
-  measured max abs/ULP errors). HARD refined visibility is exact dyadic
-  k/16 of integer f32 sums, so it keeps the zero-tolerance contract
-  (`visibility-reconstructed-hard` policy).
+- Reconstruction (#53): hard frames pass through the ring-rule binomial edge
+  refinement (`refineHardEdgeVisibility` / `ReconstructionPass` mode 1)
+  when `reconstruction.enabled` (default) with a positive radius: a texel
+  whose 8-neighbor ring shows exactly one straight-ish boundary gets the
+  separable (1,2,1)²/16 binomial (a 1-2 texel antialiasing ramp); narrow
+  features, corners and the frame border keep the raw value. Soft sweeps
+  are consumed as computed (the #43 value-bilateral filter,
+  `reconstructVisibility` / mode 0, remains available as a standalone pass
+  but the pipeline no longer runs it).
+- Cross-backend parity: tolerance based (docs/reports/PARITY_POLICY.md).
 
 ### Resolution / devicePixelRatio contract
 
@@ -338,8 +312,9 @@ samples the height field at scene position `(x + 0.5, y + 0.5)`. A DPR-scaled
 backend renders into a buffer of `width = floor(sceneWidth * dpr)` texels and
 maps texel centers to scene coordinates via `sceneX = (texelX + 0.5) / dpr`,
 `sceneY = (texelY + 0.5) / dpr`, with the receiver z unchanged (scene units).
-`stepSize`, `bias` and `maxDistance` stay in scene units, so the shadow result
-is resolution-independent — only the sampling density changes with dpr.
+`bias` and `maxDistance` stay in scene units (the sweep step is
+`hypot(1, minorPerMajor) / dpr` scene units), so the shadow result is
+resolution-independent — only the sampling density changes with dpr.
 
 The demo page renders roughness low/high, metallic 0/1 and the
 silicone / matte / metal presets side by side under identical geometry and

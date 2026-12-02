@@ -186,7 +186,7 @@ describe("parity.mjs + oracle.mjs — #27 shadow fixtures and harness hardening"
     expect(catalogSource).toContain("shadowThresholdExact: true");
     expect(catalogSource.match(/shadowThresholdExact: true/g)).toHaveLength(3);
     expect(oracleSource).toContain("exactThreshold = false");
-    expect(oracleSource).toContain("if (exactThreshold) {");
+    expect(oracleSource).toContain("if (exactThreshold || softShadowFor(scene, effectiveOptions)) {");
     // the exemption is NOT applied to ordinary fixtures
     expect(paritySource).toContain("fixture.shadowThresholdExact === true");
     // the fixture pins the f32-packed sample value f32(0.1 + 0.2)
@@ -214,7 +214,9 @@ describe("parity.mjs + oracle.mjs — #27 shadow fixtures and harness hardening"
 
   it("checks the caster-height module and the shadow module for compilation", () => {
     expect(paritySource).toContain('["COMPOSE_CASTER_HEIGHT_WGSL", api.COMPOSE_CASTER_HEIGHT_WGSL],');
-    expect(paritySource).toContain('["SHADOW_PASS_WGSL", api.SHADOW_PASS_WGSL],');
+    expect(paritySource).toContain('["SHADOW_SWEEP_WGSL", api.SHADOW_SWEEP_WGSL],');
+    expect(paritySource).toContain('["SHADOW_FINALIZE_WGSL", api.SHADOW_FINALIZE_WGSL],');
+    expect(paritySource).toContain('["SHADOW_PACK_WGSL", api.SHADOW_PACK_WGSL],');
   });
 
   it("requires the 640x360 benchmark and the >= 2x material improvement", () => {

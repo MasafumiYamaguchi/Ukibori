@@ -43,6 +43,7 @@ import {
   FINAL_IMAGE_POLICY,
   LIGHTING_COLOR_POLICY,
   VISIBILITY_POLICY,
+  allowedBoundaryCount,
   boundaryMaskFromFields,
   budgetFor,
   compareRgba8Image,
@@ -61,14 +62,10 @@ export function createOracle(api) {
     surfaceHeight,
     computeNormals,
     computeVisibility,
-    computeDecimatedVisibility,
     reconstructVisibility,
     refineHardEdgeVisibility,
-    upsampleVisibility,
     sanitizeReconstructionOptions,
     sanitizeAngularRadius,
-    shadowDecimation,
-    decimatedExtent,
     shadePreparedFields,
     resolveMaterial,
     HostBuffer,
@@ -183,9 +180,8 @@ export function createOracle(api) {
    * from the header uniform, the same DPR, the light's f32 angular radius
    * (#41) and the SAME effective (sanitized, f32-rounded) options. Returns
    * the field as a Float32Array — binary 0/1 on the hard path, dyadic
-   * fractions on the #41 soft path. On the half-resolution soft path
-   * (`shadowDecimationFor`) the field is the decimated raster the GPU
-   * ShadowPass writes (`computeDecimatedVisibility`, ceil(rw/2) x ceil(rh/2)).
+   * fractions on the soft path (phase 3-1 sweeps: the light-disk coverage
+   * fractions). Always the render extent.
    */
   function shadowOracleCPU(scene, rw, rh, height, casterHeight, objectId, dpr, effectiveOptions) {
     const oracleScene = {
@@ -208,13 +204,12 @@ export function createOracle(api) {
       }
       return buf;
     };
-    const decimation = shadowDecimationFor(scene, effectiveOptions);
-    const visibility = computeDecimatedVisibility(oracleScene, load(HEIGHT_SPEC, height), {
+    const visibility = computeVisibility(oracleScene, load(HEIGHT_SPEC, height), {
       objectId: load(OBJECT_ID_SPEC, objectId),
       casterHeight: load(HEIGHT_SPEC, casterHeight),
       dpr: Math.fround(dpr),
       ...effectiveOptions,
-    }, decimation);
+    });
     const ow = visibility.spec.width;
     const oh = visibility.spec.height;
     const out = new Float32Array(ow * oh);
@@ -226,17 +221,11 @@ export function createOracle(api) {
     return out;
   }
 
-  /**
-   * Shadow raster decimation the GPU pipeline/ShadowPass choose for this
-   * scene and the EFFECTIVE (sanitized) shadow options: 2 on the soft path
-   * with `resolution: "half"` (the default), else 1. Derived independently
-   * from the f32 light angular radius, never read back from the GPU.
-   */
-  function shadowDecimationFor(scene, effectiveOptions) {
-    return shadowDecimation(
-      sanitizeAngularRadius(Math.fround(scene.light.angularRadius ?? 0)),
-      effectiveOptions.samples,
-      effectiveOptions.resolution,
+  /** Whether the frame takes the SOFT (area-light) shadow path. */
+  function softShadowFor(scene, effectiveOptions) {
+    return (
+      sanitizeAngularRadius(Math.fround(scene.light.angularRadius ?? 0)) > 0 &&
+      (effectiveOptions.samples ?? 4) > 1
     );
   }
 
@@ -250,6 +239,14 @@ export function createOracle(api) {
    * on which exact 0/1 parity is not defined, so the fixture fails
    * deterministically. `exactThreshold` opts out only for deliberate equality
    * pins whose purpose is the zero-margin strict-comparison boundary itself.
+   *
+   * Phase 3-1: hard flips on BOUNDARY texels are allowed within
+   * `boundaryBudget` (the fixture's visibility budget, see `budgetFor`).
+   * The pre-check applies to the HARD (binary) field only. The
+   * soft field is a continuous coverage fraction whose value moves with any
+   * height change (most near contact, where all elevation samples cross at
+   * once); its CPU/GPU comparison is the tolerance + boundary budget of the
+   * parity policy instead.
    */
   function stableShadowOracle(
     scene,
@@ -261,6 +258,7 @@ export function createOracle(api) {
     dpr,
     effectiveOptions,
     exactThreshold = false,
+    boundaryBudget = VISIBILITY_POLICY.hard.boundaryBudget,
   ) {
     // ShadowPass reads the encoded caster flags and exits all-lit when no
     // surface casts. `computeVisibility` also supports free-standing
@@ -268,14 +266,13 @@ export function createOracle(api) {
     // condition itself; mirror the pass contract before calling the actual
     // TypeScript oracle for scenes that do contain casters.
     if (!scene.surfaces.some((surface) => surface.castsShadow)) {
-      const d = shadowDecimationFor(scene, effectiveOptions);
-      return new Float32Array(decimatedExtent(rw, d) * decimatedExtent(rh, d)).fill(1);
+      return new Float32Array(rw * rh).fill(1);
     }
-    const ow = decimatedExtent(rw, shadowDecimationFor(scene, effectiveOptions));
+    const ow = rw;
     const oracle = (h, c) =>
       shadowOracleCPU(scene, rw, rh, h, c, objectId, dpr, effectiveOptions);
     const base = oracle(height, casterHeight);
-    if (exactThreshold) {
+    if (exactThreshold || softShadowFor(scene, effectiveOptions)) {
       return base;
     }
     const receiverUpCasterDown = oracle(
@@ -286,18 +283,31 @@ export function createOracle(api) {
       height.map((v) => v - SHADOW_PERTURBATION),
       casterHeight.map((v) => v + SHADOW_PERTURBATION),
     );
+    // Parity policy v1: a hard decision may flip on a BOUNDARY texel (3x3
+    // reference neighborhood not uniform) within the boundary budget — the
+    // same allowance the GPU comparison gets. A flip off the boundary, or
+    // more flips than the budget, makes the fixture a razor edge.
+    const boundary = boundaryMaskFromFields([base], ow, rh);
+    const allowed = allowedBoundaryCount(boundaryBudget, base.length);
+    let flips = 0;
     for (let g = 0; g < base.length; g++) {
       if (
         base[g] !== receiverUpCasterDown[g] ||
         base[g] !== receiverDownCasterUp[g]
       ) {
+        flips += 1;
+        if (boundary[g] === 1 && flips <= allowed) {
+          continue;
+        }
         const tx = g % ow;
         const ty = Math.floor(g / ow);
         throw new Error(
           `razor-edge fixture texel(${tx},${ty}): the CPU decision flips within ` +
             `+/-${SHADOW_PERTURBATION} field perturbation ` +
             `(base ${base[g]}, receiver-up/caster-down ${receiverUpCasterDown[g]}, ` +
-            `receiver-down/caster-up ${receiverDownCasterUp[g]}); exact GPU parity is not defined`,
+            `receiver-down/caster-up ${receiverDownCasterUp[g]}; ` +
+            `${boundary[g] === 1 ? `boundary flips ${flips} > budget ${allowed}` : "off the boundary"}); ` +
+            `exact GPU parity is not defined`,
         );
       }
     }
@@ -342,25 +352,6 @@ export function createOracle(api) {
       }
       return buf;
     };
-    if (mode === 2) {
-      // Half-resolution upsample (kernel mode 2): the ACTUAL
-      // upsampleVisibility of the decimated raw raster. It runs even for a
-      // scene without casters (the GPU pipeline always upsamples the
-      // half-resolution raster; an all-lit raster upsamples to all-lit).
-      const lw = decimatedExtent(rw, 2);
-      const lh = decimatedExtent(rh, 2);
-      const up = upsampleVisibility(
-        load(VISIBILITY_SPEC, rawVisibility, 1, lw, lh),
-        load(HEIGHT_SPEC, height, 1),
-        { objectId: load(OBJECT_ID_SPEC, objectId, 1), dpr },
-        reconOptions ?? {},
-      );
-      const out = new Float32Array(rw * rh);
-      for (let g = 0; g < rw * rh; g++) {
-        out[g] = up.get(g % rw, Math.floor(g / rw), 0);
-      }
-      return out;
-    }
     if (!scene.surfaces.some((surface) => surface.castsShadow)) {
       return rawVisibility;
     }
@@ -605,7 +596,7 @@ export function createOracle(api) {
 
   /** Whether a fixture's raw visibility is the SOFT (#41 area-light) field. */
   function softVisibilityMode(fixture) {
-    // an omitted sample count is the renderer default (4, soft)
+    // an omitted sample count is the renderer default (4 sweeps, soft)
     return (
       (fixture.shadowOptions?.samples ?? (fixture.shadowOptions !== undefined ? 4 : 0)) > 1 &&
       Math.fround(fixture.scene?.light?.angularRadius ?? 0) > 0
@@ -1017,23 +1008,14 @@ export function createOracle(api) {
       dpr,
       effectiveShadowOptions,
     );
-    // #43/#53: the GPU pipeline reconstructs the SOFT visibility field with
-    // the value-bilateral kernel —and refines the HARD binary field with the
-    // ring-rule binomial kernel— before lighting/presentation whenever
-    // reconstruction is enabled (default). The reference must mirror that
-    // decision exactly (kernel mode 0 soft / mode 1 hard); frames with
-    // reconstruction bypassed keep the raw bytes.
-    const softActive =
-      Math.fround(scene.light.angularRadius ?? 0) > 0 &&
-      (effectiveShadowOptions.samples ?? 4) > 1;
-    // the half-resolution soft raster is ALWAYS upsampled (kernel mode 2)
-    const halfResolution = shadowDecimationFor(scene, effectiveShadowOptions) === 2;
+    // Phase 3-1: the GPU pipeline refines the HARD binary field with the #53
+    // ring-rule kernel (mode 1) before lighting/presentation whenever
+    // reconstruction is enabled with a positive radius; soft sweep
+    // visibility is consumed raw. The reference mirrors that decision.
+    const softActive = softShadowFor(scene, effectiveShadowOptions);
     const reconOptions = sanitizeReconstructionOptions(reconstructionOptions ?? {}, Math.fround(dpr));
-    // enabled=false or an effective configured radius of zero bypasses both
-    // full-resolution modes. Once active, the soft halo uses that radius and
-    // hard uses 1.
-    const reconActive = halfResolution || (reconOptions.enabled && reconOptions.radiusTexels > 0);
-    const reconMode = halfResolution ? 2 : softActive ? 0 : 1;
+    const reconActive = !softActive && reconOptions.enabled && reconOptions.radiusTexels > 0;
+    const reconMode = 1;
     const visibility = !reconActive
       ? rawVisibility
       : reconstructionOracle(
@@ -1245,7 +1227,7 @@ export function createOracle(api) {
     normalOracle,
     cpuCasterOracle,
     shadowOracleCPU,
-    shadowDecimationFor,
+    softShadowFor,
     stableShadowOracle,
     reconstructionOracle,
     compareReconstructedVisibility,

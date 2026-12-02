@@ -24,6 +24,15 @@
 // Usage: node packages/renderer/scripts/bench-frame.mjs [--frames 240]
 //   [--gpu-frames 120] [--warmup 30] [--runs 2] [--variants a,b] [--dprs 1,2]
 //   [--headless] [--no-trace] [--keep-open] [--out <dir>]
+//
+// Screenshot mode (no timing): `--screenshots <dir> [--screenshot-prefix
+// <name>] [--repo-root <checkout>]` renders every variant x dpr at the fixed
+// light presets in SCREENSHOT_LIGHTS and saves
+// `<dir>/<name>-<variant>-dpr<d>-<light>.png` (the stage, as the foreground
+// window shows it). `--repo-root` builds the demo of another checkout (for
+// example a `git worktree` of an older commit with this repository's
+// node_modules linked in), so the same presets can be captured before and
+// after a change; `scripts/screenshot-diff.mjs` compares two prefixes.
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -33,7 +42,7 @@ import { cpus, tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gitCommitSync, gitStatusPorcelain, isWorkingTreeDirty } from "./bench/lib/env-node.mjs";
-import { describeEnvironmentInPage, runPhaseInPage, waitReadyInPage } from "./bench/frame-driver.mjs";
+import { describeEnvironmentInPage, runPhaseInPage, shotLightInPage, stressInPage, waitReadyInPage } from "./bench/frame-driver.mjs";
 import {
   FRAME_BENCH_SCHEMA,
   formatMarkdown,
@@ -68,6 +77,24 @@ const params = {
 };
 const keepOpen = args.includes("--keep-open");
 const outDir = resolve(flag("--out", join(pkgRoot, "bench-results")));
+const screenshotDir = flag("--screenshots", null);
+const screenshotPrefix = flag("--screenshot-prefix", "shot");
+const buildRepoRoot = resolve(flag("--repo-root", repoRoot));
+
+/**
+ * Fixed light presets for the screenshot mode: stage-relative pointer
+ * positions (u, v) in units of half the larger stage side (for A the light
+ * xy is exactly (u, v) with z 0.32; for B the lamp sits at that point).
+ * `grazing` is far enough off-stage that A's 420 px maxDistance truncates the
+ * tallest peg's shadow (the window of the sweep is active).
+ */
+const stressMode = args.includes("--stress");
+const SCREENSHOT_LIGHTS = [
+  { name: "low", u: -1.0, v: -0.55 },
+  { name: "high", u: 0.15, v: 0.1 },
+  { name: "diagonal", u: 0.7, v: 0.7 },
+  { name: "grazing", u: -2.6, v: 0.35 },
+];
 
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const CHROME_FLAGS = [
@@ -166,7 +193,7 @@ async function buildDemo(tmp) {
   const out = join(tmp, "dist");
   const vite = join(repoRoot, "node_modules", ".bin", "vite");
   const result = spawnSync(vite, ["build", "--outDir", out, "--emptyOutDir", "--logLevel", "warn"], {
-    cwd: demoRoot,
+    cwd: buildRepoRoot === repoRoot ? demoRoot : join(buildRepoRoot, "demo"),
     stdio: ["ignore", "pipe", "pipe"],
     encoding: "utf8",
   });
@@ -290,6 +317,36 @@ async function runCondition({ browser, page, baseUrl, variant, dpr, run }) {
   return { variant, dpr, interactive, gpuOnly, mainThread };
 }
 
+async function captureScreenshots({ page, baseUrl }) {
+  const dir = resolve(screenshotDir);
+  await mkdir(dir, { recursive: true });
+  const saved = [];
+  for (const variant of params.variants) {
+    for (const dpr of params.dprs) {
+      const url = `${baseUrl}/roughs.html?v=${variant}&bench=1&dpr=${dpr}`;
+      await page.send("Page.navigate", { url });
+      await page.send("Page.bringToFront");
+      await sleep(300);
+      const ready = await callInPage(page, waitReadyInPage, { timeoutMs: 30_000 });
+      if (!ready.ok) throw new Error(`${variant}/dpr${dpr}: WebGPU layer not ready (${ready.backend}: ${ready.reason})`);
+      await sleep(800);
+      for (const light of SCREENSHOT_LIGHTS) {
+        const clip = await callInPage(page, shotLightInPage, { u: light.u, v: light.v, timeoutMs: 10_000 });
+        const shot = await page.send("Page.captureScreenshot", {
+          format: "png",
+          clip: { ...clip, scale: 1 },
+          captureBeyondViewport: false,
+        });
+        const file = join(dir, `${screenshotPrefix}-${variant}-dpr${dpr}-${light.name}.png`);
+        await writeFile(file, Buffer.from(shot.data, "base64"));
+        saved.push(file);
+        process.stderr.write(`bench:frame: saved ${file}\n`);
+      }
+    }
+  }
+  return saved;
+}
+
 function summarizeCondition(rawRuns) {
   const first = rawRuns[0];
   const interactive = summarizePhase(rawRuns.map((r) => ({ raw: r.interactive, mainThread: r.mainThread })));
@@ -353,6 +410,31 @@ async function main() {
     const { targetInfos } = await browser.send("Target.getTargets");
     const pageTarget = targetInfos.find((t) => t.type === "page");
     if (!params.headless) await fitViewport(browser, page, pageTarget.targetId);
+
+    if (stressMode) {
+      const rows = [];
+      for (const variant of params.variants) {
+        for (const dpr of params.dprs) {
+          await page.send("Page.navigate", { url: `${baseUrl}/roughs.html?v=${variant}&bench=1&dpr=${dpr}` });
+          await sleep(300);
+          const ready = await callInPage(page, waitReadyInPage, { timeoutMs: 30_000 });
+          if (!ready.ok) throw new Error(`${variant}/dpr${dpr}: WebGPU layer not ready (${ready.backend}: ${ready.reason})`);
+          await sleep(800);
+          for (const light of SCREENSHOT_LIGHTS) {
+            const r = await callInPage(page, stressInPage, { u: light.u, v: light.v, frames: params.frames, timeoutMs: 30_000 });
+            rows.push({ variant, dpr, light: light.name, ...r.medians });
+            console.log(`${variant} dpr${dpr} ${light.name}: ${JSON.stringify(r.medians)}${process.env.STRESS_DEBUG ? " " + JSON.stringify(r.sample) : ""}`);
+          }
+        }
+      }
+      console.log(`${MARKER} ${JSON.stringify({ stress: rows })}`);
+      return;
+    }
+    if (screenshotDir !== null) {
+      const saved = await captureScreenshots({ page, baseUrl });
+      console.log(`${MARKER} ${JSON.stringify({ screenshots: saved })}`);
+      return;
+    }
 
     // environment (adapter info needs a secure-context page with WebGPU)
     await page.send("Page.navigate", { url: `${baseUrl}/roughs.html` });

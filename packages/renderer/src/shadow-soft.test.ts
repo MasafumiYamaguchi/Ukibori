@@ -1,21 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { HostBuffer } from "./buffer";
-import { computeDecimatedVisibility, computeVisibility, prepareShadowContext } from "./shadow";
+import { computeVisibility, prepareShadowContext } from "./shadow";
 import {
   ALLOWED_SHADOW_SAMPLES,
-  DEFAULT_SHADOW_RESOLUTION,
   DEFAULT_SHADOW_SAMPLES,
-  KERNEL_VARIANT_ROTATION,
-  SHADOW_KERNEL_VARIANTS,
   SHADOW_MAX_SAMPLES,
-  computeSoftSampleDirectionVariants,
-  computeSoftSampleDirections,
+  SHADOW_SWEEP_ELEVATIONS,
+  computeShadowSweepDirections,
   sanitizeAngularRadius,
-  decimatedExtent,
-  sanitizeShadowResolution,
   sanitizeShadowSamples,
-  shadowDecimation,
-  softKernelVariant,
 } from "./shadow-sampling";
 import { createScene } from "./scene";
 import type { Scene } from "./scene";
@@ -117,28 +110,54 @@ describe("shadow-sampling — deterministic cone construction", () => {
     expect(sanitizeAngularRadius(0.15)).toBe(Math.fround(0.15));
   });
 
-  it("computes deterministic unit-length directions shared by both backends", () => {
-    const dirs = computeSoftSampleDirections(LIGHT_FROM_RIGHT, Math.fround(0.15), 8);
-    expect(dirs).toHaveLength(8 * 3);
-    for (let i = 0; i < 8; i++) {
-      const len = Math.hypot(dirs[i * 3], dirs[i * 3 + 1], dirs[i * 3 + 2]);
-      // f32 rounding of each component keeps the norm within ~1e-6 of 1.
-      expect(Math.abs(len - 1)).toBeLessThan(1e-6);
+  it("samples the disk with `samples` azimuth sweeps x SHADOW_SWEEP_ELEVATIONS slopes", () => {
+    const L = { x: 0.6, y: -0.8 * 0.95, z: 0.3 };
+    const n = Math.hypot(L.x, L.y, L.z);
+    const light = { x: L.x / n, y: L.y / n, z: L.z / n };
+    const hxy = Math.hypot(light.x, light.y);
+    const centerSlope = light.z / hxy;
+    for (const samples of [4, 8, 16]) {
+      const dirs = computeShadowSweepDirections(light, 0.05, samples);
+      expect(dirs).toHaveLength(samples);
+      const azimuths = dirs.map((d) => Math.atan2(d.dirY, d.dirX));
+      const center = Math.atan2(light.y, light.x);
+      for (const d of dirs) {
+        expect(Math.hypot(d.dirX, d.dirY)).toBeCloseTo(1, 12);
+        expect(d.slopes).toHaveLength(SHADOW_SWEEP_ELEVATIONS);
+        // slopes increase with the elevation index (the coverage interpolation relies on it)
+        for (let e = 1; e < d.slopes.length; e++) expect(d.slopes[e]).toBeGreaterThan(d.slopes[e - 1]);
+      }
+      // the strips are symmetric about the light azimuth and inside the cone
+      const offsets = azimuths.map((a) => a - center).sort((p, q) => p - q);
+      for (let i = 0; i < samples; i++) {
+        expect(offsets[i]).toBeCloseTo(-offsets[samples - 1 - i], 9);
+        expect(Math.abs(offsets[i])).toBeLessThan(0.05 / hxy + 1e-9);
+      }
+      // the middle elevations bracket the center slope
+      const mid = dirs[Math.floor(samples / 2)];
+      expect(Math.min(...mid.slopes)).toBeLessThan(centerSlope);
+      expect(Math.max(...mid.slopes)).toBeGreaterThan(centerSlope);
     }
-    const again = computeSoftSampleDirections(LIGHT_FROM_RIGHT, Math.fround(0.15), 8);
-    expect(Array.from(dirs)).toEqual(Array.from(again));
+    // deterministic
+    expect(computeShadowSweepDirections(light, 0.05, 8)).toEqual(computeShadowSweepDirections(light, 0.05, 8));
   });
 
-  it("collapses to the light direction itself when the radius is zero", () => {
-    const dirs = computeSoftSampleDirections(LIGHT_FROM_RIGHT, 0, 4);
-    for (let i = 0; i < 4; i++) {
-      expect(dirs[i * 3]).toBe(Math.fround(LIGHT_FROM_RIGHT.x));
-      expect(dirs[i * 3 + 1]).toBe(Math.fround(LIGHT_FROM_RIGHT.y));
-      expect(dirs[i * 3 + 2]).toBe(Math.fround(LIGHT_FROM_RIGHT.z));
+  it("collapses to one sweep along the light on the hard path", () => {
+    for (const [radius, samples] of [[0, 8], [0.1, 1]] as const) {
+      const dirs = computeShadowSweepDirections(LIGHT_FROM_RIGHT, radius, samples);
+      expect(dirs).toHaveLength(1);
+      expect(dirs[0].dirX).toBeCloseTo(1, 12);
+      expect(dirs[0].dirY).toBe(0);
+      expect(dirs[0].slopes).toHaveLength(1);
+      expect(dirs[0].slopes[0]).toBeCloseTo(1, 6);
     }
+    // a vertical light has no horizontal direction: one lit sample
+    const vertical = computeShadowSweepDirections({ x: 0, y: 0, z: 1 }, 0, 1);
+    expect(vertical).toHaveLength(1);
+    expect(vertical[0].horizontal).toBe(0);
   });
 
-  it("derives production cone directions from the canonical f32 light direction (#5)", () => {
+  it("derives production sweeps from the canonical f32 light direction (#5)", () => {
     // The x component carries sub-f32 precision, so the raw f64 direction
     // and the encoded header's f32 direction genuinely differ.
     const scene = createScene({
@@ -151,15 +170,12 @@ describe("shadow-sampling — deterministic cone construction", () => {
       },
     });
     const ctx = prepareShadowContext(scene, flatReceivers(), { samples: 8 });
-    // The GPU consumes the ENCODED header's fround'ed components; the
-    // production CPU path must derive its cone from the SAME values.
     const header = parseHeader(encodeScene(scene, 1).bytes);
-    const expected = computeSoftSampleDirections(
-      header.lightDirection,
-      Math.fround(0.15),
-      8,
-    );
-    expect(Array.from(ctx.sampleDirs!)).toEqual(Array.from(expected));
+    const expected = computeShadowSweepDirections(header.lightDirection, Math.fround(0.15), 8);
+    expect(ctx.plan.sweeps).toHaveLength(expected.length);
+    expect(ctx.lx).toBe(header.lightDirection.x);
+    expect(ctx.ly).toBe(header.lightDirection.y);
+    expect(ctx.lz).toBe(header.lightDirection.z);
   });
 
   it("sanitizes hostile angular radii so createScene -> encode -> validate always holds (#6)", () => {
@@ -259,14 +275,16 @@ describe("hard-shadow compatibility (#17 semantics unchanged)", () => {
     }
   });
 
-  it("selects the hard path whenever the prepared context has no cone", () => {
+  it("selects the hard path whenever the prepared context has no light size", () => {
     const ctx = prepareShadowContext(sceneWithLight(LIGHT_FROM_RIGHT), flatReceivers(), {
       samples: 16,
     });
     expect(ctx.angularRadius).toBe(0);
-    expect(ctx.sampleDirs).toBeNull();
     expect(ctx.samples).toBe(1);
-    // an explicit positive radius arms the cone
+    expect(ctx.plan.sweeps).toHaveLength(1);
+    expect(ctx.plan.elevations).toBe(1);
+    expect(ctx.plan.totalSamples).toBe(1);
+    // an explicit positive radius arms the disk sampling
     const soft = prepareShadowContext(
       sceneWithLight(LIGHT_FROM_RIGHT, 0.15),
       flatReceivers(),
@@ -274,8 +292,8 @@ describe("hard-shadow compatibility (#17 semantics unchanged)", () => {
     );
     expect(soft.angularRadius).toBe(Math.fround(0.15));
     expect(soft.samples).toBe(8);
-    expect(soft.sampleDirs).not.toBeNull();
-    expect(soft.sampleDirs).toHaveLength(8 * 3);
+    expect(soft.plan.sweeps).toHaveLength(8);
+    expect(soft.plan.totalSamples).toBe(8 * SHADOW_SWEEP_ELEVATIONS);
   });
 });
 
@@ -346,152 +364,17 @@ describe("#41 soft visibility on the slab fixture", () => {
   });
 });
 
-describe("#43 kernel-variant decorrelation", () => {
-  it("rotates the Vogel pattern into SHADOW_KERNEL_VARIANTS distinct f32 variants", () => {
-    const dirs0 = computeSoftSampleDirections(LIGHT_FROM_RIGHT, Math.fround(0.15), 8, 0);
-    expect(KERNEL_VARIANT_ROTATION).toBeCloseTo((Math.PI * 2) / SHADOW_KERNEL_VARIANTS, 12);
-    const variants = computeSoftSampleDirectionVariants(LIGHT_FROM_RIGHT, Math.fround(0.15), 8);
-    expect(variants).toHaveLength(SHADOW_KERNEL_VARIANTS);
-    for (let v = 0; v < SHADOW_KERNEL_VARIANTS; v++) {
-      expect(variants[v]).toHaveLength(8 * 3);
-      // variant 0 reproduces the unrotated #41 pattern bit-for-bit
-      if (v === 0) {
-        expect(Array.from(variants[0])).toEqual(Array.from(dirs0));
-      }
-      // all variants are unit-length f32 directions
-      for (let i = 0; i < 8; i++) {
-        const len = Math.hypot(variants[v][i * 3], variants[v][i * 3 + 1], variants[v][i * 3 + 2]);
-        expect(Math.abs(len - 1)).toBeLessThan(1e-6);
-      }
-      // consecutive variants differ in at least one direction component
-      if (v > 0) {
-        let differs = false;
-        for (let i = 0; i < 8 * 3 && !differs; i++) {
-          differs = variants[v][i] !== variants[v - 1][i];
-        }
-        expect(differs).toBe(true);
-      }
-    }
-  });
-
-  it("hashes render texels to a deterministic, well-mixed variant", () => {
-    // deterministic: same (x, y) -> same variant
-    expect(softKernelVariant(3, 7)).toBe(softKernelVariant(3, 7));
-    // the hash covers every variant and neighboring texels do not all share
-    // one orientation
-    const seen = new Set<number>();
-    let neighborsShare = 0;
-    const samples = 200;
-    for (let i = 0; i < samples; i++) {
-      const x = (i * 7) % 40;
-      const y = (i * 13) % 40;
-      seen.add(softKernelVariant(x, y));
-      if (softKernelVariant(x, y) === softKernelVariant(x + 1, y)) {
-        neighborsShare += 1;
-      }
-    }
-    expect(seen.size).toBeGreaterThanOrEqual(SHADOW_KERNEL_VARIANTS - 1);
-    // a 1-in-8 chance per neighbor pair: 200 pairs sharing > 60 would be a
-    // 60+ sigma deviation from uniformity
-    expect(neighborsShare).toBeLessThan(200 * 0.3);
-  });
-
-  it("keeps raw visibility a valid k/n dyadic fraction on the soft path", () => {
-    const receivers = flatReceivers();
-    const caster = slabCaster();
-    for (const samples of [4, 8, 16]) {
-      const vis = computeVisibility(sceneWithLight(LIGHT_FROM_RIGHT, 0.2), receivers, {
-        casterHeight: caster,
-        samples,
-      });
-      for (const v of toArray(vis)) {
-        const fraction = v * samples;
-        expect(Number.isInteger(fraction)).toBe(true);
-        expect(fraction).toBeGreaterThanOrEqual(0);
-        expect(fraction).toBeLessThanOrEqual(samples);
-      }
-    }
-  });
-
-  it("is deterministic across repeated identical dispatches (no frame-dependent seed)", () => {
-    const receivers = flatReceivers();
-    const options = { casterHeight: slabCaster(), samples: 8 as const };
-    const a = computeVisibility(sceneWithLight(LIGHT_FROM_RIGHT, 0.2), receivers, options);
-    const b = computeVisibility(sceneWithLight(LIGHT_FROM_RIGHT, 0.2), receivers, options);
-    expect(toArray(b)).toEqual(toArray(a));
-  });
-
-  it("exposes the per-texel variant through the prepared context", () => {
-    const receivers = flatReceivers();
-    const scene = sceneWithLight(LIGHT_FROM_RIGHT, 0.2);
-    const ctx = prepareShadowContext(scene, receivers, { samples: 8 });
-    expect(ctx.sampleDirVariants).not.toBeNull();
-    expect(ctx.sampleDirVariants).toHaveLength(SHADOW_KERNEL_VARIANTS);
-    expect(ctx.sampleDirs).toBe(ctx.sampleDirVariants![0]);
-    // hard paths never build variants
-    const hard = prepareShadowContext(sceneWithLight(LIGHT_FROM_RIGHT, 0), receivers, { samples: 8 });
-    expect(hard.sampleDirVariants).toBeNull();
-  });
-});
-
-describe("half-resolution soft raster (decimated march)", () => {
-  it("sanitizes the resolution and selects decimation 2 only on the soft path", () => {
-    expect(DEFAULT_SHADOW_SAMPLES).toBe(4);
-    expect(DEFAULT_SHADOW_RESOLUTION).toBe("half");
-    expect(sanitizeShadowResolution(undefined)).toBe("half");
-    expect(sanitizeShadowResolution("full")).toBe("full");
-    expect(sanitizeShadowResolution("FULL")).toBe("half");
-    expect(sanitizeShadowResolution(2)).toBe("half");
-    expect(shadowDecimation(0.1, 4, "half")).toBe(2);
-    expect(shadowDecimation(0.1, 4, "full")).toBe(1);
-    expect(shadowDecimation(0, 4, "half")).toBe(1);
-    expect(shadowDecimation(0.1, 1, "half")).toBe(1);
-    expect(decimatedExtent(9, 2)).toBe(5);
-    expect(decimatedExtent(8, 2)).toBe(4);
-    expect(decimatedExtent(1, 2)).toBe(1);
-    expect(decimatedExtent(7, 1)).toBe(7);
-  });
-
-  it("equals the full-resolution value at every even render texel (DPR, odd extents, caster field, receivers)", () => {
-    for (const [size, dpr] of [[16, 1], [15, 1], [17, 1.5], [13, 2]] as const) {
-      const height = flatReceivers(size);
-      const caster = slabCaster(size, 5, 10, 4, 8, 5);
-      // a non-receiving surface owner on a few texels exercises the
-      // receivesShadow rule at representative texels
-      const objectId = new HostBuffer({ width: size, height: size, channels: 1, format: "u32" });
-      for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-          objectId.set(x, y, 0, x < 3 && y < 3 ? 1 : 0xffffffff);
-        }
-      }
-      const scene = createScene({
-        width: size,
-        height: size,
-        surfaces: [slabSurface(), slabSurface({ id: "deaf", receivesShadow: false })],
-        light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius: 0.15 },
-      });
-      for (const samples of [4, 8]) {
-        const options = { samples, dpr, casterHeight: caster, objectId };
-        const full = computeVisibility(scene, height, options);
-        const low = computeDecimatedVisibility(scene, height, options, 2);
-        expect(low.spec.width).toBe(Math.ceil(size / 2));
-        expect(low.spec.height).toBe(Math.ceil(size / 2));
-        for (let ly = 0; ly < low.spec.height; ly++) {
-          for (let lx = 0; lx < low.spec.width; lx++) {
-            expect(low.get(lx, ly, 0)).toBe(full.get(2 * lx, 2 * ly, 0));
-          }
-        }
-        expect(Array.from(computeDecimatedVisibility(scene, height, options, 1).data)).toEqual(
-          Array.from(full.data),
-        );
-      }
-    }
-  });
-
-  it("rejects a non-positive or fractional decimation", () => {
-    const scene = createScene({ width: 4, height: 4, surfaces: [], light: { direction: LIGHT_FROM_RIGHT, intensity: 1 } });
-    for (const d of [0, -1, 1.5]) {
-      expect(() => computeDecimatedVisibility(scene, flatReceivers(4), {}, d)).toThrow(/decimation/);
-    }
+describe("sweep soft visibility values", () => {
+  it("is a continuous coverage fraction: penumbra texels take more than samples+1 levels", () => {
+    const receivers = flatReceivers(48);
+    const caster = slabCaster(48, 30, 40, 18, 30, 8);
+    const vis = computeVisibility(sceneWithLight(LIGHT_FROM_RIGHT, 0.2), receivers, {
+      casterHeight: caster,
+      samples: 4,
+    });
+    const levels = new Set(toArray(vis));
+    // the elevation coverage is interpolated, so the penumbra is not limited
+    // to the 4 x 4 + 1 sample-count levels
+    expect(levels.size).toBeGreaterThan(4 * SHADOW_SWEEP_ELEVATIONS + 1);
   });
 });

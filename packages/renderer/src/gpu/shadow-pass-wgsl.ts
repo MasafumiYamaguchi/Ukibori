@@ -1,873 +1,540 @@
 import { WGSL_SCENE_BASE } from "./wgsl";
+import { SHADOW_SLOPE_ONE, SHADOW_SLOPE_SHIFT, SHADOW_SWEEP_ELEVATIONS } from "../shadow-sampling";
 
 /**
- * #27 shadow-pass WGSL shader — the GPU-resident hard shadow visibility stage.
+ * Phase 3-1 shadow pass WGSL — cast-shadow visibility by height-field SWEEPS.
  *
- * This is a SELF-CONTAINED compute module (one invocation per render texel)
- * that consumes the #25 allocations DIRECTLY — the full visible height
- * field (binding 1), the caster-only height field (binding 2), the full
- * object-id field (binding 3) and the uploaded ABI surface records
- * (binding 4, used ONLY to resolve `receivesShadow` from the SurfaceRecord
- * flags) — plus a small uniform (binding 0), and writes one tightly packed
- * f32 visibility scalar per texel (binding 5): `1.0` lit, `0.0` occluded.
- * No height/ownership/visibility readback exists anywhere in production
- * code; the march itself never samples an out-of-range storage element.
+ * The CPU reference and the meaning are in `shadow.ts`; the sample set and the
+ * sweep geometry (lines, walk order, window, f32 slopes, fixed-point line
+ * slope) are planned on the host by `planShadowSweeps` (`shadow-sampling.ts`)
+ * and packed into the uniform, so both backends walk identical lines. Parity
+ * is tolerance based (docs/reports/PARITY_POLICY.md).
  *
- * ## Parity with the CPU reference (docs/reports/PARITY_POLICY.md)
+ * ## Entry points (one compute pass)
  *
- * The CPU oracle is the SEMANTIC reference: this pass must implement the
- * same algorithm and formulas. The notes below on operation order and f32
- * forming describe how the current shader is written — today its output
- * matches the oracle exactly — but that is an observed property, not a
- * requirement: a future change only has to keep the visibility inside the
- * parity policy (hard: exact except budgeted 0<->1 flips on boundary
- * texels; soft: within 1/64 except budgeted boundary texels).
+ * 0. `SHADOW_PACK_WGSL` (only when the height fields changed since the last
+ *    build) — the (caster, receiver) height pairs in BOTH layouts: row-major
+ *    for y-major sweeps and column-major for x-major sweeps, so the lines of
+ *    one SIMD group (adjacent minor texels) always read consecutive
+ *    addresses, and one vec2 read gives both the caster and the receiver.
  *
- * ## Fixed #17/#18 CPU semantics mirrored here (the oracle is
- * `packages/renderer/src/shadow.ts`)
+ * 1. `SHADOW_SWEEP_WGSL` — one invocation per (sweep, line). The lines of
+ *    a workgroup walk in lockstep (coalesced reads) from the light side, one
+ *    major texel per step with incremental integer line state. Per step a walk
+ *    resolves the receiver texel the line crosses (nearest line along the
+ *    minor axis): with the per-elevation margins `m_e = max(Hc_j' +
+ *    slopeStep_e * j') - (h + bias + slopeStep_e * j)` over the upstream
+ *    steps (occluded where `m_e > 0`, strict), the occluded fraction of the
+ *    strip's elevation range is the zero crossing of the margins
+ *    interpolated across the elevation samples (`quantizedCoverage`; exactly
+ *    0 or 1 on the hard path), quantized to 8 bits. The values of
+ *    `STEPS_PER_WORD` steps are packed per u32 in registers and stored to
+ *    the sweep's plane in LINE layout: word `planeOffset + (j /
+ *    STEPS_PER_WORD) * lineCount + (l - lineMin)`. Every word is written by
+ *    exactly one invocation (adjacent lines write adjacent words), so there
+ *    are no atomics and nothing to clear: each frame overwrites every word a
+ *    texel maps to. Then the line's occluder sample (caster at the major
+ *    texel center, linear along the minor axis) joins the running maxima.
  *
- * For a receiver texel at DPR `dpr`, the logical scene position is
- * `P = ((tx + 0.5) / dpr, (ty + 0.5) / dpr, Hfull(P.xy))`. The march
- * follows the NORMALIZED directional light (direction points FROM the
- * receiver TOWARD the light):
+ *    The windowed walk (`maxDistance` shorter than the walk) uses the exact
+ *    van Herk / Gil-Werman split with blocks of `window` steps: the forward
+ *    walk resets the maxima at every block start (covering the part of each
+ *    receiver's window inside the block of its previous step), and a
+ *    backward walk per block keeps suffix maxima, which cover the rest of
+ *    the window of the receiver `window` steps downstream: that invocation
+ *    replaces the forward coverage with the larger of the two (the window
+ *    maximum is the larger part).
  *
- *     for k = 1 .. stepCount:                     (t = f32(k) * stepSize)
- *         sampleXY = P.xy + light.xy * t
- *         rayZ     = f32(P.z + light.z * t)
- *         stop lit if sampleXY leaves the pixel-center rectangle
- *         stop lit if rayZ > maxCasterHeight + bias
- *         occluded if f32(Hcaster(sampleXY)) > f32(rayZ + bias)
+ * 2. `SHADOW_FINALIZE_WGSL` — one invocation per texel: for every sweep it
+ *    maps the texel to (line, step) with the same integer line geometry,
+ *    reads the coverage q, and writes `(litSamples + sum(elevations * (1 -
+ *    q / 255))) / totalSamples` as the f32 visibility (1.0 for a
+ *    non-receiving owner or a frame without casters).
  *
- * - `Hfull` (binding 1) supplies the receiver z (f32, never re-rounded).
- * - `Hcaster` (binding 2) is the separately composed caster-only height
- *   field (#27 caster-height pass); a non-casting top surface must never
- *   hide a lower casting surface, so occlusion samples THIS field, never
- *   the full-field owner at a ray sample.
- * - Receiver ownership comes from the #25 object-id field: `NO_OWNER` (the
- *   base plane) RECEIVES shadows; a valid owner with the ABI
- *   `FLAG_RECEIVES_SHADOW` bit clear returns `1.0` before marching; an
- *   invalid owner (never emitted by valid #25 output) follows the CPU
- *   defensive behavior and is treated as receiving.
- * - When the scene has NO casting surface (`hasCasters == 0`) every
- *   invocation returns `1.0` without marching; empty space along a ray is
- *   sampled normally.
- * - Bilinear sampling matches the CPU oracle's DPR-aware conversion:
- *   logical scene position -> render-field interpolation coordinates use
- *   the same center convention, `fx = sx * dpr - 0.5` (the receiver's own
- *   texel maps back to `fx = tx` exactly). Render texel centers are the
- *   samples, interpolation is row-major, and the four lookup indices
- *   replicate the edge (`clamp`), so no wrap and no out-of-bounds element
- *   is ever touched. The march checks the inclusive pixel-center rectangle
- *   in LOGICAL scene units — from the first texel center `0.5 / dpr` to
- *   the LAST texel center `(extent - 0.5) / dpr` on each axis — BEFORE
- *   sampling.
- * - The strict comparison is preserved: an occluder blocks only when its
- *   f32 sampled height is GREATER THAN `f32(rayZ + bias)`; equality is
- *   lit. Operation order mirrors the CPU oracle: `rayZ` is formed in f32
- *   exactly like `Math.fround(rz0 + lz * t)` with f32 `t` (the host keeps
- *   `t = f32(k) * stepSize`, so power-of-two steps stay exact).
- * - Termination: `stepCount = floor(maxDistance / stepSize)` is computed
- *   and bounded on the HOST (`MAX_SHADOW_STEP_COUNT`); the shader iterates
- *   an INTEGER step index, so the u32 loop always terminates even when a
- *   (positive, accepted) subnormal stepSize makes `t` round to a constant
- *   — a value whose f32 rounds to zero is rejected by the host sanitizer
- *   and can never appear here.
- * - #48 ray-bound clipping: projected XY coordinates are monotone along a
- *   ray, and an upward ray's historical f32 `rayZ` series is monotone too.
- *   The last reachable integer step is found with one exact combined-prefix
- *   binary search using those same f32 expressions. Non-rising rays perform
- *   the historical step-1 height check, then search only the XY prefix. No
- *   analytic ratio or magic safety margin is used, so no valid sample is
- *   skipped and the per-step bounds branch is removed from the normal path.
- * - #48 empty-space culling: the host packs the union of casting-surface
- *   footprint AABBs into the otherwise-unused w lanes of the first four
- *   sample-direction vec4s. Outside that union (with a conservative
- *   two-texel interpolation pad), the caster field is zero and its four
- *   storage reads are skipped whenever the zero base plane cannot satisfy the
- *   strict comparison.
- * - #57 retained dynamic-light clipping: when a rising ray's first
- *   threshold already reaches the host-derived caster-height maximum, the
- *   ray is proven lit immediately. Otherwise the same historical discrete
- *   coordinate expression locates the first and last steps intersecting the
- *   padded caster union AABB, so known-zero prefixes and suffixes execute no
- *   march iterations while sample positions and the strict comparison stay
- *   unchanged.
- * - Tile empty-space skipping: a separate build entry point
- *   (`SHADOW_TILE_MAX_WGSL`, dispatched in the SAME compute pass right
- *   before the march on every frame, band frames included) reduces the
- *   caster field to one conservative upper bound per
- *   `SHADOW_TILE_SIZE`-square texel tile (`casterTileMax`, binding 6). A
- *   rising ray whose historical threshold already reaches the bound of the
- *   tile holding its bilinear base texel cannot be occluded by any sample
- *   whose base texel stays within that tile widened by one texel, so those
- *   steps are proven lit without reading the height field. See
- *   `tileSkipLastStep` for the exact discrete rule; sampled steps keep the
- *   historical expressions and the strict comparison.
+ * ## Uniform (`ShadowPassParams`, 1088 bytes)
  *
- * ## Conservative early-exit bound (host-derived, no readback)
+ * | offset | field | meaning |
+ * |---|---|---|
+ * | 0 | dpr (f32) | render DPR (informational) |
+ * | 4 | bias (f32) | self-shadow bias (scene units) |
+ * | 8 | width (u32) | render width |
+ * | 12 | height (u32) | render height |
+ * | 16 | sweepCount (u32) | active sweeps (<= 16) |
+ * | 20 | totalLines (u32) | lines over all sweeps (sweep dispatch size) |
+ * | 24 | windowed (u32) | 1 when any sweep has a finite window |
+ * | 28 | hasCasters (u32) | 0 = no casting surface: all lit |
+ * | 32 | litSamples (u32) | samples of skipped vertical sweeps (always lit) |
+ * | 36 | totalSamples (u32) | visibility denominator |
+ * | 40 | elevations (u32) | elevations per sweep (1 hard) |
+ * | 44 | surfaceCount (u32) | header surface count |
+ * | 48..63 | padding | |
+ * | 64 + 64 s | sweeps[s] | slopeFixed i32, xMajor u32, up u32, window u32, lineMin i32, lineCount u32, lineOffset u32, planeOffset u32, slopeSteps vec4 x 2 |
  *
- * `maxCasterHeight = max(elevation + thickness)` over the CASTING ABI
- * surface records is computed on the host from the already CPU-resident,
- * validated scene bytes — never by scanning the GPU height field. It is an
- * upper bound on every f32 sample of the caster field (flat tops equal
- * `f32(elevation + thickness)`, bevels/SDF edges are lower), so
- * `rayZ > maxCasterHeight + bias` cannot remove a blocker: it only stops
- * the march once no sample can possibly exceed `rayZ + bias`.
+ * ## Bindings
  *
- * ## Pass bindings (group 0, owned by `ShadowPass`)
- *
- * | binding | type   | meaning                                        |
- * |---------|--------|------------------------------------------------|
- * | 0       | uniform| ShadowPassParams (2144 bytes)                 |
- * | 1       | storage| inHeight: array<f32> (#25 full height,         |
- * |         |        | read-only, bound DIRECTLY, never copied)       |
- * | 2       | storage| inCasterHeight: array<f32> (#27 caster height, |
- * |         |        | read-only, bound DIRECTLY, never copied)       |
- * | 3       | storage| objectId: array<u32> (#25 object-id, read-only)|
- * | 4       | storage| surfaces: array<SurfaceRecord> (uploaded ABI   |
- * |         |        | records, read-only, receivesShadow only)       |
- * | 5       | storage| outVisibility: array<f32> (read_write)         |
- * | 6       | storage| casterTileMax: array<f32> (pass-owned, read-   |
- * |         |        | only here; written by the tile build entry)    |
- *
- * The tile build module (`SHADOW_TILE_MAX_WGSL`) has its own group 0:
- * binding 0 the same ShadowPassParams uniform (only width/height are
- * read), binding 1 `inCasterHeight` (read-only) and binding 2
- * `casterTileMax` (read_write) — two storage bindings.
- *
- * ## ShadowPassParams — 2144 bytes, align 16, little-endian host packing
- *
- * | offset | size | field            | meaning                               |
- * |--------|------|------------------|---------------------------------------|
- * | 0      | 4    | dpr (f32)        | render DPR (scene units per texel)    |
- * | 4      | 12   | _pad0..2 (f32)   | 0 (vec4 alignment)                    |
- * | 16     | 16   | lightDirection   | vec4 (x, y, z, 0), normalized light   |
- * |        |      | (vec4<f32>)      | from receiver toward the light        |
- * | 32     | 4    | stepSize (f32)   | march step in scene units (> 0)       |
- * | 36     | 4    | bias (f32)       | self-shadow acne bias (>= 0)          |
- * | 40     | 4    | maxDistance (f32)| maximum march distance                |
- * | 44     | 4    | maxCasterHeight  | host-derived caster-top bound (f32)   |
- * |        |      | (f32)            |                                       |
- * | 48     | 4    | width (u32)      | render width (texels)                 |
- * | 52     | 4    | height (u32)     | render height (texels)                |
- * | 56     | 4    | workgroupSize    | documented dispatch workgroup size    |
- * |        |      | (u32)            |                                       |
- * | 60     | 4    | surfaceCount     | header surface count (u32)            |
- * |        |      | (u32)            |                                       |
- * | 64     | 4    | stepCount (u32)  | floor(maxDistance / stepSize),        |
- * |        |      |                  | <= MAX_SHADOW_STEP_COUNT              |
- * | 68     | 4    | hasCasters (u32) | 1 when any surface has FLAG_CASTS_    |
- * |        |      |                  | SHADOW (early exit 1.0 when 0)        |
- * | 72     | 4    | yOffset (u32)    | #32 region dispatch texel offset      |
- * |        |      |                  | (0 = full frame; the shader indexes   |
- * |        |      |                  | `g = gid.x + yOffset`)               |
- * | 76     | 4    | regionEnd (u32)  | #32 exclusive texel end of the        |
- * |        |      |                  | dispatched region (0 = full-frame     |
- * |        |      |                  | sentinel — a band may legitimately    |
- * |        |      |                  | start at y0 = 0, so the region is     |
- * |        |      |                  | signaled by regionEnd alone; the      |
- * |        |      |                  | shader guards `regionEnd != 0 &&      |
- * |        |      |                  | g >= regionEnd`, so dispatch padding  |
- * |        |      |                  | never writes a retained texel)        |
- * | 80     | 4    | angularRadius    | #41 light angular radius in radians   |
- * |        |      | (f32)            | (0 = hard path)                       |
- * | 84     | 4    | sampleCount (u32)| #41 area-light samples (1 = hard path)|
- * | 88     | 4    | decimation (u32) | output raster decimation: 1 = one     |
- * |        |      |                  | output texel per render texel, 2 =    |
- * |        |      |                  | half-resolution soft raster (output   |
- * |        |      |                  | texel (ox, oy) marches render texel   |
- * |        |      |                  | (2ox, 2oy))                           |
- * | 92     | 4    | outWidth (u32)   | output raster width                   |
- * |        |      |                  | = ceil(width / decimation); the       |
- * |        |      |                  | output height is ceil(height /        |
- * |        |      |                  | decimation), derived in the shader    |
- * | 96..   | 2048 | sampleDirs       | #43 KERNEL_VARIANTS x MAX_SAMPLES     |
- * |        |      | (array<vec4<f32>>,| packed cone directions; variant v's   |
- * |        |      | 128 entries)     | sample s lives at index v*16 + s.     |
- * |        |      |                  | The w lanes of entries 0..3 carry the |
- * |        |      |                  | conservative caster AABB (minX, minY,  |
- * |        |      |                  | maxX, maxY); direction code reads xyz. |
- *
- * `width`/`height` are host-validated (positive integers, u32-bounded
- * texel count, byte-length-consistent with every bound field), so the
- * shader's `params.width * params.height` product and every row/texel
- * index can never overflow u32 or sample out of a buffer. All offsets are
- * pinned by `shadow-pass.ts` (host) and by the Node contract tests.
- *
- * ## Output layout
- *
- * One tightly packed row-major scalar f32 per OUTPUT texel —
- * `4 * outWidth * outHeight` logical bytes; output texel `(ox, oy)` lives at
- * array index `oy * outWidth + ox` and holds the visibility of render texel
- * `(ox * decimation, oy * decimation)`. With decimation 1 this is the
- * historical render-extent field. `yOffset`/`regionEnd` index OUTPUT texels.
- * Every input (heights, ownership, kernel variant, bilinear sampling, bounds,
- * tile bounds) stays in RENDER texels, so a decimated texel's value is
- * exactly the full-resolution value of its render texel. Production usage is
- * `STORAGE | COPY_SRC | COPY_DST`, never mapped.
+ * Sweep: 0 uniform, 1 fields (vec2 f32, read), 2 planes (u32, read_write).
+ * Finalize: 0 uniform, 1 planes (u32, read), 2 objectId (u32, read),
+ * 3 surfaces (read), 4 outVisibility (f32, read_write). Pack: 0 uniform,
+ * 1 inHeight, 2 inCasterHeight (f32, read), 3 fields (vec2 f32,
+ * read_write).
  */
 
-/** Dispatch workgroup size for the shadow pass (documented, injected into WGSL). */
+/** Sweep entry workgroup size (one invocation per line). */
 export const SHADOW_WORKGROUP_SIZE = 64;
 
-/**
- * #41 maximum area-light sample count: the params uniform carries a fixed
- * `array<vec4<f32>, SHADOW_MAX_SAMPLES>` of host-computed cone directions
- * per KERNEL VARIANT after the scalar fields.
- */
-export const SHADOW_MAX_SAMPLES = 16;
+/** Finalize entry workgroup size (one invocation per texel, grid stride). */
+export const SHADOW_FINALIZE_WORKGROUP_SIZE = 64;
 
-/**
- * #43 deterministic kernel-variant count (mirrors
- * `SHADOW_KERNEL_VARIANTS` in `shadow-sampling.ts`): the uniform packs this
- * many full direction arrays and every texel selects one through the
- * `kernelVariant(tx, ty)` integer hash below, decorrelating neighboring
- * texels' sampling error while both backends trace byte-identical f32
- * directions.
- */
-export const SHADOW_KERNEL_VARIANTS = 8;
+/** Side of the square texel tile of the pack entry (16 x 16 invocations). */
+export const SHADOW_TILE = 16;
 
-/**
- * ShadowPassParams uniform byte length: 96 bytes of scalars/padding (16-byte
- * aligned) plus SHADOW_KERNEL_VARIANTS * 16 packed vec4 sample directions =
- * 96 + 8 * 256 = 2144 bytes. The first four direction w lanes are reused for
- * the #48 caster AABB hint; xyz direction values remain byte-identical.
- */
-export const SHADOW_PARAMS_BYTE_LENGTH = 96 + SHADOW_KERNEL_VARIANTS * SHADOW_MAX_SAMPLES * 16;
+/** Maximum sweeps per frame (the sanitized sample count's upper bound). */
+export const SHADOW_MAX_SWEEPS = 16;
+
+/** Elevation slots per sweep record (two vec4). */
+export const SHADOW_MAX_ELEVATIONS = 8;
+
+/** Byte stride of one sweep record. */
+export const SHADOW_SWEEP_RECORD_BYTES = 64;
+
+/** ShadowPassParams uniform byte length. */
+export const SHADOW_PARAMS_BYTE_LENGTH = 64 + SHADOW_MAX_SWEEPS * SHADOW_SWEEP_RECORD_BYTES;
 
 /** Logical output bytes per render texel: one tightly packed f32 scalar. */
 export const SHADOW_OUTPUT_BYTES_PER_TEXEL = 4;
 
+/** Bits stored per walk step: the occluded fraction of the strip's elevations, quantized to 0..255. */
+export const SHADOW_STEP_BITS = 8;
+
+/** Walk steps packed into one u32 plane word. */
+export const SHADOW_STEPS_PER_WORD = 32 / SHADOW_STEP_BITS;
+
+/** u32 words of one sweep's coverage plane (`ceil(majorExtent / STEPS_PER_WORD) * lineCount`). */
+export function shadowPlaneWords(majorExtent: number, lineCount: number): number {
+  return Math.ceil(majorExtent / SHADOW_STEPS_PER_WORD) * lineCount;
+}
+
 /**
- * Hard termination cap for the in-shader march: `stepCount =
- * floor(maxDistance / stepSize)` must be <= this after sanitization, so the
- * u32 loop terminates on every device. 2^24 steps is far beyond any
- * practical march and still trivially terminates.
+ * Deprecated (phase 3-1): the sweep has no march step count. Kept as an
+ * exported constant for source compatibility.
  */
 export const MAX_SHADOW_STEP_COUNT = 1 << 24;
 
-/**
- * Side of one square caster-height tile in render texels (the single knob
- * for the march's empty-space skip). Any positive value is correct; it only
- * trades how far one skip jumps against how tightly a tile bounds the
- * casters. Measured on Apple Metal (Chrome) with the sundial rough's pegs
- * (heights up to 56) under its low light, 8 samples, 2560x1600 texels:
- * shadow 149 ms without the skip, 53 / 31 / 21 ms with 8 / 16 / 32.
- */
-export const SHADOW_TILE_SIZE = 32;
+/** Elevation vectors per sweep (the running maxima live in one vec4 register). */
+const ELEVATION_VECTORS = SHADOW_SWEEP_ELEVATIONS / 4;
+if (ELEVATION_VECTORS !== 1) {
+  throw new Error(`the shadow kernels assume SHADOW_SWEEP_ELEVATIONS = 4, got ${SHADOW_SWEEP_ELEVATIONS}`);
+}
+const vecs = (fn: (k: number) => string): string =>
+  Array.from({ length: ELEVATION_VECTORS }, (_, k) => fn(k)).join("\n");
 
-/**
- * Texels each tile bound is widened by on every side (clamped to the
- * field). `sampleCasterHeight` reads its base texel x0 and x0 + 1; the
- * skip accepts base texels up to one texel outside the tile, so the four
- * bilinear taps of every skipped step stay within two texels of the tile.
- */
-export const SHADOW_TILE_PAD = 2;
-
-/** Workgroup size of the tile build entry point (one invocation per tile). */
-export const SHADOW_TILE_WORKGROUP_SIZE = 64;
-
-/** Tiles per axis for one render extent (ceil division; extent >= 1). */
-export function shadowTileCount(extent: number): number {
-  return Math.floor((extent - 1) / SHADOW_TILE_SIZE) + 1;
+const PARAMS_WGSL = /* wgsl */ `
+struct SweepParams {
+  slopeFixed: i32,
+  xMajor: u32,
+  up: u32,
+  window: u32,
+  lineMin: i32,
+  lineCount: u32,
+  lineOffset: u32,
+  planeOffset: u32,
+  slopeSteps: array<vec4<f32>, 2>,
 }
 
-const SHADOW_PARAMS_STRUCT_WGSL = /* wgsl */ `
-// #27/#41/#48 shadow pass params (2144 bytes, align 16; offsets pinned by
-// shadow-pass.ts)
 struct ShadowPassParams {
-  dpr: f32,             //  0 render DPR (scene units per render texel)
-  _pad0: f32,           //  4
-  _pad1: f32,           //  8
-  _pad2: f32,           // 12
-  lightDirection: vec4<f32>, // 16 (x, y, z, 0) normalized, toward the light
-  stepSize: f32,        // 32 march step in scene units (> 0)
-  bias: f32,            // 36 self-shadow acne bias (>= 0)
-  maxDistance: f32,     // 40 maximum march distance
-  maxCasterHeight: f32, // 44 host-derived caster-top bound (f32)
-  width: u32,           // 48 render width (texels)
-  height: u32,          // 52 render height (texels)
-  workgroupSize: u32,   // 56 documented dispatch workgroup size
-  surfaceCount: u32,    // 60 header surface count
-  stepCount: u32,       // 64 floor(maxDistance / stepSize), capped
-  hasCasters: u32,      // 68 1 when any surface casts (early exit when 0)
-  yOffset: u32,         // 72 #32 region dispatch texel offset (0 = full frame)
-  regionEnd: u32,       // 76 #32 exclusive region end (== texelCount full)
-  angularRadius: f32,   // 80 #41 light angular radius in radians (0 = hard)
-  sampleCount: u32,     // 84 #41 area-light samples (1 = hard path)
-  decimation: u32,      // 88 output raster decimation (1 full, 2 half)
-  outWidth: u32,        // 92 output raster width = ceil(width / decimation)
-  // #43 host-computed cone directions around lightDirection for EVERY kernel
-  // variant (identical f32 components to the CPU oracle's per-variant
-  // arrays; variant v's sample s lives at index v * SHADOW_MAX_SAMPLES + s).
-  // Unused xyz entries are zero-filled and never read because sampleCount
-  // bounds the loop and variant < SHADOW_KERNEL_VARIANTS. The w lanes of the
-  // first four entries carry the #48 caster AABB hint (minX, minY, maxX,
-  // maxY); all direction reads intentionally consume xyz only.
-  sampleDirs: array<vec4<f32>, ${SHADOW_KERNEL_VARIANTS * SHADOW_MAX_SAMPLES}>, // 96..
-}                       // size ${SHADOW_PARAMS_BYTE_LENGTH}, align 16
+  dpr: f32,
+  bias: f32,
+  width: u32,
+  height: u32,
+  sweepCount: u32,
+  totalLines: u32,
+  windowed: u32,
+  hasCasters: u32,
+  litSamples: u32,
+  totalSamples: u32,
+  elevations: u32,
+  surfaceCount: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+  _pad3: u32,
+  sweeps: array<SweepParams, ${SHADOW_MAX_SWEEPS}>,
+}
+
+const SLOPE_SHIFT: u32 = ${SHADOW_SLOPE_SHIFT}u;
+const SLOPE_HALF: i32 = ${SHADOW_SLOPE_ONE / 2};
+const SLOPE_MASK: i32 = ${SHADOW_SLOPE_ONE - 1};
+const SLOPE_ONE_F: f32 = ${SHADOW_SLOPE_ONE}.0;
+const STEP_BITS: u32 = ${SHADOW_STEP_BITS}u;
+const STEPS_PER_WORD: u32 = ${SHADOW_STEPS_PER_WORD}u;
+
+// Exact integer line geometry (mirrors sweepLineOffset / sweepLineFraction):
+// x = receiver minor offset of line 0 at major texel a, y = the numerator of
+// the sample fraction (fraction = y / SLOPE_ONE, exact in f32).
+fn lineGeometry(slopeFixed: i32, a: u32) -> vec2<i32> {
+  let num = slopeFixed * i32(a) + SLOPE_HALF;
+  return vec2<i32>(num >> SLOPE_SHIFT, num & SLOPE_MASK);
+}
 `;
 
-/**
- * Upper-bound slack added to each tile's maximum (see the derivation in
- * SHADOW_TILE_MAX_WGSL). Kept as WGSL hex literals so the values are exact.
- */
-const TILE_MAX_RELATIVE_SLACK_WGSL = "0x1p-16f";
-const TILE_MAX_ABSOLUTE_SLACK_WGSL = "0x1p-100f";
+const STEP_STATE = (resolve: boolean): string => `
+  // Incremental walk state from step jStart: major texel a, the line
+  // numerator, the row base of a in the layout${resolve ? ", the bit-plane word" : ""}.
+  let da = select(1, -1, L.up);
+  var a = i32(select(jStart, L.majorExtent - 1u - jStart, L.up));
+  var num = L.slopeFixed * a + SLOPE_HALF;
+  let dnum = L.slopeFixed * da;
+  var row = i32(L.base) + a * i32(L.minorExtent);
+  let drow = da * i32(L.minorExtent);
+  let minorLast = i32(L.minorExtent) - 1;
+  let minorLastF = f32(minorLast);
+  var jf = f32(jStart);
+`;
 
-/**
- * Caster-height tile bound build (one invocation per tile, grid-stride so
- * the dispatch always fits `maxComputeWorkgroupsPerDimension`).
- *
- * `casterTileMax[tile] = V + (M * 2^-16 + 2^-100)` where, over the tile
- * widened by SHADOW_TILE_PAD texels and clamped to the field, `V` is the
- * largest caster value and `M` the largest magnitude. NaN texels are
- * ignored by both reductions (explicit `>` comparisons, never `max`, whose
- * NaN behavior is implementation-defined): a NaN tap makes the bilinear
- * sample NaN, which never satisfies `sample > threshold`.
- *
- * Why the slack bounds `sampleCasterHeight` (u = 2^-24, one f32 rounding).
- * Let the four taps lie in [-M, M] with maximum V. `tx`/`ty` are exact
- * (`fx - floor(fx)` is exact in f32) and lie in [0, 1).
- *   top = a + (b - a) * tx, rounded per operation:
- *     fl(b - a)   adds at most u|b - a|        <= 2Mu
- *     fl(d * tx)  adds at most u|d|            <= 2Mu(1 + u)
- *     fl(a + p)   adds at most u|a + p|        <= Mu(1 + 5u)
- *   The exact convex combination is <= V, so top <= V + 5.01Mu and
- *   |top| <= M(1 + 5.01u); a fused multiply-add only removes a rounding
- *   (<= V + 3.01Mu). `bottom` obeys the same bound, and the final lerp of
- *   top/bottom adds at most another 5.01 * M(1 + 5.01u) * u, so
- *     sampleCasterHeight <= V + 10.1 Mu  (< V + M * 2^-20).
- * The slack M * 2^-16 (256 Mu) covers that bound 25 times over, including
- * the two roundings of the slack sum and of `V + slack` (each <= u of a
- * value <= 2M). The absolute 2^-100 term covers subnormal operands and
- * flush-to-zero devices (each of the at most 8 operations then moves a
- * value by < 2^-125). Infinite taps make M infinite, so the bound becomes
- * +inf (or NaN), which never permits a skip. Overestimating only skips
- * fewer steps; it never changes a result.
- */
-export const SHADOW_TILE_MAX_WGSL = /* wgsl */ `
-${SHADOW_PARAMS_STRUCT_WGSL}
-const SHADOW_TILE_SIZE: u32 = ${SHADOW_TILE_SIZE}u;
-const SHADOW_TILE_PAD: u32 = ${SHADOW_TILE_PAD}u;
-const SHADOW_TILE_WORKGROUP_SIZE: u32 = ${SHADOW_TILE_WORKGROUP_SIZE}u;
-const LOWEST_F32: f32 = -0x1.fffffep+127f;
+/** One forward step: receiver resolve (optional), window reset, sample. */
+const STEP_BODY = (resolve: boolean, windowed: boolean): string => `
+    let r = L.l + (num >> SLOPE_SHIFT);
+    let fy = (f32(r) - 0.5) + f32(num & SLOPE_MASK) / SLOPE_ONE_F;
+    let fyc = clamp(fy, 0.0, minorLastF);
+    let y0f = floor(fyc);
+    let y0 = i32(y0f);
+    let y1 = min(y0 + 1, minorLast);
+    let v0 = fields[u32(row + y0)];
+    let v1 = fields[u32(row + y1)];
+${resolve ? `    if (r >= 0 && r <= minorLast) {
+      // the receiver texel is y0 or y1 (the line is within half a texel)
+      let threshold = select(v1.y, v0.y, y0 == r) + params.bias;
+      word = word | (quantizedCoverage(run0 - (vec4<f32>(threshold) + kd0 * jf)) << shift);
+    }
+    if (shift == 32u - STEP_BITS || j == jEnd) {
+      planes[L.planeOffset + (j / STEPS_PER_WORD) * L.lineCount + L.n] = word;
+      word = 0u;
+    }
+    shift = (shift + STEP_BITS) & 31u;` : ""}
+${windowed ? `    if (untilReset == 0u) {
+${vecs((k) => `      run${k} = vec4<f32>(NEG);`)}
+      untilReset = L.w;
+    }
+    untilReset -= 1u;` : ""}
+    if (fy >= 0.0 && fy <= minorLastF) {
+      let s = v0.x + (v1.x - v0.x) * (fyc - y0f);
+${vecs((k) => `      run${k} = max(run${k}, vec4<f32>(s) + kd${k} * jf);`)}
+    }
+    a += da;
+    num += dnum;
+    row += drow;
+    jf += 1.0;
+`;
+
+export const SHADOW_SWEEP_WGSL = /* wgsl */ `
+${PARAMS_WGSL}
+const NEG: f32 = -3.0e38;
 
 @group(0) @binding(0) var<uniform> params: ShadowPassParams;
-@group(0) @binding(1) var<storage, read> inCasterHeight: array<f32>;
-@group(0) @binding(2) var<storage, read_write> casterTileMax: array<f32>;
+// (caster, receiver) height pairs in both layouts: [0, N) row-major
+// (y-major sweeps: adjacent lines = adjacent columns), [N, 2N) column-major
+// (x-major sweeps: adjacent lines = adjacent rows); N = width * height.
+@group(0) @binding(1) var<storage, read> fields: array<vec2<f32>>;
+// Per-sweep coverage planes in line layout (8 bits per step).
+@group(0) @binding(2) var<storage, read_write> planes: array<u32>;
 
-@compute @workgroup_size(SHADOW_TILE_WORKGROUP_SIZE)
+// Occluded fraction of the strip's elevation range from the per-elevation
+// margins m = runningMax - threshold (occluded where > 0; decreasing with the
+// elevation index because the slopes increase): the zero crossing of the
+// piecewise-linear interpolation through (p_e = (e + 0.5) / 4, m_e),
+// extended linearly past both end samples and clamped to [0, 1], quantized
+// to 0..255 (mirrors sweepCoverage in shadow.ts). One elevation (the hard
+// path): exactly 0 or 255 from the strict comparison.
+fn quantizedCoverage(m: vec4<f32>) -> u32 {
+  // Fast paths without a division (the common fully lit / fully occluded
+  // receivers): the crossing of the extended first segment is <= 0 exactly
+  // when 3 m0 <= m1 (for m0 <= 0), and the extended last segment's is >= 1
+  // exactly when 3 m3 >= m2 (for m3 > 0).
+  if (params.elevations != 1u) {
+    if (3.0 * m.x <= m.y && !(m.x > 0.0)) {
+      return 0u;
+    }
+    if (m.w > 0.0 && 3.0 * m.w >= m.z) {
+      return 255u;
+    }
+  }
+  var p = 0.0;
+  if (params.elevations == 1u) {
+    p = select(0.0, 1.0, m.x > 0.0);
+  } else if (m.w > 0.0) {
+    let d = m.z - m.w;
+    p = select(1.0, 0.875 + 0.25 * m.w / d, d > 0.0);
+  } else if (!(m.x > 0.0)) {
+    let d = m.x - m.y;
+    p = select(0.0, 0.125 + 0.25 * m.x / d, d > 0.0);
+  } else if (!(m.y > 0.0)) {
+    p = 0.125 + 0.25 * m.x / (m.x - m.y);
+  } else if (!(m.z > 0.0)) {
+    p = 0.375 + 0.25 * m.y / (m.y - m.z);
+  } else {
+    p = 0.625 + 0.25 * m.z / (m.z - m.w);
+  }
+  return u32(floor(clamp(p, 0.0, 1.0) * 255.0 + 0.5));
+}
+
+struct Line {
+  valid: bool,
+  si: u32,
+  xMajor: bool,
+  up: bool,
+  slopeFixed: i32,
+  lineCount: u32,
+  planeOffset: u32,
+  w: u32,
+  n: u32,
+  l: i32,
+  majorExtent: u32,
+  minorExtent: u32,
+  base: u32,
+  j0: u32,
+  j1: u32,
+}
+
+// Line g (over all sweeps): its sweep, geometry and the conservative walk
+// range [j0, j1] (the major texels where the line is within two texels of
+// the minor extent: every receiver and sample of the line).
+fn lineSetup(g: u32) -> Line {
+  var L: Line;
+  L.valid = false;
+  if (g >= params.totalLines) {
+    return L;
+  }
+  var si = 0u;
+  for (var k = 1u; k < params.sweepCount; k += 1u) {
+    if (g >= params.sweeps[k].lineOffset) {
+      si = k;
+    }
+  }
+  L.si = si;
+  L.xMajor = params.sweeps[si].xMajor != 0u;
+  L.up = params.sweeps[si].up != 0u;
+  L.slopeFixed = params.sweeps[si].slopeFixed;
+  L.lineCount = params.sweeps[si].lineCount;
+  L.planeOffset = params.sweeps[si].planeOffset;
+  L.w = params.sweeps[si].window;
+  L.n = g - params.sweeps[si].lineOffset;
+  L.l = params.sweeps[si].lineMin + i32(L.n);
+  L.majorExtent = select(params.height, params.width, L.xMajor);
+  L.minorExtent = select(params.width, params.height, L.xMajor);
+  L.base = select(0u, params.width * params.height, L.xMajor);
+  var aLo = 0.0;
+  var aHi = f32(L.majorExtent - 1u);
+  if (L.slopeFixed != 0) {
+    let m = f32(L.slopeFixed) / SLOPE_ONE_F;
+    let p = (-2.0 - f32(L.l)) / m;
+    let q = (f32(L.minorExtent) + 1.0 - f32(L.l)) / m;
+    aLo = max(aLo, floor(min(p, q)) - 1.0);
+    aHi = min(aHi, ceil(max(p, q)) + 1.0);
+  } else if (L.l < -1 || L.l > i32(L.minorExtent)) {
+    return L;
+  }
+  if (aLo > aHi) {
+    return L;
+  }
+  L.j0 = u32(aLo);
+  L.j1 = u32(aHi);
+  if (L.up) {
+    L.j0 = L.majorExtent - 1u - u32(aHi);
+    L.j1 = L.majorExtent - 1u - u32(aLo);
+  }
+  L.valid = true;
+  return L;
+}
+
+// One invocation per line. The forward walk of a workgroup runs in LOCKSTEP
+// over the union of its lines' walk ranges (lines of one sweep have
+// monotone ranges, so the union comes from the first and last line of the
+// workgroup within the sweep): at every iteration the lines of a SIMD group
+// are at the same major texel, so their reads hit consecutive addresses.
+// Steps outside a line's own range read clamped in-bounds texels, resolve
+// nothing that is ever read, and add no sample (the line is outside the
+// field there).
+@compute @workgroup_size(${SHADOW_WORKGROUP_SIZE})
 fn main(
   @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(num_workgroups) workgroups: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-  // (extent - 1) / S + 1 is the overflow-free ceil division (extent >= 1).
-  let tilesX = (params.width - 1u) / SHADOW_TILE_SIZE + 1u;
-  let tilesY = (params.height - 1u) / SHADOW_TILE_SIZE + 1u;
-  let tileCount = tilesX * tilesY;
-  let stride = workgroups.x * SHADOW_TILE_WORKGROUP_SIZE;
-  for (var tile = gid.x; tile < tileCount; tile += stride) {
-    let originX = (tile % tilesX) * SHADOW_TILE_SIZE;
-    let originY = (tile / tilesX) * SHADOW_TILE_SIZE;
-    // Widened, edge-clamped tile rectangle (inclusive), written without
-    // any u32 overflow even for extents near the u32 limit.
-    let xLo = originX - min(originX, SHADOW_TILE_PAD);
-    let yLo = originY - min(originY, SHADOW_TILE_PAD);
-    let xHi = originX + min(SHADOW_TILE_SIZE - 1u + SHADOW_TILE_PAD, params.width - 1u - originX);
-    let yHi = originY + min(SHADOW_TILE_SIZE - 1u + SHADOW_TILE_PAD, params.height - 1u - originY);
-    var highest = LOWEST_F32;
-    var magnitude = 0.0;
-    for (var y = yLo; y <= yHi; y += 1u) {
-      let row = y * params.width;
-      for (var x = xLo; x <= xHi; x += 1u) {
-        let value = inCasterHeight[row + x];
-        if (value > highest) {
-          highest = value;
-        }
-        let size = abs(value);
-        if (size > magnitude) {
-          magnitude = size;
+  let L = lineSetup(gid.x);
+  if (!L.valid) {
+    return;
+  }
+  let sweepStart = params.sweeps[L.si].lineOffset;
+  let sweepEnd = sweepStart + L.lineCount - 1u;
+  let firstG = max(gid.x - lid.x, sweepStart);
+  let lastG = min(gid.x - lid.x + ${SHADOW_WORKGROUP_SIZE - 1}u, min(sweepEnd, params.totalLines - 1u));
+  var unionStart = L.j0;
+  var unionEnd = L.j1;
+  let F = lineSetup(firstG);
+  if (F.valid) {
+    unionStart = min(unionStart, F.j0);
+    unionEnd = max(unionEnd, F.j1);
+  }
+  let G = lineSetup(lastG);
+  if (G.valid) {
+    unionStart = min(unionStart, G.j0);
+    unionEnd = max(unionEnd, G.j1);
+  }
+  let minorLastW = i32(L.minorExtent) - 1;
+${vecs((k) => `  let kd${k} = params.sweeps[L.si].slopeSteps[${k}];\n  var run${k} = vec4<f32>(NEG);`)}
+  let jStart = unionStart;
+  let jEnd = unionEnd;
+${STEP_STATE(true)}
+  var word = 0u;
+  var shift = STEP_BITS * (jStart % STEPS_PER_WORD);
+  var untilReset = 0u;
+  if (L.w != 0u) {
+    untilReset = (L.w - jStart % L.w) % L.w;
+  }
+  for (var j = jStart; j <= jEnd; j += 1u) {
+${STEP_BODY(true, true)}
+  }
+
+  let w = L.w;
+  if (w == 0u || L.j1 < w) {
+    return;
+  }
+  // Backward walks: suffix maxima per block, resolving the receiver w steps
+  // downstream (its forward coverage was written above by this invocation).
+  let jLo = max(w, L.j0) - w;
+  for (var b = jLo / w; b <= L.j1 / w; b += 1u) {
+${vecs((k) => `    run${k} = vec4<f32>(NEG);`)}
+    let blockStart = max(b * w, jLo);
+    var j = min(b * w + w - 1u, L.j1);
+    loop {
+      let aj = i32(select(j, L.majorExtent - 1u - j, L.up));
+      let numj = L.slopeFixed * aj + SLOPE_HALF;
+      let rj = L.l + (numj >> SLOPE_SHIFT);
+      let fy = (f32(rj) - 0.5) + f32(numj & SLOPE_MASK) / SLOPE_ONE_F;
+      if (fy >= 0.0 && fy <= f32(minorLastW)) {
+        let rowj = i32(L.base) + aj * i32(L.minorExtent);
+        let y0f = floor(fy);
+        let y0 = i32(y0f);
+        let y1 = min(y0 + 1, minorLastW);
+        let c0 = fields[u32(rowj + y0)].x;
+        let c1 = fields[u32(rowj + y1)].x;
+        let s = c0 + (c1 - c0) * (fy - y0f);
+        let jfb = f32(j);
+${vecs((k) => `        run${k} = max(run${k}, vec4<f32>(s) + kd${k} * jfb);`)}
+      }
+      let i = j + w;
+      if (i >= L.j0 && i <= L.j1) {
+        let ai = i32(select(i, L.majorExtent - 1u - i, L.up));
+        let ri = L.l + ((L.slopeFixed * ai + SLOPE_HALF) >> SLOPE_SHIFT);
+        if (ri >= 0 && ri <= minorLastW) {
+          let threshold = fields[u32(i32(L.base) + ai * i32(L.minorExtent) + ri)].y + params.bias;
+          let fi = f32(i);
+          let q = quantizedCoverage(run0 - (vec4<f32>(threshold) + kd0 * fi));
+          let at = L.planeOffset + (i / STEPS_PER_WORD) * L.lineCount + L.n;
+          let shiftI = STEP_BITS * (i % STEPS_PER_WORD);
+          let old = planes[at];
+          let forward = (old >> shiftI) & 255u;
+          // the window max is the max of both parts: the larger coverage
+          planes[at] = (old & ~(255u << shiftI)) | (max(forward, q) << shiftI);
         }
       }
+      if (j <= blockStart) {
+        break;
+      }
+      j -= 1u;
     }
-    let slack = magnitude * ${TILE_MAX_RELATIVE_SLACK_WGSL} + ${TILE_MAX_ABSOLUTE_SLACK_WGSL};
-    casterTileMax[tile] = highest + slack;
   }
 }
 `;
 
-export const SHADOW_PASS_WGSL = /* wgsl */ `
+export const SHADOW_FINALIZE_WGSL = /* wgsl */ `
 ${WGSL_SCENE_BASE}
-${SHADOW_PARAMS_STRUCT_WGSL}
-const SHADOW_WORKGROUP_SIZE: u32 = ${SHADOW_WORKGROUP_SIZE}u;
-const SHADOW_TILE_SIZE: u32 = ${SHADOW_TILE_SIZE}u;
-const SHADOW_MAX_SAMPLES: u32 = ${SHADOW_MAX_SAMPLES}u;
-// #43 must mirror SHADOW_KERNEL_VARIANTS in shadow-sampling.ts exactly.
-const SHADOW_KERNEL_VARIANTS: u32 = ${SHADOW_KERNEL_VARIANTS}u;
+${PARAMS_WGSL}
 const NO_OWNER: u32 = 0xffffffffu;
 // ABI SurfaceRecord flags (offset 28): bit0 castsShadow, bit1 receivesShadow
 const FLAG_RECEIVES_SHADOW: u32 = 0x2u;
 
 @group(0) @binding(0) var<uniform> params: ShadowPassParams;
-// #25 full visible height field (read-only storage, bound DIRECTLY).
-@group(0) @binding(1) var<storage, read> inHeight: array<f32>;
-// #27 caster-only height field (read-only storage, bound DIRECTLY).
-@group(0) @binding(2) var<storage, read> inCasterHeight: array<f32>;
-// #25 object-id field (u32 ABI surface index or NO_OWNER).
-@group(0) @binding(3) var<storage, read> objectId: array<u32>;
-// Uploaded ABI surface records (read-only; only flags are consulted).
-@group(0) @binding(4) var<storage, read> surfaces: array<SurfaceRecord>;
-// Tightly packed row-major f32 visibility scalar per texel.
-@group(0) @binding(5) var<storage, read_write> outVisibility: array<f32>;
-// Conservative per-tile caster-height upper bounds, rebuilt by
-// SHADOW_TILE_MAX_WGSL in the same compute pass right before this dispatch.
-@group(0) @binding(6) var<storage, read> casterTileMax: array<f32>;
+@group(0) @binding(1) var<storage, read> planes: array<u32>;
+@group(0) @binding(2) var<storage, read> objectId: array<u32>;
+@group(0) @binding(3) var<storage, read> surfaces: array<SurfaceRecord>;
+@group(0) @binding(4) var<storage, read_write> outVisibility: array<f32>;
 
-// Bilinear sample of the caster height field at a CONTINUOUS LOGICAL scene
-// position, mirroring the CPU oracle's DPR-aware conversion (shadow.ts):
-// logical -> render-field interpolation coordinates use the same center
-// convention, fx = sx * dpr - 0.5 (at dpr 1 this is exactly sx - 0.5).
-// Render texel centers are the samples, interpolation is row-major, and the
-// four lookup indices replicate the edge (clamp) — no wrap, no out-of-bounds
-// element.
-fn sampleCasterHeight(sx: f32, sy: f32) -> f32 {
-  let fx = clamp(sx * params.dpr - 0.5, 0.0, f32(params.width - 1u));
-  let fy = clamp(sy * params.dpr - 0.5, 0.0, f32(params.height - 1u));
-  let x0 = u32(floor(fx));
-  let y0 = u32(floor(fy));
-  let x1 = min(x0 + 1u, params.width - 1u);
-  let y1 = min(y0 + 1u, params.height - 1u);
-  let tx = fx - f32(x0);
-  let ty = fy - f32(y0);
-  let row0 = y0 * params.width;
-  let row1 = y1 * params.width;
-  let v00 = inCasterHeight[row0 + x0];
-  let v10 = inCasterHeight[row0 + x1];
-  let v01 = inCasterHeight[row1 + x0];
-  let v11 = inCasterHeight[row1 + x1];
-  let top = v00 + (v10 - v00) * tx;
-  let bottom = v01 + (v11 - v01) * tx;
-  return top + (bottom - top) * ty;
-}
-
-// The predicates deliberately use the exact arithmetic from the historical
-// march.  For a fixed direction, t = f32(k) * stepSize is monotone and each
-// projected coordinate is monotone as well, so the set of in-bounds integer
-// steps is a prefix.  The height predicate below uses the very same
-// rayZ = rz0 + dz * (f32(k) * stepSize) expression as the historical loop;
-// it never substitutes an analytic ratio or a rounded safety margin.
-fn rayInBoundsAtStep(px: f32, py: f32, dx: f32, dy: f32, stepIndex: u32) -> bool {
-  let t = f32(stepIndex) * params.stepSize;
-  let sx = px + dx * t;
-  let sy = py + dy * t;
-  return !(sx < 0.5 / params.dpr || sx > (f32(params.width) - 0.5) / params.dpr ||
-      sy < 0.5 / params.dpr || sy > (f32(params.height) - 0.5) / params.dpr);
-}
-
-// Historical ray-Z arithmetic, shared by the prefix predicate and the
-// eventual march.  Keeping this as one expression is correctness by
-// construction for non-dyadic step sizes and all f32 rounding boundaries.
-fn rayZAtStep(rz0: f32, dz: f32, stepIndex: u32) -> f32 {
-  let t = f32(stepIndex) * params.stepSize;
-  return rz0 + dz * t;
-}
-
-// Exact discrete interval whose historical sample coordinates overlap one
-// axis of the conservative caster AABB. The projected coordinate is monotone
-// for a fixed ray, so two lower/upper-bound searches replace potentially
-// hundreds of per-step empty-space iterations without changing any sampled
-// coordinate or comparison. An empty interval is encoded as (1, 0).
-fn casterAxisStepInterval(
-  origin: f32,
-  delta: f32,
-  axisMin: f32,
-  axisMax: f32,
-  limit: u32,
-) -> vec2<u32> {
-  if (limit == 0u) {
-    return vec2<u32>(1u, 0u);
-  }
-  let atFirst = origin + delta * (f32(1u) * params.stepSize);
-  let atLast = origin + delta * (f32(limit) * params.stepSize);
-  if (delta == 0.0) {
-    return select(vec2<u32>(1u, 0u), vec2<u32>(1u, limit), origin >= axisMin && origin <= axisMax);
-  }
-  if ((delta > 0.0 && (atLast < axisMin || atFirst > axisMax)) ||
-      (delta < 0.0 && (atLast > axisMax || atFirst < axisMin))) {
-    return vec2<u32>(1u, 0u);
-  }
-
-  var first = 1u;
-  if ((delta > 0.0 && atFirst < axisMin) || (delta < 0.0 && atFirst > axisMax)) {
-    var lo = 1u;
-    var hi = limit;
-    while (lo < hi) {
-      let mid = (lo + hi) >> 1u;
-      let coordinate = origin + delta * (f32(mid) * params.stepSize);
-      if ((delta > 0.0 && coordinate >= axisMin) ||
-          (delta < 0.0 && coordinate <= axisMax)) {
-        hi = mid;
-      } else {
-        lo = mid + 1u;
+@compute @workgroup_size(${SHADOW_FINALIZE_WORKGROUP_SIZE})
+fn main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(num_workgroups) workgroups: vec3<u32>,
+) {
+  let texelCount = params.width * params.height;
+  let stride = workgroups.x * ${SHADOW_FINALIZE_WORKGROUP_SIZE}u;
+  for (var g = gid.x; g < texelCount; g += stride) {
+    let x = g % params.width;
+    let y = g / params.width;
+    // Receiver rules: NO_OWNER (base plane) receives; a valid owner with the
+    // receivesShadow bit clear keeps 1.0; an invalid owner receives.
+    let owner = objectId[g];
+    var receives = true;
+    if (owner != NO_OWNER && owner < params.surfaceCount) {
+      receives = (surfaces[owner].flags & FLAG_RECEIVES_SHADOW) != 0u;
+    }
+    var visibility = 1.0;
+    if (receives && params.hasCasters != 0u) {
+      var visible = params.litSamples * 255u;
+      for (var k = 0u; k < params.sweepCount; k += 1u) {
+        let sw = params.sweeps[k];
+        let xMajor = sw.xMajor != 0u;
+        let a = select(y, x, xMajor);
+        let r = select(x, y, xMajor);
+        let majorExtent = select(params.height, params.width, xMajor);
+        let j = select(a, majorExtent - 1u - a, sw.up != 0u);
+        let line = u32(i32(r) - lineGeometry(sw.slopeFixed, a).x - sw.lineMin);
+        let q = (planes[sw.planeOffset + (j / STEPS_PER_WORD) * sw.lineCount + line]
+          >> (STEP_BITS * (j % STEPS_PER_WORD))) & 255u;
+        visible += params.elevations * (255u - q);
       }
+      visibility = f32(visible) / f32(params.totalSamples * 255u);
     }
-    first = lo;
+    outVisibility[g] = visibility;
   }
-  let firstCoordinate = origin + delta * (f32(first) * params.stepSize);
-  if (firstCoordinate < axisMin || firstCoordinate > axisMax) {
-    return vec2<u32>(1u, 0u);
-  }
-
-  var last = limit;
-  if ((delta > 0.0 && atLast > axisMax) || (delta < 0.0 && atLast < axisMin)) {
-    var lo = first;
-    var hi = limit;
-    while (lo < hi) {
-      let mid = (lo + hi + 1u) >> 1u;
-      let coordinate = origin + delta * (f32(mid) * params.stepSize);
-      if ((delta > 0.0 && coordinate <= axisMax) ||
-          (delta < 0.0 && coordinate >= axisMin)) {
-        lo = mid;
-      } else {
-        hi = mid - 1u;
-      }
-    }
-    last = lo;
-  }
-  let lastCoordinate = origin + delta * (f32(last) * params.stepSize);
-  if (lastCoordinate < axisMin || lastCoordinate > axisMax) {
-    return vec2<u32>(1u, 0u);
-  }
-  return vec2<u32>(first, last);
 }
-
-// Return the largest march index whose historical step can be reached before
-// either the inclusive XY scene bound or the max-caster-height break.  For
-// dz > 0 the combined predicate is a monotone prefix.  For dz <= 0, height
-// can only stay level/fall, so the historical step-1 check is sufficient; a
-// failed step 1 returns zero and a passing step 1 leaves only the XY prefix.
-// stepCount is host-capped, so the integer search always terminates.
-fn rayBoundsStepLimit(px: f32, py: f32, dx: f32, dy: f32, searchLimit: u32) -> u32 {
-  let limit = searchLimit;
-  if (limit == 0u || (dx == 0.0 && dy == 0.0)) {
-    return limit;
-  }
-  if (rayInBoundsAtStep(px, py, dx, dy, limit)) {
-    return limit;
-  }
-  var lo = 0u;
-  var hi = limit;
-  while (lo < hi) {
-    let mid = (lo + hi + 1u) >> 1u;
-    if (rayInBoundsAtStep(px, py, dx, dy, mid)) {
-      lo = mid;
-    } else {
-      hi = mid - 1u;
-    }
-  }
-  return lo;
-}
-
-fn rayPrefixStepLimit(
-  px: f32,
-  py: f32,
-  rz0: f32,
-  dx: f32,
-  dy: f32,
-  dz: f32,
-) -> u32 {
-  let limit = params.stepCount;
-  if (limit == 0u) {
-    return 0u;
-  }
-  let bound = params.maxCasterHeight + params.bias;
-  if (dz <= 0.0) {
-    // The historical loop checks XY before height.  Only an in-bounds step 1
-    // can therefore expose a height break, and after it passes a non-rising
-    // ray cannot cross the same upper bound on later steps.
-    if (rayInBoundsAtStep(px, py, dx, dy, 1u) && rayZAtStep(rz0, dz, 1u) > bound) {
-      return 0u;
-    }
-    return rayBoundsStepLimit(px, py, dx, dy, limit);
-  }
-  if (rayInBoundsAtStep(px, py, dx, dy, limit) && rayZAtStep(rz0, dz, limit) <= bound) {
-    return limit;
-  }
-  var lo = 0u;
-  var hi = limit;
-  while (lo < hi) {
-    let mid = (lo + hi + 1u) >> 1u;
-    if (rayInBoundsAtStep(px, py, dx, dy, mid) && rayZAtStep(rz0, dz, mid) <= bound) {
-      lo = mid;
-    } else {
-      hi = mid - 1u;
-    }
-  }
-  return lo;
-}
-
-// Base texel (x0, y0) that sampleCasterHeight(sx, sy) interpolates from,
-// written with the IDENTICAL expressions (same operations, same order, same
-// clamp), so it names exactly the texel the sampled path would read. For a
-// fixed ray it is monotone in the step index on each axis: t = f32(k) *
-// stepSize, dx * t, px + dx * t, sx * dpr - 0.5, clamp and floor are each a
-// monotone function of the previous value (one correctly rounded f32
-// operation, or a monotone builtin).
-fn casterBaseTexel(sx: f32, sy: f32) -> vec2<u32> {
-  let fx = clamp(sx * params.dpr - 0.5, 0.0, f32(params.width - 1u));
-  let fy = clamp(sy * params.dpr - 0.5, 0.0, f32(params.height - 1u));
-  return vec2<u32>(u32(floor(fx)), u32(floor(fy)));
-}
-
-// Tile empty-space skip for a RISING ray (dz >= 0). The caller has proven
-// step k = stepIndex lit because threshold(k) >= casterTileMax[tile], where
-// tile holds the step's base texel. Returns the last step j >= k such that
-// every step in [k, j] is proven lit by the same bound:
-//
-// - For dz >= 0, threshold(k) = (rz0 + dz * (f32(k) * stepSize)) + bias is
-//   monotone non-decreasing in k (each operation is a monotone f32
-//   function of k for a non-negative dz), so threshold(j) >= tile bound.
-// - The base texel is monotone per axis (casterBaseTexel), so if both k and
-//   j lie in the tile widened by one texel, every step between them does
-//   too, and its four bilinear taps lie within SHADOW_TILE_PAD = 2 texels
-//   of the tile, the region the bound covers (with the rounding slack).
-//   Hence sampleCasterHeight(i) <= bound <= threshold(i) for all i in
-//   [k, j]: the historical strict test (sample > threshold) fails there.
-//
-// The exit step is only ESTIMATED analytically (f32, any error is fine).
-// One step is subtracted for safety, and the candidate is accepted only
-// after its base texel, recomputed with the historical expressions, is
-// confirmed inside the widened tile; otherwise only step k is skipped.
-// stepLimit <= stepCount <= 2^24, so every step count below is exact in f32.
-fn tileSkipLastStep(
-  px: f32,
-  py: f32,
-  dx: f32,
-  dy: f32,
-  sx: f32,
-  sy: f32,
-  stepIndex: u32,
-  stepLimit: u32,
-  tile: vec2<u32>,
-) -> u32 {
-  if (stepIndex >= stepLimit) {
-    return stepIndex;
-  }
-  let origin = tile * SHADOW_TILE_SIZE;
-  let texelsPerStep = params.stepSize * params.dpr;
-  let fx = sx * params.dpr - 0.5;
-  let fy = sy * params.dpr - 0.5;
-  // Steps until the sample would leave the tile, per axis (the ray stays
-  // inside forever on an axis it does not move along).
-  var exitSteps = f32(stepLimit - stepIndex + 1u);
-  if (dx > 0.0) {
-    exitSteps = min(exitSteps, ceil((f32(origin.x + SHADOW_TILE_SIZE) - fx) / (dx * texelsPerStep)));
-  } else if (dx < 0.0) {
-    exitSteps = min(exitSteps, ceil((fx - f32(origin.x)) / (-dx * texelsPerStep)));
-  }
-  if (dy > 0.0) {
-    exitSteps = min(exitSteps, ceil((f32(origin.y + SHADOW_TILE_SIZE) - fy) / (dy * texelsPerStep)));
-  } else if (dy < 0.0) {
-    exitSteps = min(exitSteps, ceil((fy - f32(origin.y)) / (-dy * texelsPerStep)));
-  }
-  // At least two steps to the estimated exit, or nothing beyond k is
-  // claimed (this also rejects a NaN estimate).
-  if (!(exitSteps >= 2.0)) {
-    return stepIndex;
-  }
-  let candidate = min(stepIndex + u32(exitSteps) - 1u, stepLimit);
-  let candidateT = f32(candidate) * params.stepSize;
-  let probe = casterBaseTexel(px + dx * candidateT, py + dy * candidateT);
-  if (probe.x + 1u >= origin.x && probe.x <= origin.x + SHADOW_TILE_SIZE &&
-      probe.y + 1u >= origin.y && probe.y <= origin.y + SHADOW_TILE_SIZE) {
-    return candidate;
-  }
-  return stepIndex;
-}
+`;
 
 /**
- * One #17/#27/#41 height-field occlusion march along the explicit direction
- * (dx, dy, dz) from receiver P = (px, py, rz0). The single hard ray and
- * every #41 area-light cone sample run THIS loop, so the semantics (bounds,
- * f32-multiple march series, maxHeight early exit, strict f32 comparison)
- * are identical by construction. Passing params.lightDirection reproduces
- * the historical hard-shadow result exactly.
- */fn traceOccluded(px: f32, py: f32, rz0: f32, dx: f32, dy: f32, dz: f32) -> bool {
-  // #57 light-only frames spend most of their time in this function. If the
-  // very first rising-ray threshold already reaches the caster-height upper
-  // bound, the strict sample-greater-than-threshold test can never succeed at
-  // any later step.
-  if (dz >= 0.0 && rayZAtStep(rz0, dz, 1u) + params.bias >= params.maxCasterHeight) {
-    return false;
-  }
-  // Integer step index: the loop terminates on every device (stepCount is
-  // host-capped), even when a positive subnormal stepSize makes t round to
-  // a constant in f32.  The prefix search uses the historical f32 ray-Z
-  // expression directly, so it cannot trim a valid height-boundary sample.
-  var stepLimit = rayPrefixStepLimit(px, py, rz0, dx, dy, dz);
-  let casterPad = 2.0 / params.dpr;
-  let casterMinX = params.sampleDirs[0].w - casterPad;
-  let casterMinY = params.sampleDirs[1].w - casterPad;
-  let casterMaxX = params.sampleDirs[2].w + casterPad;
-  let casterMaxY = params.sampleDirs[3].w + casterPad;
-  var stepIndex = 1u;
-  // Scene heights and the default bias are non-negative. For a rising ray,
-  // that makes the zero base plane unable to occlude at every step. Clip the
-  // loop to the exact discrete intersection with the caster union instead of
-  // walking through known-empty space. Falling rays retain the historical
-  // per-step guard because their threshold can cross below zero.
-  let clipToCasters = dz >= 0.0 && rayZAtStep(rz0, dz, 1u) + params.bias >= 0.0;
-  if (clipToCasters && stepLimit > 0u) {
-    let xInterval = casterAxisStepInterval(px, dx, casterMinX, casterMaxX, stepLimit);
-    let yInterval = casterAxisStepInterval(py, dy, casterMinY, casterMaxY, stepLimit);
-    stepIndex = max(xInterval.x, yInterval.x);
-    stepLimit = min(xInterval.y, yInterval.y);
-  }
-  let tilesX = (params.width - 1u) / SHADOW_TILE_SIZE + 1u;
-  while (stepIndex <= stepLimit) {
-    // Explicit f32-multiple march series (shared with the CPU oracle):
-    // t = f32(stepIndex) * stepSize is the correctly-rounded f32 of the
-    // exact integer multiple k * stepSize (f32(stepIndex) == k for every
-    // k <= 2^24), so a NON-DYADIC step like 0.1 produces the EXACT same
-    // series as the CPU's t = fround(k * stepSize) — no per-step f32
-    // accumulation drift. stepCount == floor(maxDistance / stepSize) is the
-    // host-derived iteration count, bounded by MAX_SHADOW_STEP_COUNT.
-    let t = f32(stepIndex) * params.stepSize;
-    let sx = px + dx * t;
-    let sy = py + dy * t;
-    let rayZ = rayZAtStep(rz0, dz, stepIndex);
-    // Conservative host-derived bound: beyond maxCasterHeight + bias no
-    // sample can exceed rayZ + bias, so this early exit cannot remove a
-    // blocker (mirrors the CPU's maxHeight early exit).
-    if (rayZ > params.maxCasterHeight + params.bias) {
-      break;
-    }
-    let threshold = rayZ + params.bias;
-    // Empty-space cull: outside the conservative caster union, the caster
-    // field is exactly zero.  Keep the read for a negative threshold because
-    // the zero base plane can then be a strict occluder.
-    if (!clipToCasters &&
-        !(sx >= casterMinX && sx <= casterMaxX && sy >= casterMinY && sy <= casterMaxY) &&
-        threshold >= 0.0) {
-      stepIndex += 1u;
-      continue;
-    }
-    // Tile empty-space skip (rising rays only; a falling ray's threshold
-    // is not monotone upward). When this step's threshold reaches the
-    // conservative bound of the tile holding its base texel, the sample
-    // cannot exceed the threshold, so the step is lit without any height
-    // read, and so is every later step tileSkipLastStep proves. A NaN
-    // threshold or bound fails the comparison and samples as before.
-    if (dz >= 0.0) {
-      let tile = casterBaseTexel(sx, sy) / SHADOW_TILE_SIZE;
-      if (threshold >= casterTileMax[tile.y * tilesX + tile.x]) {
-        stepIndex = tileSkipLastStep(px, py, dx, dy, sx, sy, stepIndex, stepLimit, tile) + 1u;
-        continue;
-      }
-    }
-    let sample = sampleCasterHeight(sx, sy);
-    // Strict f32 comparison: blocks only when sample > f32(rayZ + bias);
-    // equality is lit. Currently mirrors the CPU operation order (parity
-    // policy: required only within tolerance).
-    if (sample > threshold) {
-      return true;
-    }
-    stepIndex += 1u;
-  }
-  return false;
-}
+ * The (caster, receiver) height pairs of the sweep in both layouts (row-major
+ * half and column-major half, TILE x TILE shared-memory transpose). Rebuilt
+ * only when the height fields change.
+ */
+export const SHADOW_PACK_WGSL = /* wgsl */ `
+${PARAMS_WGSL}
+const TILE: u32 = ${SHADOW_TILE}u;
 
-// #43 deterministic per-texel kernel-variant selection — the EXACT integer
-// hash mirrored from softKernelVariant() in shadow-sampling.ts
-// (wrapping u32 multiply/xor/shift only; no transcendentals, no mutable
-// state, identical semantics to JS Math.imul + >>> 0).
-fn kernelVariant(tx: u32, ty: u32) -> u32 {
-  var h = (u32(tx + 1u) * 0x9e3779b1u) ^ (u32(ty + 1u) * 0x85ebca77u);
-  h = h ^ (h >> 15u);
-  h = h * 0x2545f491u;
-  h = h ^ (h >> 13u);
-  return h % SHADOW_KERNEL_VARIANTS;
-}
+@group(0) @binding(0) var<uniform> params: ShadowPassParams;
+@group(0) @binding(1) var<storage, read> inHeight: array<f32>;
+@group(0) @binding(2) var<storage, read> inCasterHeight: array<f32>;
+@group(0) @binding(3) var<storage, read_write> fields: array<vec2<f32>>;
 
-@compute @workgroup_size(SHADOW_WORKGROUP_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  // #32 region dispatch: yOffset (0 on a full frame) shifts the 1D texel
-  // index into the dispatched band. The first guard is the historical
-  // full-frame bound; the second uses regionEnd (0 = full-frame sentinel; a
-  // band may legitimately start at y0 = 0, so the region is signaled by
-  // regionEnd alone) to stop the tail workgroup's padded invocations, which
-  // lie inside the buffer but past the band end, so they can never write a
-  // retained texel outside the band.
-  // g indexes the OUTPUT raster; with decimation 1 it is the render texel.
-  let g = gid.x + params.yOffset;
-  let outHeight = (params.height - 1u) / params.decimation + 1u;
-  let texelCount = params.outWidth * outHeight;
-  if (g >= texelCount) {
-    return; // in-shader bounds guard
+var<workgroup> tile: array<array<vec2<f32>, TILE>, TILE>;
+
+@compute @workgroup_size(TILE, TILE)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let x0 = wid.x * TILE;
+  let y0 = wid.y * TILE;
+  let x = x0 + lid.x;
+  let y = y0 + lid.y;
+  if (x < params.width && y < params.height) {
+    let g = y * params.width + x;
+    let v = vec2<f32>(inCasterHeight[g], inHeight[g]);
+    fields[g] = v;
+    tile[lid.y][lid.x] = v;
   }
-  if (params.regionEnd != 0u && g >= params.regionEnd) {
-    return; // #32 region-bound guard (padding-safe; never active on a full frame)
+  workgroupBarrier();
+  // (column x0 + lid.y, row y0 + lid.x) lives at N + (x0 + lid.y) * height + y0 + lid.x
+  let ox = x0 + lid.y;
+  let oy = y0 + lid.x;
+  if (ox < params.width && oy < params.height) {
+    fields[params.width * params.height + ox * params.height + oy] = tile[lid.x][lid.y];
   }
-  // Half-resolution soft raster: output texel (ox, oy) marches the render
-  // texel (ox * decimation, oy * decimation) with every render-texel input
-  // unchanged (receiver height, ownership, kernel variant), so its value is
-  // exactly that texel's full-resolution value.
-  let tx = (g % params.outWidth) * params.decimation;
-  let ty = (g / params.outWidth) * params.decimation;
-  let src = ty * params.width + tx;
-  // Receiver rules (#17/#18/#27): NO_OWNER (base plane) RECEIVES shadows; a
-  // valid owner whose FLAG_RECEIVES_SHADOW bit is clear returns 1.0 before
-  // marching; an invalid owner follows the CPU defensive behavior and is
-  // treated as receiving (the host validates owner < surfaceCount, so this
-  // guard is defensive only).
-  let owner = objectId[src];
-  var receives = true;
-  if (owner != NO_OWNER && owner < params.surfaceCount) {
-    receives = (surfaces[owner].flags & FLAG_RECEIVES_SHADOW) != 0u;
-  }
-  if (!receives) {
-    outVisibility[g] = 1.0;
-    return;
-  }
-  // No casting surface: every invocation may return 1.0 without marching.
-  if (params.hasCasters == 0u) {
-    outVisibility[g] = 1.0;
-    return;
-  }
-  let px = (f32(tx) + 0.5) / params.dpr;
-  let py = (f32(ty) + 0.5) / params.dpr;
-  let rz0 = inHeight[src];
-  // #41 hard/soft selection: with a degenerate cone (angularRadius 0 or a
-  // single sample) the historical single-ray path runs and writes exactly
-  // {1.0, 0.0}; otherwise each cone sample direction marches the same loop
-  // and the lit fraction becomes the continuous visibility scalar.
-  if (params.angularRadius <= 0.0 || params.sampleCount <= 1u) {
-    let occluded = traceOccluded(
-      px,
-      py,
-      rz0,
-      params.lightDirection.x,
-      params.lightDirection.y,
-      params.lightDirection.z,
-    );
-    outVisibility[g] = select(1.0, 0.0, occluded);
-    return;
-  }
-  var visible = 0u;
-  // #43: this texel marches ITS OWN deterministic kernel variant (the same
-  // hash the CPU oracle evaluates), so neighboring texels decorrelate their
-  // sampling error while every backend traces byte-identical f32 directions.
-  let variantBase = kernelVariant(tx, ty) * SHADOW_MAX_SAMPLES;
-  for (var s = 0u; s < params.sampleCount && s < SHADOW_MAX_SAMPLES; s += 1u) {
-    let dir = params.sampleDirs[variantBase + s].xyz;
-    if (!traceOccluded(px, py, rz0, dir.x, dir.y, dir.z)) {
-      visible += 1u;
-    }
-  }
-  // Dyadic sample counts make this quotient exactly representable, so the
-  // value currently equals the CPU oracle's visible/samples exactly (parity
-  // policy: within 1/64 off the boundary is what is required).
-  outVisibility[g] = f32(visible) / f32(params.sampleCount);
 }
 `;

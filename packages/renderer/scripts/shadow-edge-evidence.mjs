@@ -557,13 +557,13 @@ const SUBTEXEL_OFFSETS = {
  */
 function refineHardCoverage(raw, fields, scene, options, dpr, K) {
   const out = new Float32Array(raw.data);
-  const ctx = api.prepareShadowContext(scene, fields.height, {
+  const ctxOptions = {
     ...options,
     samples: 1,
     objectId: fields.objectId,
     casterHeight: fields.caster,
     dpr,
-  });
+  };
   const offsets = SUBTEXEL_OFFSETS[K];
   let refined = 0;
   for (let ty = 1; ty < fields.rh - 1; ty++) {
@@ -586,7 +586,8 @@ function refineHardCoverage(raw, fields, scene, options, dpr, K) {
       for (const [ox, oy] of offsets) {
         const px = (tx + 0.5 + ox) / Math.fround(dpr);
         const py = (ty + 0.5 + oy) / Math.fround(dpr);
-        if (api.isOccludedWithContext(ctx, fields.height, px, py)) {
+        // phase 3-1: the per-receiver ray of the sweep meaning (debug trace)
+        if (api.traceShadowRay(scene, fields.height, px, py, ctxOptions).occluded) {
           occluded++;
         }
       }

@@ -150,10 +150,9 @@ export class WasmCpuPipeline {
 
     // ---- stage 3: cast shadows + #43/#53 display-field reconstruction
     // (TypeScript oracle) ---- The shared CPU display chain mirrors lightScene (and the
-    // GPU pipeline) exactly: soft + half resolution runs the decimated march
-    // plus the mandatory upsample, otherwise the soft value-bilateral
-    // reconstruction / hard ring-rule refinement, or the raw field when
-    // reconstruction is disabled.
+    // GPU pipeline) exactly: the sweep visibility, then the hard ring-rule
+    // refinement on the hard path when reconstruction is enabled, else the
+    // raw field.
     const needsCasterField = scene.surfaces.some((s) => !s.castsShadow);
     const shadowOptions = lighting.shadow ?? {};
     const reconstructedVisibility = computeDisplayVisibility(scene, composed.height, {

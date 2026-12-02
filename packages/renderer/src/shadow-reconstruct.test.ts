@@ -15,11 +15,9 @@ import {
   sanitizeReconstructionOptions,
   RING_EDGE_MIN_ARC,
   RING_EDGE_TRANSITIONS,
-  upsampleTapRadius,
-  upsampleVisibility,
 } from "./shadow-reconstruct";
 import { createScene } from "./scene";
-import { computeDecimatedVisibility, computeVisibility } from "./shadow";
+import { computeVisibility } from "./shadow";
 import { composeSdfHeightField } from "./geometry";
 import { computeNormals, shadePreparedFields } from "./lighting";
 import { compositePixelBytes } from "./gpu/composite";
@@ -415,9 +413,11 @@ describe("#43 partial-recompute halo propagation (CPU semantics)", () => {
   // out-of-band texels are provably unchanged and only the recomputed
   // expanded region can differ from the previous frame.
 
-  const RECON_RADIUS = 2;
+  // Phase 3-1: the pipeline reconstructs only the HARD field (the #53 ring
+  // refinement, a 1-texel read radius); soft sweeps are consumed raw.
+  const RECON_RADIUS = 1;
   const SOFT_SAMPLES = 8;
-  const SOFT_LIGHT = { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: 0.2 };
+  const SOFT_LIGHT = { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: 0 };
 
   function softScene(surfacePosition: { x: number; y: number }): ReturnType<typeof createScene> {
     return createScene({
@@ -448,12 +448,7 @@ describe("#43 partial-recompute halo propagation (CPU semantics)", () => {
       objectId: composed.objectId,
       casterHeight: composed.height,
     });
-    const recon = reconstructVisibility(
-      raw,
-      composed.height,
-      { objectId: composed.objectId },
-      { enabled: true, radius: RECON_RADIUS },
-    );
+    const recon = refineHardEdgeVisibility(raw);
     const normal = computeNormals(composed.height);
     const shaded = shadePreparedFields(
       scene,
@@ -508,7 +503,21 @@ describe("#43 partial-recompute halo propagation (CPU semantics)", () => {
       tileSize: 8,
     });
     expect(plan.mode).toBe("partial");
-    const { y0, y1 } = plan.band!;
+    const band = plan.band!;
+    // The rows that really changed (inside the planner band, asserted
+    // below): the halo logic is exercised on this tight band, exactly the
+    // retained-update shape where the refinement's 1-texel ring reads across
+    // the band edge.
+    let y0 = -1;
+    let y1 = -1;
+    for (let y = 0; y < 128; y++) {
+      if (!rowsEqual(s0.raw, s1.raw, y, y) || !rowsEqual(s0.composed.height, s1.composed.height, y, y)) {
+        if (y0 < 0) y0 = y;
+        y1 = y;
+      }
+    }
+    expect(y0).toBeGreaterThanOrEqual(band.y0);
+    expect(y1).toBeLessThanOrEqual(band.y1);
     const haloY0 = Math.max(0, y0 - RECON_RADIUS);
     const haloY1 = Math.min(127, y1 + RECON_RADIUS);
     // the edit is small: the band is a proper subset of the frame
@@ -544,12 +553,7 @@ describe("#43 partial-recompute halo propagation (CPU semantics)", () => {
     // full recompute of the reconstruction over the mixed field equals the
     // freshly composed field inside the halo — the same guarantee the GPU
     // path relies on.
-    const reconFull = reconstructVisibility(
-      s1.raw,
-      s1.composed.height,
-      { objectId: s1.objectId },
-      { enabled: true, radius: RECON_RADIUS },
-    );
+    const reconFull = refineHardEdgeVisibility(s1.raw);
     const normalFull = computeNormals(s1.composed.height);
     const colorFull = shadePreparedFields(
       edited,
@@ -1201,278 +1205,3 @@ describe("refineHardEdgeVisibility — #53 hard edge quality (ring-rule binomial
   });
 });
 
-describe("upsampleVisibility — half-resolution soft-shadow upsample (CPU reference)", () => {
-  /** Build a `w x h` field from a per-texel function. */
-  function field(
-    spec: (w: number, h: number) => ReturnType<typeof VISIBILITY_SPEC>,
-    w: number,
-    h: number,
-    f: (x: number, y: number) => number,
-  ): HostBuffer {
-    const buf = new HostBuffer(spec(w, h));
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        buf.set(x, y, 0, f(x, y));
-      }
-    }
-    return buf;
-  }
-  const vis = (w: number, h: number, f: (x: number, y: number) => number) =>
-    field(VISIBILITY_SPEC, w, h, f);
-  const heights = (w: number, h: number, f: (x: number, y: number) => number) =>
-    field(HEIGHT_SPEC, w, h, f);
-  const owners = (w: number, h: number, f: (x: number, y: number) => number) =>
-    field(OBJECT_ID_SPEC, w, h, f);
-
-  it("derives the tap radius from the texel radius, with the floor 1 when disabled", () => {
-    expect(upsampleTapRadius(sanitizeReconstructionOptions({}))).toBe(1);
-    expect(upsampleTapRadius(sanitizeReconstructionOptions({ radius: 1 }))).toBe(1);
-    expect(upsampleTapRadius(sanitizeReconstructionOptions({ radius: 3 }))).toBe(2);
-    expect(upsampleTapRadius(sanitizeReconstructionOptions({ radius: 4 }))).toBe(2);
-    expect(upsampleTapRadius(sanitizeReconstructionOptions({ radius: 2 }, 2))).toBe(2);
-    expect(upsampleTapRadius(sanitizeReconstructionOptions({ radius: 100 }))).toBe(8);
-    expect(upsampleTapRadius(sanitizeReconstructionOptions({ radius: 0 }))).toBe(1);
-    expect(upsampleTapRadius(sanitizeReconstructionOptions({ enabled: false, radius: 4 }))).toBe(1);
-  });
-
-  it("keeps a uniform value on a flat surface exactly, including odd extents", () => {
-    for (const [w, h] of [[16, 12], [9, 7], [1, 1], [2, 3]] as const) {
-      const low = vis(Math.ceil(w / 2), Math.ceil(h / 2), () => 0.75);
-      for (const recon of [{}, { radius: 4 }, { enabled: false }]) {
-        const out = upsampleVisibility(low, heights(w, h, () => 3), {}, recon);
-        expect(out.spec.width).toBe(w);
-        expect(out.spec.height).toBe(h);
-        expect(new Set(toArray(out))).toEqual(new Set([0.75]));
-      }
-    }
-  });
-
-  it("rejects a raw raster that is not ceil(W/2) x ceil(H/2)", () => {
-    expect(() => upsampleVisibility(vis(8, 8, () => 1), heights(15, 15, () => 0))).not.toThrow();
-    expect(() => upsampleVisibility(vis(7, 8, () => 1), heights(15, 15, () => 0))).toThrow(
-      /half-resolution extent 8x8/,
-    );
-  });
-
-  it("never leaks across ownership or height steps", () => {
-    // left: base plane (NO_OWNER, height 0) fully shadowed; right: a surface
-    // (owner 0) fully lit. The boundary sits between render columns 9 and 10.
-    const w = 20;
-    const h = 10;
-    const low = vis(10, 5, (lx) => (2 * lx < 10 ? 0 : 1));
-    const height = heights(w, h, (x) => (x < 10 ? 0 : 4));
-    const objectId = owners(w, h, (x) => (x < 10 ? NO_OWNER : 0));
-    for (const recon of [{}, { radius: 4 }, { enabled: false }]) {
-      const out = upsampleVisibility(low, height, { objectId }, recon);
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          expect(out.get(x, y, 0)).toBe(x < 10 ? 0 : 1);
-        }
-      }
-      // same owner, height step above the gate: still no leak
-      const sameOwner = upsampleVisibility(low, height, { objectId: owners(w, h, () => 0) }, recon);
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          expect(sameOwner.get(x, y, 0)).toBe(x < 10 ? 0 : 1);
-        }
-      }
-    }
-  });
-
-  it("relaxes a part narrower than the tap spacing to its own owner, then to all taps", () => {
-    const w = 20;
-    const h = 10;
-    // low values: column lx = 5 (render column 10) holds 0.25, everything
-    // else 1 (lit)
-    const low = vis(10, 5, (lx) => (lx === 5 ? 0.25 : 1));
-    // a 2-texel part (owner 0) at render columns 9..10 with a height step
-    // between them (gap 2 > gate): render column 9 has no gated tap at all
-    // (its own texels are never representatives), so it borrows from its own
-    // surface's representative column 10 across the height gate.
-    const height = heights(w, h, (x) => (x === 9 ? 4 : x === 10 ? 2 : 0));
-    const objectId = owners(w, h, (x) => (x === 9 || x === 10 ? 0 : NO_OWNER));
-    const out = upsampleVisibility(low, height, { objectId }, {});
-    for (let y = 0; y < h; y++) {
-      // owner-only stage: only column-10 taps (all 0.25) contribute
-      expect(out.get(9, y, 0)).toBe(0.25);
-    }
-    // a 1-texel part at odd column 9 with no representative of its own
-    // owner falls back to every tap: a finite value strictly between the
-    // tap extremes (both 0.25 and 1 taps present)
-    const lone = upsampleVisibility(
-      low,
-      heights(w, h, (x) => (x === 9 ? 4 : 0)),
-      { objectId: owners(w, h, (x) => (x === 9 ? 0 : NO_OWNER)) },
-      {},
-    );
-    for (let y = 0; y < h; y++) {
-      const v = lone.get(9, y, 0);
-      expect(Number.isFinite(v)).toBe(true);
-      expect(v).toBeGreaterThan(0.25);
-      expect(v).toBeLessThan(1);
-    }
-  });
-
-  it("clamps taps at the raster edges (clamped duplicates count again)", () => {
-    // 3x1 render field -> 2x1 low field (a, b) = (0, 1); render texel (0, 0)
-    // with r = 1, S = 4: taps lx = clamp(-1) = 0, 0, 1 -> representatives
-    // x = 0, 0, 2 with tent weights 4, 4, 2; rows clamp to ly = 0 three times
-    // (weight 4 each, a common factor).
-    const low = vis(2, 1, (lx) => (lx === 0 ? 0 : 1));
-    const out = upsampleVisibility(low, heights(3, 1, () => 0));
-    const base = Math.fround(2 / 10);
-    const twoSigma2 = Math.fround(2 * RECONSTRUCTION_VALUE_SIGMA * RECONSTRUCTION_VALUE_SIGMA);
-    const wa = 4 * Math.exp(-(base * base) / twoSigma2);
-    const wb = 2 * Math.exp(-((1 - base) * (1 - base)) / twoSigma2);
-    expect(out.get(0, 0, 0)).toBe(Math.fround(wb / (2 * wa + wb)));
-    // the last render texel (x = 2) is its own representative and sits on
-    // the far edge: taps x = 0, 2, 2 -> weights 2, 4, 4
-    const base2 = Math.fround(8 / 10);
-    const wa2 = 2 * Math.exp(-(base2 * base2) / twoSigma2);
-    const wb2 = 4 * Math.exp(-((1 - base2) * (1 - base2)) / twoSigma2);
-    expect(out.get(2, 0, 0)).toBe(Math.fround((2 * wb2) / (wa2 + 2 * wb2)));
-  });
-
-  it("reproduces a real scene's raw field at representatives and smooths between them", () => {
-    const scene = createScene({
-      width: 33,
-      height: 29,
-      surfaces: [
-        {
-          id: "slab",
-          position: { x: 12, y: 8 },
-          size: { x: 9, y: 9 },
-          elevation: 0,
-          thickness: 6,
-          shape: { kind: "roundedRect", radius: 2 },
-          profile: { kind: "flat" },
-          material: "silicone",
-          castsShadow: true,
-          receivesShadow: true,
-        },
-      ],
-      light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius: 0.2 },
-    });
-    const composed = composeSdfHeightField(scene);
-    const options = { samples: 4, objectId: composed.objectId, casterHeight: composed.height };
-    const full = computeVisibility(scene, composed.height, options);
-    const low = computeDecimatedVisibility(scene, composed.height, options, 2);
-    expect(low.spec.width).toBe(17);
-    expect(low.spec.height).toBe(15);
-    for (let ly = 0; ly < 15; ly++) {
-      for (let lx = 0; lx < 17; lx++) {
-        expect(low.get(lx, ly, 0)).toBe(full.get(2 * lx, 2 * ly, 0));
-      }
-    }
-    const out = upsampleVisibility(low, composed.height, { objectId: composed.objectId });
-    let partial = 0;
-    for (const v of toArray(out)) {
-      expect(v).toBeGreaterThanOrEqual(0);
-      expect(v).toBeLessThanOrEqual(1);
-      if (v > 0 && v < 1) {
-        partial += 1;
-      }
-    }
-    expect(partial).toBeGreaterThan(0);
-    // the fully lit far corner and the slab top stay exactly lit
-    expect(out.get(0, 28, 0)).toBe(1);
-    expect(out.get(16, 12, 0)).toBe(1);
-  });
-});
-
-describe("half-resolution partial recompute (CPU semantics)", () => {
-  // The pipeline marches the low rows floor(y0/2)..floor(y1/2) of a #32
-  // render band and rewrites the upsample over
-  // 2*(floor(y0/2) - r) .. 2*(floor(y1/2) + r) + 1. Retained rows outside
-  // that halo must already equal a fresh full recompute.
-  function scene(position: { x: number; y: number }) {
-    return createScene({
-      width: 64,
-      height: 128,
-      surfaces: [
-        {
-          id: "slab",
-          position,
-          size: { x: 10, y: 10 },
-          elevation: 2,
-          thickness: 4,
-          shape: { kind: "roundedRect", radius: 0 },
-          profile: { kind: "flat" },
-          material: "silicone",
-          castsShadow: true,
-          receivesShadow: true,
-        },
-      ],
-      light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: 0.2 },
-    });
-  }
-  const shadowOptions = { maxDistance: 6, stepSize: 0.5, bias: 0.5 };
-
-  for (const [label, recon] of [
-    ["default", {}],
-    ["radius 4", { radius: 4 }],
-    ["disabled", { enabled: false }],
-  ] as const) {
-    it(`a partial half-resolution frame equals the full recompute (${label})`, () => {
-      const before = scene({ x: 20, y: 31 });
-      const after = scene({ x: 22, y: 33 });
-      const fields = (s: ReturnType<typeof scene>) => {
-        const composed = composeSdfHeightField(s);
-        const low = computeDecimatedVisibility(
-          s,
-          composed.height,
-          { ...shadowOptions, objectId: composed.objectId, casterHeight: composed.height },
-          2,
-        );
-        return {
-          composed,
-          low,
-          display: upsampleVisibility(low, composed.height, { objectId: composed.objectId }, recon),
-        };
-      };
-      const f0 = fields(before);
-      const f1 = fields(after);
-      const plan = planPartialScene({
-        prevBytes: encodeScene(before, 1).bytes,
-        nextBytes: encodeScene(after, 1).bytes,
-        dpr: 1,
-        renderWidth: 64,
-        renderHeight: 128,
-        shadowOptions,
-        tileSize: 8,
-      });
-      expect(plan.mode).toBe("partial");
-      const { y0, y1 } = plan.band!;
-      const lowY0 = Math.floor(y0 / 2);
-      const lowY1 = Math.floor(y1 / 2);
-      const r = upsampleTapRadius(sanitizeReconstructionOptions(recon));
-      const haloY0 = Math.max(0, 2 * (lowY0 - r));
-      const haloY1 = Math.min(127, 2 * (lowY1 + r) + 1);
-      expect(haloY0).toBeGreaterThan(0);
-      expect(haloY1).toBeLessThan(127);
-      // retained low rows outside the shadow band are unchanged...
-      for (let ly = 0; ly < 64; ly++) {
-        if (ly >= lowY0 && ly <= lowY1) {
-          continue;
-        }
-        for (let lx = 0; lx < 32; lx++) {
-          expect(f1.low.get(lx, ly, 0)).toBe(f0.low.get(lx, ly, 0));
-        }
-      }
-      // ...the band genuinely changed the display field somewhere...
-      let changed = 0;
-      // ...and every render row outside the upsample halo keeps its value
-      for (let y = 0; y < 128; y++) {
-        for (let x = 0; x < 64; x++) {
-          const same = f1.display.get(x, y, 0) === f0.display.get(x, y, 0);
-          if (y < haloY0 || y > haloY1) {
-            expect(same).toBe(true);
-          } else if (!same) {
-            changed += 1;
-          }
-        }
-      }
-      expect(changed).toBeGreaterThan(0);
-    });
-  }
-});

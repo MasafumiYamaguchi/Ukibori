@@ -190,7 +190,10 @@ export {
   MAX_SHADOW_STEP_COUNT,
   SHADOW_OUTPUT_BYTES_PER_TEXEL,
   SHADOW_PARAMS_BYTE_LENGTH,
-  SHADOW_PASS_WGSL,
+  SHADOW_FINALIZE_WGSL,
+  SHADOW_TILE,
+  SHADOW_PACK_WGSL,
+  SHADOW_SWEEP_WGSL,
   SHADOW_WORKGROUP_SIZE,
 } from "./gpu/shadow-pass-wgsl";
 export {
@@ -212,7 +215,6 @@ export type {
 export {
   RECONSTRUCTION_MODE_HARD,
   RECONSTRUCTION_MODE_SOFT,
-  RECONSTRUCTION_MODE_UPSAMPLE,
   RECONSTRUCTION_OUTPUT_BYTES_PER_TEXEL,
   RECONSTRUCTION_PARAMS_BYTE_LENGTH,
   RECONSTRUCTION_PASS_WGSL,
@@ -313,9 +315,8 @@ export type {
   ShadeInput,
 } from "./lighting";
 export {
-  computeDecimatedVisibility,
   computeVisibility,
-  isOccludedWithContext,
+  defaultShadowMaxDistance,
   marchShadowRay,
   prepareShadowContext,
   sampleHeightAt,
@@ -334,8 +335,6 @@ export {
   reconstructVisibility,
   refineHardEdgeVisibility,
   sanitizeReconstructionOptions,
-  upsampleTapRadius,
-  upsampleVisibility,
 } from "./shadow-reconstruct";
 export { computeDisplayVisibility } from "./shadow-display";
 export type { DisplayVisibility, DisplayVisibilityStage } from "./shadow-display";
@@ -346,21 +345,20 @@ export type {
 } from "./shadow-reconstruct";
 export {
   ALLOWED_SHADOW_SAMPLES,
-  DEFAULT_SHADOW_RESOLUTION,
   DEFAULT_SHADOW_SAMPLES,
-  KERNEL_VARIANT_ROTATION,
-  SHADOW_KERNEL_VARIANTS,
   SHADOW_MAX_SAMPLES,
-  computeSoftSampleDirectionVariants,
-  computeSoftSampleDirections,
-  decimatedExtent,
+  SHADOW_SWEEP_ELEVATIONS,
+  computeShadowSweepDirections,
+  planShadowSweeps,
   sanitizeAngularRadius,
-  sanitizeShadowResolution,
   sanitizeShadowSamples,
-  shadowDecimation,
-  softKernelVariant,
 } from "./shadow-sampling";
-export type { ShadowResolution } from "./shadow-sampling";
+export type {
+  ShadowResolution,
+  ShadowSweepDirection,
+  ShadowSweepFramePlan,
+  ShadowSweepPlan,
+} from "./shadow-sampling";
 export {
   BASE_MATERIAL,
   DEFAULT_IOR,

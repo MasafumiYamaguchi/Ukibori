@@ -9,8 +9,7 @@ import { computeVisibility } from "../shadow";
 import { NO_OWNER } from "../compose";
 import { encodeScene } from "./encode";
 import {
-  computeSoftSampleDirections,
-  SHADOW_KERNEL_VARIANTS,
+  computeShadowSweepDirections,
 } from "../shadow-sampling";
 import { parseHeader } from "./encode";
 import {
@@ -936,28 +935,6 @@ describe("#43 sampledShadowHaloUnion — soft partial planner halo", () => {
   const RADIUS = Math.fround(0.25);
   const DIST = 40;
 
-  function perVariantHalo(
-    light: { x: number; y: number; z: number },
-    variant: number,
-    samples: number,
-    maxDistance: number,
-  ) {
-    const dirs = computeSoftSampleDirections(light, RADIUS, samples, variant);
-    let left = 0;
-    let right = 0;
-    let top = 0;
-    let bottom = 0;
-    for (let i = 0; i + 2 < dirs.length; i += 3) {
-      const dx = dirs[i]!;
-      const dy = dirs[i + 1]!;
-      left = Math.max(left, maxDistance * Math.max(dx, 0));
-      right = Math.max(right, maxDistance * Math.max(-dx, 0));
-      top = Math.max(top, maxDistance * Math.max(dy, 0));
-      bottom = Math.max(bottom, maxDistance * Math.max(-dy, 0));
-    }
-    return { left, right, top, bottom };
-  }
-
   it("keeps the hard-path center halo as the conservative baseline", () => {
     const center = shadowHalo(L.x, L.y, DIST);
     for (const samples of [4, 8, 16] as const) {
@@ -969,42 +946,28 @@ describe("#43 sampledShadowHaloUnion — soft partial planner halo", () => {
     }
   });
 
-  it("degenerates to the exact center halo when the cone collapses (radius 0)", () => {
-    // radius 0 makes every canonical sample direction collapse onto L
-    expect(sampledShadowHaloUnion(L, 0, 16, DIST)).toEqual(shadowHalo(L.x, L.y, DIST));
-  });
-
-  it("covers the full union of ALL kernel variants x samples exactly", () => {
-    for (const samples of [4, 8, 16] as const) {
-      const union = sampledShadowHaloUnion(L, RADIUS, samples, DIST);
-      const center = shadowHalo(L.x, L.y, DIST);
-      const expected = {
-        left: center.left,
-        right: center.right,
-        top: center.top,
-        bottom: center.bottom,
-      };
-      for (let v = 0; v < SHADOW_KERNEL_VARIANTS; v++) {
-        const hv = perVariantHalo(L, v, samples, DIST);
-        expected.left = Math.max(expected.left, hv.left);
-        expected.right = Math.max(expected.right, hv.right);
-        expected.top = Math.max(expected.top, hv.top);
-        expected.bottom = Math.max(expected.bottom, hv.bottom);
-      }
-      expect(union).toEqual(expected);
+  it("degenerates to the center halo when the cone collapses (radius 0)", () => {
+    // radius 0 is the single hard sweep along L
+    const union = sampledShadowHaloUnion(L, 0, 16, DIST);
+    const center = shadowHalo(L.x, L.y, DIST);
+    for (const key of ["left", "right", "top", "bottom"] as const) {
+      expect(union[key]).toBeCloseTo(center[key], 5);
     }
   });
 
-  it("uses more than variant 0 alone (rotated variants widen the reach)", () => {
+  it("covers every sweep direction of the soft plan plus the margin", () => {
     for (const samples of [4, 8, 16] as const) {
-      const union = sampledShadowHaloUnion(L, RADIUS, samples, DIST);
-      const v0Only = perVariantHalo(L, 0, samples, DIST);
-      const wider =
-        union.left > v0Only.left ||
-        union.right > v0Only.right ||
-        union.top > v0Only.top ||
-        union.bottom > v0Only.bottom;
-      expect(wider).toBe(true);
+      const union = sampledShadowHaloUnion(L, RADIUS, samples, DIST, 2);
+      for (const d of computeShadowSweepDirections(L, RADIUS, samples)) {
+        const h = shadowHalo(d.dirX * d.horizontal, d.dirY * d.horizontal, DIST);
+        expect(union.left).toBeGreaterThanOrEqual(h.left + 2);
+        expect(union.right).toBeGreaterThanOrEqual(h.right + 2);
+        expect(union.top).toBeGreaterThanOrEqual(h.top + 2);
+        expect(union.bottom).toBeGreaterThanOrEqual(h.bottom + 2);
+      }
+      // the azimuth spread widens the reach beyond the center direction
+      const center = shadowHalo(L.x, L.y, DIST);
+      expect(union.top - 2).toBeGreaterThan(center.top);
     }
   });
 
@@ -1160,7 +1123,7 @@ describe("#43 planPartialScene — soft scenes use the sampled-union halo", () =
     expect(plan.dirtyRect.width).toBeGreaterThan(centerWithProfileHalo.width);
   });
 
-  it("hard-path frames keep the historical center-only dirty rect", () => {
+  it("hard-path frames use the center-direction halo plus the sweep margin", () => {
     const prevBytes = encodeScene(
       createScene({
         ...BASE_SCENE,
@@ -1188,10 +1151,10 @@ describe("#43 planPartialScene — soft scenes use the sampled-union halo", () =
       shadowOptions: options,
       tileSize: 16,
     });
-    // expected rect computed EXACTLY like the historical implementation:
-    // center-direction halo only
+    // expected rect: the hard sweep's halo (the center direction) plus the
+    // 2-render-texel discretization margin
     const header = parseHeader(nextBytes);
-    const centerHalo = shadowHalo(header.lightDirection.x, header.lightDirection.y, 20);
+    const centerHalo = sampledShadowHaloUnion(header.lightDirection, 0, 1, 20, 2);
     const diff = diffEncodedScenes(prevBytes, nextBytes);
     if (diff.dirtySceneRect === null) {
       throw new Error("expected a dirty scene rect");

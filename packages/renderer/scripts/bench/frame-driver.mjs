@@ -209,3 +209,93 @@ export async function describeEnvironmentInPage() {
   }
   return { userAgent: navigator.userAgent, adapter };
 }
+
+/**
+ * Screenshot driver (`bench:frame --screenshots`): move the pointer (the
+ * light) to the stage-relative position `(u, v)` — client position
+ * `center + (u, v) * max(stageWidth, stageHeight) / 2`, so for the A rough
+ * the light's xy is exactly `(u, v)` — then wait until a GPU frame rendered
+ * after the move has finished on the GPU (its timestamp result resolved) and
+ * two more animation frames have been presented. Returns the stage rectangle
+ * in CSS px (the screenshot clip).
+ */
+export async function shotLightInPage({ u, v, timeoutMs }) {
+  const layer = window.__ukiboriBench.layer;
+  const wrap = document.querySelector(".stage-wrap");
+  const rect = wrap.getBoundingClientRect();
+  const half = Math.max(rect.width, rect.height) / 2;
+  const before = layer.debugState().gpuRenderSerial;
+  window.dispatchEvent(
+    new PointerEvent("pointermove", {
+      clientX: rect.left + rect.width / 2 + u * half,
+      clientY: rect.top + rect.height / 2 + v * half,
+      bubbles: true,
+      pointerType: "mouse",
+    }),
+  );
+  const deadline = performance.now() + timeoutMs;
+  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+  for (;;) {
+    await nextFrame();
+    const state = layer.debugState();
+    if (state.gpuRenderSerial !== before && state.gpuFrame !== null) {
+      await state.gpuFrame.frame.gpuTiming;
+      break;
+    }
+    if (performance.now() > deadline) throw new Error(`no GPU frame within ${timeoutMs} ms after the light move`);
+  }
+  // let a few frames settle (no further renders are scheduled once idle)
+  for (let i = 0; i < 4; i++) await nextFrame();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+}
+
+/**
+ * Stress driver (`bench:frame --stress`): with the light at the screenshot
+ * preset `(u, v)`, submit `frames` renders back to back (the light direction
+ * alternates by 1e-3 so every frame recomputes the shadow) without waiting
+ * for the GPU between them, so the GPU stays saturated; then await every
+ * frame's timestamp result and return the per-stage medians (ms).
+ */
+export async function stressInPage({ u, v, frames, timeoutMs }) {
+  const layer = window.__ukiboriBench.layer;
+  const wrap = document.querySelector(".stage-wrap");
+  const rect = wrap.getBoundingClientRect();
+  const half = Math.max(rect.width, rect.height) / 2;
+  window.dispatchEvent(
+    new PointerEvent("pointermove", {
+      clientX: rect.left + rect.width / 2 + u * half,
+      clientY: rect.top + rect.height / 2 + v * half,
+      bubbles: true,
+      pointerType: "mouse",
+    }),
+  );
+  for (let i = 0; i < 6; i++) await new Promise((resolve) => requestAnimationFrame(resolve));
+  const light = layer.light;
+  const base = { ...light.direction };
+  const timings = [];
+  for (let i = 0; i < frames; i++) {
+    const e = i % 2 === 0 ? 1e-3 : -1e-3;
+    layer.setLight({ x: base.x + e, y: base.y, z: base.z }, light.intensity, light.angularRadius, light.color);
+    layer.render();
+    const state = layer.debugState();
+    if (state.gpuFrame !== null) timings.push(state.gpuFrame.frame.gpuTiming);
+  }
+  const results = await Promise.race([
+    Promise.all(timings),
+    new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+  ]);
+  if (results === null) throw new Error("stress: timed out");
+  const stages = {};
+  for (const r of results) {
+    if (!r) continue;
+    for (const [k, val] of Object.entries(r.passGpuMs ?? {})) {
+      const ms = typeof val === "number" ? val : val?.ms ?? val?.gpuMs;
+      if (typeof ms === "number") (stages[k] ??= []).push(ms);
+    }
+    if (typeof r.totalGpuMs === "number") (stages.total ??= []).push(r.totalGpuMs);
+    (stages.status ??= []).push(r.status === "ok" ? 1 : 0);
+  }
+  const median = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+  return { frames: results.length, sample: results[results.length - 1], medians: Object.fromEntries(Object.entries(stages).map(([k, a]) => [k, median(a)])) };
+}

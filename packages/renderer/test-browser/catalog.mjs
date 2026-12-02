@@ -34,7 +34,7 @@ import {
   VISIBILITY_POLICY,
 } from "./parity-policy.mjs";
 
-export const CATALOG_VERSION = 13;
+export const CATALOG_VERSION = 14;
 
 // #48 adversarial ShadowPass fixtures.  The real-WebGPU parity harness uses
 // this explicit set as a runtime gate (rather than relying on fixture names
@@ -122,7 +122,7 @@ export const POLICY_TABLE = Object.freeze([
     tolerance: VISIBILITY_POLICY.soft.abs,
     goldenQuantum: 0,
     description:
-      "SOFT reconstructed / half-resolution upsampled visibility: finite, inside [0,1], " +
+      "SOFT reconstructed visibility: finite, inside [0,1], " +
       "|gpu - cpu| <= 1/64 except on boundary texels within the boundary budget; " +
       "max abs / max ulp errors are always reported",
   },
@@ -662,8 +662,8 @@ export function createCatalog(api) {
         })],
         light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius },
       }),
-      // the historical FULL-resolution soft raster (the half-resolution
-      // default has its own fixtures, `halfResolutionSoftScene`)
+      // (`resolution` is deprecated and ignored since phase 3-1; kept as the
+      // historical fixture input)
       shadowOptions: { samples, resolution: "full" },
     };
   }
@@ -728,14 +728,13 @@ export function createCatalog(api) {
   }
 
   /**
-   * Half-resolution soft raster fixture (`resolution: "half"`, the default):
-   * the ShadowPass writes the ceil(W/2) x ceil(H/2) raster that must equal the
-   * CPU `computeDecimatedVisibility` EXACTLY, and the harness always runs the
-   * reconstruction pass in upsample mode (2) against `upsampleVisibility`
-   * with the reconstruction tolerance. `samples` undefined uses the renderer
-   * default (4). `extraSurfaces` adds receivers (thin parts) next to the slab.
+   * Default soft sweep fixture (phase 3-1; formerly the half-resolution
+   * raster fixtures): the renderer-default soft path (`samples` undefined =
+   * the default 4 sweeps) compared raw against the CPU `computeVisibility`
+   * under the soft visibility policy. `extraSurfaces` adds receivers (thin
+   * parts) next to the slab.
    */
-  function halfResolutionSoftScene({
+  function defaultSoftSweepScene({
     width = 16,
     height = 16,
     separation = 10,
@@ -903,8 +902,8 @@ export function createCatalog(api) {
         })],
         light: { direction: LIGHT_FROM_RIGHT, intensity: 1, angularRadius },
       }),
-      // the historical FULL-resolution soft raster (the half-resolution
-      // default has its own fixtures, `halfResolutionSoftScene`)
+      // (`resolution` is deprecated and ignored since phase 3-1; kept as the
+      // historical fixture input)
       shadowOptions: { samples, resolution: "full" },
     };
   }
@@ -1324,19 +1323,16 @@ export function createCatalog(api) {
       name: "shadow-reconstruction-nondyadic-9-tap-r1",
       dpr: 1,
     },
-    // Half-resolution soft raster (the default `resolution: "half"`): the raw
-    // decimated raster must match computeDecimatedVisibility EXACTLY and the
-    // mode 2 upsample must match upsampleVisibility within the
-    // reconstruction tolerance (DPR 1 / 1.5 / 2, odd extents, a mask
-    // caster, parts narrower than the 2-texel tap spacing, and
-    // reconstruction disabled — the upsample still runs at radius 1).
-    { ...halfResolutionSoftScene(), name: "shadow-half-dpr1", dpr: 1 },
-    { ...halfResolutionSoftScene(), name: "shadow-half-dpr1.5", dpr: 1.5 },
-    { ...halfResolutionSoftScene({ reconstruction: { enabled: true, radius: 2 } }), name: "shadow-half-dpr2", dpr: 2 },
-    { ...halfResolutionSoftScene({ width: 15, height: 13 }), name: "shadow-half-odd-extent", dpr: 1 },
-    { ...halfResolutionSoftScene({ samples: 8, mask: true }), name: "shadow-half-mask-caster", dpr: 1 },
+    // The renderer-default soft sweep (phase 3-1; these replaced the
+    // half-resolution raster fixtures): DPR 1 / 1.5 / 2, odd extents, a mask
+    // caster and parts one or two texels wide.
+    { ...defaultSoftSweepScene(), name: "shadow-sweep-default-dpr1", dpr: 1 },
+    { ...defaultSoftSweepScene(), name: "shadow-sweep-default-dpr1.5", dpr: 1.5 },
+    { ...defaultSoftSweepScene(), name: "shadow-sweep-default-dpr2", dpr: 2 },
+    { ...defaultSoftSweepScene({ width: 15, height: 13 }), name: "shadow-sweep-default-odd-extent", dpr: 1 },
+    { ...defaultSoftSweepScene({ samples: 8, mask: true }), name: "shadow-sweep-default-mask-caster", dpr: 1 },
     {
-      ...halfResolutionSoftScene({
+      ...defaultSoftSweepScene({
         width: 24,
         extraSurfaces: [
           // a 1-texel strip at an odd column (no representative of its own)
@@ -1346,17 +1342,7 @@ export function createCatalog(api) {
           shadowSurface({ id: "thin-2b", position: { x: 20, y: 4 }, size: { x: 1, y: 10 }, elevation: 1, castsShadow: false }),
         ],
       }),
-      name: "shadow-half-thin-parts",
-      dpr: 1,
-    },
-    {
-      ...halfResolutionSoftScene({ reconstruction: { enabled: false } }),
-      name: "shadow-half-reconstruction-disabled",
-      dpr: 1,
-    },
-    {
-      ...halfResolutionSoftScene({ reconstruction: { enabled: true, radius: 4 } }),
-      name: "shadow-half-radius-4",
+      name: "shadow-sweep-default-thin-parts",
       dpr: 1,
     },
     // #53 HARD-mode ring-rule edge refinement: the reconstruction pass runs
@@ -1651,7 +1637,21 @@ export function createCatalog(api) {
     // fractional render extents at DPR 1 / 1.5 / 2
     { name: "lighting-frac-dpr1", scene: lightingPanel("silicone"), dpr: 1, normalOptions: DPR_NORMAL_OPTIONS[1] },
     { name: "lighting-frac-dpr1.5", scene: lightingPanel("silicone"), dpr: 1.5, normalOptions: DPR_NORMAL_OPTIONS[1.5] },
-    { name: "lighting-frac-dpr2", scene: lightingPanel("silicone"), dpr: 2, normalOptions: DPR_NORMAL_OPTIONS[2] },
+    {
+      name: "lighting-frac-dpr2",
+      scene: lightingPanel("silicone"),
+      dpr: 2,
+      normalOptions: DPR_NORMAL_OPTIONS[2],
+      // Phase 3-1 budget exception (docs/reports/PARITY_POLICY.md): at DPR 2
+      // under the 45-degree light the sweep samples the button's left-edge
+      // column at the texel center 4.5 scene units upstream of render column
+      // 3, where the threshold 0 + 0.5 + 1 * 4.5 equals the flat top 5
+      // EXACTLY (dyadic values): a whole edge column (28 boundary texels)
+      // sits on the strict comparison and flips under the +/-5e-4 razor-edge
+      // perturbation. The GPU matches the reference exactly there; the
+      // budget only admits the boundary column.
+      parityBudget: { visibility: { count: 40 } },
+    },
     // finite f32 stress: intensity/environment/exposure at the largest finite
     // f32 —saturated non-negative accumulation must stay finite and saturate
     // to white on both the f64 oracle and the f32 shader
@@ -2222,14 +2222,12 @@ export function createCatalog(api) {
     "shadow-reconstruction-dpr1.5": ["shadow-visibility", "soft-shadow", "reconstruction", "dpr-1.5", "fractional-extent"],
     "shadow-reconstruction-dpr2": ["shadow-visibility", "soft-shadow", "reconstruction", "dpr-2"],
     "shadow-reconstruction-nondyadic-9-tap-r1": ["shadow-visibility", "soft-shadow", "reconstruction"],
-    "shadow-half-dpr1": ["shadow-visibility", "soft-shadow", "reconstruction"],
-    "shadow-half-dpr1.5": ["shadow-visibility", "soft-shadow", "reconstruction", "dpr-1.5", "fractional-extent"],
-    "shadow-half-dpr2": ["shadow-visibility", "soft-shadow", "reconstruction", "dpr-2"],
-    "shadow-half-odd-extent": ["shadow-visibility", "soft-shadow", "reconstruction", "fractional-extent"],
-    "shadow-half-mask-caster": ["shadow-visibility", "soft-shadow", "reconstruction", "mask-shape", "glyph-shape"],
-    "shadow-half-thin-parts": ["shadow-visibility", "soft-shadow", "reconstruction", "sampling-boundary"],
-    "shadow-half-reconstruction-disabled": ["shadow-visibility", "soft-shadow", "reconstruction"],
-    "shadow-half-radius-4": ["shadow-visibility", "soft-shadow", "reconstruction"],
+    "shadow-sweep-default-dpr1": ["shadow-visibility", "soft-shadow"],
+    "shadow-sweep-default-dpr1.5": ["shadow-visibility", "soft-shadow", "dpr-1.5", "fractional-extent"],
+    "shadow-sweep-default-dpr2": ["shadow-visibility", "soft-shadow", "dpr-2"],
+    "shadow-sweep-default-odd-extent": ["shadow-visibility", "soft-shadow", "fractional-extent"],
+    "shadow-sweep-default-mask-caster": ["shadow-visibility", "soft-shadow", "mask-shape", "glyph-shape"],
+    "shadow-sweep-default-thin-parts": ["shadow-visibility", "soft-shadow", "sampling-boundary"],
     "shadow-reconstruction-hard-slab-r2": ["shadow-visibility", "reconstruction", "static-golden"],
     "shadow-reconstruction-hard-mask-caster": ["shadow-visibility", "reconstruction", "mask-shape", "glyph-shape", "static-golden"],
     "shadow-reconstruction-hard-thin-caster": ["shadow-visibility", "reconstruction", "sampling-boundary", "clipping", "static-golden"],

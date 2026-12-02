@@ -25,6 +25,7 @@
 //     (coordinates and values), never large binary dumps
 
 import { CATALOG_VERSION, POLICY_TABLE, policyFor } from "./catalog.mjs";
+import { budgetFor } from "./parity-policy.mjs";
 
 /** Buffer -> canonical byte kind (integer/RGBA buffers are exact bytes). */
 export const BUFFER_KIND = Object.freeze({
@@ -160,6 +161,8 @@ export function createGoldenRunner({ oracle, catalog }) {
       oracleFields.objectId,
       dpr,
       shadowOptions,
+      false,
+      budgetFor(fixture, "visibility"),
     );
     const ambient = sanitizeAmbient(fixture.lightingOptions?.ambient);
     const lighting = oracle.lightingOracleCPU(

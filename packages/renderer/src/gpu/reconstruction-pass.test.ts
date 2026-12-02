@@ -24,7 +24,6 @@ import { ShadowPass } from "./shadow-pass";
 import { shadowHeightBindingsFromHeightPass } from "./shadow-pass";
 import {
   RECONSTRUCTION_MODE_SOFT,
-  RECONSTRUCTION_MODE_UPSAMPLE,
   RECONSTRUCTION_OUTPUT_BYTES_PER_TEXEL,
   RECONSTRUCTION_PARAMS_BYTE_LENGTH,
   RECONSTRUCTION_PASS_WGSL,
@@ -453,84 +452,3 @@ describe("ReconstructionPass — #43 GPU stage contract", () => {
   });
 });
 
-describe("ReconstructionPass — mode 2 half-resolution upsample", () => {
-  it("upsamples the ceil(W/2) x ceil(H/2) raster to the render extent", () => {
-    const mock = new MockDevice();
-    const pass = new ReconstructionPass(mock);
-    const fields = dispatchChain(mock, slabScene(0.15, 8), "half");
-    expect(fields.rawVisibility.width).toBe(8);
-    expect(fields.rawVisibility.height).toBe(8);
-    mock.dispatchLog.length = 0;
-    const stats = pass.dispatch({
-      ...fields,
-      options: { radius: 4 },
-      dpr: 1,
-      mode: RECONSTRUCTION_MODE_UPSAMPLE,
-    });
-    // the dispatch and the output cover the RENDER extent
-    expect(stats.workgroupCountX).toBe(Math.ceil((16 * 16) / RECONSTRUCTION_WORKGROUP_SIZE));
-    expect(mock.dispatchLog).toEqual([Math.ceil((16 * 16) / RECONSTRUCTION_WORKGROUP_SIZE)]);
-    const snapshot = pass.getSnapshot();
-    expect(snapshot.width).toBe(16);
-    expect(snapshot.height).toBe(16);
-    expect(snapshot.output.byteLength).toBe(16 * 16 * 4);
-    expect(snapshot.lastDispatch.mode).toBe(RECONSTRUCTION_MODE_UPSAMPLE);
-    expect(snapshot.lastDispatch.upsampleRadius).toBe(2); // ceil(4 / 2)
-    const view = new DataView(mock.writes.at(-1)!.bytes.buffer);
-    expect(view.getUint32(0, true)).toBe(16); // render width
-    expect(view.getUint32(4, true)).toBe(16);
-    expect(view.getUint32(28, true)).toBe(RECONSTRUCTION_MODE_UPSAMPLE);
-    expect(view.getUint32(32, true)).toBe(8); // low width
-    expect(view.getUint32(36, true)).toBe(8); // low height
-    expect(view.getUint32(40, true)).toBe(2); // upsample radius
-    // the raw binding range is the low raster
-    const group = mock.bindGroups.at(-1)! as unknown as {
-      entries: Array<{ binding: number; resource: { size: number } }>;
-    };
-    expect(group.entries.find((e) => e.binding === 1)!.resource.size).toBe(8 * 8 * 4);
-  });
-
-  it("never bypasses: enabled false and radius 0 still upsample at tap radius 1", () => {
-    const mock = new MockDevice();
-    const pass = new ReconstructionPass(mock);
-    const fields = dispatchChain(mock, slabScene(0.15, 8), "half");
-    for (const options of [{ enabled: false }, { radius: 0 }, { radius: 1 }]) {
-      pass.dispatch({ ...fields, options, dpr: 1, mode: RECONSTRUCTION_MODE_UPSAMPLE });
-      expect(pass.getSnapshot().lastDispatch.upsampleRadius).toBe(1);
-      expect(new DataView(mock.writes.at(-1)!.bytes.buffer).getUint32(40, true)).toBe(1);
-    }
-  });
-
-  it("rejects a raw raster that is not the half-resolution extent of the guidance fields", () => {
-    const mock = new MockDevice();
-    const pass = new ReconstructionPass(mock);
-    const half = dispatchChain(mock, slabScene(0.15, 8), "half");
-    const full = dispatchChain(mock, slabScene(0.15, 8), "full");
-    // full raster in mode 2, half raster in mode 0
-    expect(() =>
-      pass.dispatch({
-        ...full,
-        rawVisibility: { ...full.rawVisibility, provenance: half.height.provenance },
-        height: half.height,
-        objectId: half.objectId,
-        options: { radius: 2 },
-        mode: RECONSTRUCTION_MODE_UPSAMPLE,
-      }),
-    ).toThrow(/rawVisibility extent/);
-    expect(() => pass.dispatch({ ...half, options: { radius: 2 }, mode: RECONSTRUCTION_MODE_SOFT })).toThrow(
-      /rawVisibility extent/,
-    );
-  });
-
-  it("pins the mode 2 kernel structure in WGSL", () => {
-    expect(RECONSTRUCTION_MODE_UPSAMPLE).toBe(2);
-    expect(RECONSTRUCTION_PASS_WGSL).toContain("if (params.mode == 2u) {");
-    expect(RECONSTRUCTION_PASS_WGSL).toContain("lowWidth: u32,       // 32");
-    expect(RECONSTRUCTION_PASS_WGSL).toContain("lowHeight: u32,      // 36");
-    expect(RECONSTRUCTION_PASS_WGSL).toContain("upsampleRadius: u32, // 40");
-    expect(RECONSTRUCTION_PASS_WGSL).toContain("let support = 2 * r + 2;");
-    expect(RECONSTRUCTION_PASS_WGSL).toContain(
-      "let v = inRawVisibility[u32(ly) * params.lowWidth + u32(lx)];",
-    );
-  });
-});

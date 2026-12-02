@@ -125,7 +125,7 @@ export function sanitizeDpr(dpr: number | undefined): number {
   return typeof dpr === "number" && Number.isFinite(dpr) && dpr >= 1 ? dpr : 1;
 }
 
-/** CSS-space shadow march step (renderer default 0.5 scene units at dpr 1). */
+/** CSS-space shadow march step (deprecated since phase 3-1: the renderer ignores it). */
 export const DEFAULT_SHADOW_STEP_SIZE = 0.5;
 /** CSS-space self-shadow bias (renderer default 0.5 scene units at dpr 1). */
 export const DEFAULT_SHADOW_BIAS = 0.5;
@@ -136,7 +136,7 @@ export interface ScaledShadowOptions {
   maxDistance?: number;
   /** #41 area-light sample count, forwarded UNSCALED */
   samples?: 1 | 4 | 8 | 16;
-  /** shadow raster resolution, forwarded UNSCALED */
+  /** shadow raster resolution, forwarded UNSCALED (deprecated: ignored by the renderer) */
   resolution?: "half" | "full";
   /** #43 reconstruction options mapped to scene units (see `scaleShadowOptions`) */
   reconstruction?: { enabled?: boolean; radius: number; heightGate: number };

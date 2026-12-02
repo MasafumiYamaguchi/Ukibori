@@ -7,7 +7,7 @@ import type { FrameKey } from "./dirty";
 import { planPartialScene } from "./tiles";
 import { PARTIAL_DISPATCH_RATIO } from "./tiles";
 import { MASK_META_FULL_SENTINEL } from "./height-pass-wgsl";
-import { SHADOW_TILE_WORKGROUP_SIZE, shadowTileCount } from "./shadow-pass-wgsl";
+import { SHADOW_FINALIZE_WORKGROUP_SIZE, SHADOW_PARAMS_BYTE_LENGTH, SHADOW_TILE } from "./shadow-pass-wgsl";
 import { computeVisibility } from "../shadow";
 import { reconstructVisibility } from "../shadow-reconstruct";
 import { computeNormals, shadeHeightField } from "../lighting";
@@ -328,9 +328,8 @@ function uniformWrites(device: MockFullDevice) {
         view(w).getUint32(12, true) === RENDER_WIDTH &&
         view(w).getUint32(20, true) === WORKGROUP,
     ),
-    // #43: 2144 bytes — 96 scalar/pad bytes + 8 kernel variants x 16 packed
-    // vec4 cone directions
-    shadow: all.filter((w) => w.bytes.byteLength === 96 + 8 * 16 * 16),
+    // phase 3-1 sweep params (header + 16 sweep records)
+    shadow: all.filter((w) => w.bytes.byteLength === SHADOW_PARAMS_BYTE_LENGTH),
     // #43/#53 reconstruction: 48 bytes, width 100 at 0, height 200 at 4, the
     // f32 height gate 0.5 at 20, the #53 value sigma 0.25 at 24 and the
     // kernel mode (0 soft / 1 hard / 2 upsample) at 28 (distinct from the
@@ -371,7 +370,8 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     // a full frame dispatches the full texel count in every compute stage
     expect(pipeline.getSnapshot().heightPass.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
     expect(pipeline.getSnapshot().normalPass.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
-    expect(pipeline.getSnapshot().shadowPass.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
+    // (the shadow sweep dispatches one invocation per sweep line, always over the whole field)
+    expect(pipeline.getSnapshot().shadowPass.lastDispatch.workgroupCountX).toBeGreaterThan(0);
     expect(pipeline.getSnapshot().lightingPass!.lastDispatch.workgroupCountX).toBe(Math.ceil(TOTAL_TEXELS / WORKGROUP));
     // full-frame uniforms keep the historical zeroed pad bytes (the region
     // sentinel is regionEnd == 0; yOffset is also 0)
@@ -379,9 +379,7 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     const normalView = new DataView(uniforms.normal.at(-1)!.bytes.buffer);
     expect(normalView.getUint32(24, true)).toBe(0); // yOffset
     expect(normalView.getUint32(28, true)).toBe(0); // regionEnd sentinel
-    const shadowView = new DataView(uniforms.shadow.at(-1)!.bytes.buffer);
-    expect(shadowView.getUint32(72, true)).toBe(0); // yOffset
-    expect(shadowView.getUint32(76, true)).toBe(0); // regionEnd sentinel
+    expect(uniforms.shadow.length).toBeGreaterThan(0);
   });
 
   it("chooses partial for a small local edit and dispatches only the band", () => {
@@ -389,6 +387,7 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     render(pipeline, tallScene());
     const fullWorkgroups = Math.ceil(TOTAL_TEXELS / WORKGROUP);
     const firstSnapshot = pipeline.getSnapshot();
+    const fullShadowWorkgroups = firstSnapshot.shadowPass.lastDispatch.workgroupCountX;
     const encodersBefore = device.encoders.length;
     const moved = movedScene();
     const stats = render(pipeline, moved);
@@ -437,7 +436,8 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     const haloWorkgroups = Math.ceil(haloTexels / WORKGROUP);
     const snapshotAfter = pipeline.getSnapshot();
     expect(snapshotAfter.normalPass.lastDispatch.workgroupCountX).toBe(haloWorkgroups);
-    expect(snapshotAfter.shadowPass.lastDispatch.workgroupCountX).toBe(bandWorkgroups);
+    // the shadow sweep always recomputes the whole field (phase 3-1)
+    expect(snapshotAfter.shadowPass.lastDispatch.workgroupCountX).toBe(fullShadowWorkgroups);
     expect(snapshotAfter.reconstructionPass?.lastDispatch.workgroupCountX).toBe(haloWorkgroups);
     expect(snapshotAfter.reconstructionPass?.lastDispatch.mode).toBe(1);
     expect(snapshotAfter.lightingPass!.lastDispatch.workgroupCountX).toBe(haloWorkgroups);
@@ -446,13 +446,13 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     // #53: normal/reconstruction/lighting submit the halo-expanded count.
     expect(stats.frame.dispatchCount).toBe(9);
     // one frame encoder records every stage in order: height (5 compose
-    // passes), normal (1), shadow (tile build + march), reconstruction (1),
-    // lighting (1)
+    // passes), normal (1), shadow (pack of the new height field + sweep +
+    // finalize, whole field), reconstruction (1), lighting (1)
     const frameEncoders = device.encoders.slice(encodersBefore);
     expect(frameEncoders).toHaveLength(1);
     const frameDispatches = frameEncoders[0].log.filter((entry) => entry.startsWith("dispatch("));
-    const stageSlices = [[0, 5], [5, 6], [6, 8], [8, 9], [9, 10]] as const;
-    expect(frameDispatches).toHaveLength(10);
+    const stageSlices = [[0, 5], [5, 6], [6, 9], [9, 10], [10, 11]] as const;
+    expect(frameDispatches).toHaveLength(11);
     const dispatchesOf = (index: number) =>
       frameDispatches.slice(stageSlices[index][0], stageSlices[index][1]);
     // height: 5 compose dispatches on the original band
@@ -461,11 +461,12 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
       expect(entry).toBe(`dispatch(${bandWorkgroups})`);
     }
     expect(dispatchesOf(1)).toEqual([`dispatch(${haloWorkgroups})`]); // normal
-    // shadow: the full-frame caster tile-bound build, then the band march
-    const tileWorkgroups = Math.ceil(
-      (shadowTileCount(RENDER_WIDTH) * shadowTileCount(RENDER_HEIGHT)) / SHADOW_TILE_WORKGROUP_SIZE,
-    );
-    expect(dispatchesOf(2)).toEqual([`dispatch(${tileWorkgroups})`, `dispatch(${bandWorkgroups})`]);
+    // shadow: pack + sweep + finalize over the whole field
+    expect(dispatchesOf(2)).toEqual([
+      `dispatch(${Math.ceil(RENDER_WIDTH / SHADOW_TILE)})`,
+      `dispatch(${fullShadowWorkgroups})`,
+      `dispatch(${Math.ceil(TOTAL_TEXELS / SHADOW_FINALIZE_WORKGROUP_SIZE)})`,
+    ]);
     expect(dispatchesOf(3)).toEqual([`dispatch(${haloWorkgroups})`]); // #53 recon
     expect(dispatchesOf(4)).toEqual([`dispatch(${haloWorkgroups})`]); // lighting
     // the band is threaded into every packed uniform
@@ -477,9 +478,6 @@ describe("GpuScenePipeline — #32 partial/full planning and band dispatch", () 
     const normalView = new DataView(uniforms.normal.at(-1)!.bytes.buffer);
     expect(normalView.getUint32(24, true)).toBe(haloY0 * RENDER_WIDTH);
     expect(normalView.getUint32(28, true)).toBe((haloY1 + 1) * RENDER_WIDTH);
-    const shadowView = new DataView(uniforms.shadow.at(-1)!.bytes.buffer);
-    expect(shadowView.getUint32(72, true)).toBe(y0 * RENDER_WIDTH);
-    expect(shadowView.getUint32(76, true)).toBe((y1 + 1) * RENDER_WIDTH);
     // ...and the #53 hard-mode refinement + lighting recompute the halo band
     const reconView = new DataView(uniforms.reconstruction.at(-1)!.bytes.buffer);
     expect(reconView.getUint32(12, true)).toBe(haloY0 * RENDER_WIDTH);
@@ -805,7 +803,9 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
     resolution: "full" as const,
     reconstruction: { enabled: true, radius: 2 },
   };
-  const RADIUS_TEXELS = 2;
+  // Phase 3-1: only the hard refinement (1-texel ring) runs on partial
+  // frames; the soft sweep is consumed raw.
+  const RADIUS_TEXELS = 1;
 
   function softTallScene(angularRadius = Math.fround(0.2)): Scene {
     return createScene({
@@ -825,10 +825,10 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
 
   it("propagates the reconstruction halo to normal/reconstruction/lighting on a partial frame", () => {
     const { device, pipeline } = setup();
-    renderSoft(pipeline, softTallScene());
+    renderSoft(pipeline, softTallScene(0));
     const moved = createScene({
       ...TALL_SCENE,
-      light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
+      light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: 0 },
       surfaces: [
         { ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } },
         TALL_SCENE.surfaces![1]!,
@@ -842,13 +842,11 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
     const haloY0 = Math.max(0, y0 - RADIUS_TEXELS);
     const haloY1 = Math.min(RENDER_HEIGHT - 1, y1 + RADIUS_TEXELS);
     const uniforms = uniformWrites(device);
-    // height + shadow recompute ONLY the original band...
+    // height recomputes ONLY the original band (the shadow sweep always
+    // recomputes the whole field)...
     const heightView = new DataView(uniforms.height.at(-1)!.bytes.buffer);
     expect(heightView.getUint32(8, true)).toBe(y0 * RENDER_WIDTH);
     expect(heightView.getUint32(12, true)).toBe((y1 + 1) * RENDER_WIDTH);
-    const shadowView = new DataView(uniforms.shadow.at(-1)!.bytes.buffer);
-    expect(shadowView.getUint32(72, true)).toBe(y0 * RENDER_WIDTH);
-    expect(shadowView.getUint32(76, true)).toBe((y1 + 1) * RENDER_WIDTH);
     // ...while the reconstruction filter, its normal guidance and the
     // lighting that consumes it recompute the band EXPANDED by the radius
     const reconView = new DataView(uniforms.reconstruction.at(-1)!.bytes.buffer);
@@ -862,9 +860,7 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
     expect(lightingView.getUint32(12, true)).toBe((haloY1 + 1) * RENDER_WIDTH);
     // the reconstruction pass genuinely ran on the expanded band
     expect(pipeline.getSnapshot().reconstructionPass).not.toBeNull();
-    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.radiusTexels).toBe(
-      RADIUS_TEXELS,
-    );
+    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(1);
   });
 
   it("keeps the historical band for normal/lighting on a partial frame when reconstruction is disabled", () => {
@@ -896,83 +892,6 @@ describe("GpuScenePipeline — #43 reconstruction halo propagation on partial fr
     expect(lightingView.getUint32(12, true)).toBe((y1 + 1) * RENDER_WIDTH);
     // no reconstruction pass was dispatched
     expect(uniforms.reconstruction).toHaveLength(0);
-  });
-});
-
-describe("GpuScenePipeline — half-resolution soft shadows on partial frames", () => {
-  function softTallScene(): Scene {
-    return createScene({
-      ...TALL_SCENE,
-      light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
-    });
-  }
-  function moved(): Scene {
-    return createScene({
-      ...TALL_SCENE,
-      light: { direction: { x: -0.6, y: -0.8, z: 1 }, intensity: 1, angularRadius: Math.fround(0.2) },
-      surfaces: [
-        { ...TALL_SCENE.surfaces![0]!, position: { x: 12, y: 11 } },
-        TALL_SCENE.surfaces![1]!,
-        TALL_SCENE.surfaces![2]!,
-      ],
-    });
-  }
-
-  for (const [label, reconstruction, tapRadius] of [
-    ["default radius", { enabled: true, radius: 2 }, 1],
-    ["radius 4", { enabled: true, radius: 4 }, 2],
-    ["reconstruction disabled", { enabled: false }, 1],
-  ] as const) {
-    it(`maps the render band to low rows and expands the upsample halo (${label})`, () => {
-      const { device, pipeline } = setup();
-      const shadowOptions = { ...BOUNDED_SHADOW, reconstruction };
-      pipeline.render({ debugLightingOutputs: true, scene: softTallScene(), dpr: 1, shadowOptions, tileSize: 32 });
-      const stats = pipeline.render({ debugLightingOutputs: true, scene: moved(), dpr: 1, shadowOptions, tileSize: 32 });
-      expect(stats.planning.mode).toBe("partial");
-      expect(stats.reconstructionActive).toBe(true);
-      const snapshot = pipeline.getSnapshot();
-      expect(snapshot.shadowPass.decimation).toBe(2);
-      expect(snapshot.reconstructionPass!.lastDispatch.mode).toBe(2);
-      const { y0, y1 } = stats.planning.band!;
-      const lowWidth = Math.ceil(RENDER_WIDTH / 2);
-      const lowY0 = Math.floor(y0 / 2);
-      const lowY1 = Math.floor(y1 / 2);
-      const uniforms = uniformWrites(device);
-      // the shadow pass marches the low rows covering the render band
-      const shadowView = new DataView(uniforms.shadow.at(-1)!.bytes.buffer);
-      expect(shadowView.getUint32(72, true)).toBe(lowY0 * lowWidth);
-      expect(shadowView.getUint32(76, true)).toBe((lowY1 + 1) * lowWidth);
-      // every render row whose upsample window reaches a recomputed low row
-      // is rewritten, and normal/lighting follow that band
-      const haloY0 = Math.max(0, 2 * (lowY0 - tapRadius));
-      const haloY1 = Math.min(RENDER_HEIGHT - 1, 2 * (lowY1 + tapRadius) + 1);
-      expect(haloY0).toBeLessThanOrEqual(y0);
-      expect(haloY1).toBeGreaterThanOrEqual(y1);
-      const reconView = new DataView(uniforms.reconstruction.at(-1)!.bytes.buffer);
-      expect(reconView.getUint32(28, true)).toBe(2);
-      expect(reconView.getUint32(12, true)).toBe(haloY0 * RENDER_WIDTH);
-      expect(reconView.getUint32(16, true)).toBe((haloY1 + 1) * RENDER_WIDTH);
-      const normalView = new DataView(uniforms.normal.at(-1)!.bytes.buffer);
-      expect(normalView.getUint32(24, true)).toBe(haloY0 * RENDER_WIDTH);
-      expect(normalView.getUint32(28, true)).toBe((haloY1 + 1) * RENDER_WIDTH);
-      const lightingView = new DataView(uniforms.lighting.at(-1)!.bytes.buffer);
-      expect(lightingView.getUint32(8, true)).toBe(haloY0 * RENDER_WIDTH);
-      expect(lightingView.getUint32(12, true)).toBe((haloY1 + 1) * RENDER_WIDTH);
-    });
-  }
-
-  it("geometry + resolution change plans full (option-change-with-scene)", () => {
-    const { pipeline } = setup();
-    pipeline.render({ debugLightingOutputs: true, scene: softTallScene(), dpr: 1, shadowOptions: BOUNDED_SHADOW, tileSize: 32 });
-    const stats = pipeline.render({ debugLightingOutputs: true,
-      scene: moved(),
-      dpr: 1,
-      shadowOptions: { ...BOUNDED_SHADOW, resolution: "full" },
-      tileSize: 32,
-    });
-    expect(stats.invalidation.reasons).toContain("shadow-options");
-    expect(stats.planning.mode).toBe("full");
-    expect(stats.planning.reason).toBe("option-change-with-scene");
   });
 });
 
@@ -1014,9 +933,10 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
     expect(stats.invalidation.reasons).toEqual(["scene", "shadow-options", "reconstruction-options"]);
     expect(stats.planning.mode).toBe("full");
     expect(stats.planning.reason).toBe("option-change-with-scene");
-    // the full chain ran with the NEW options everywhere
-    expect(stats.reconstructionActive).toBe(true);
-    expect(pipeline.getSnapshot().reconstructionPass!.options.radiusTexels).toBe(4);
+    // the full chain ran with the NEW options everywhere (a soft frame
+    // consumes the sweep raw since phase 3-1)
+    expect(stats.reconstructionActive).toBe(false);
+    expect(pipeline.getSnapshot().shadowPass.options.samples).toBe(16);
   });
 
   it("geometry + angularRadius change plans full (<semantic>-change)", () => {
@@ -1090,7 +1010,8 @@ describe("GpuScenePipeline — #43 geometry + global option change is NEVER part
       expect(stats.invalidation.reasons).toContain("scene");
       expect(stats.invalidation.reasons).toContain("shadow-options");
       expect(stats.planning.mode).toBe("full");
-      expect(stats.reconstructionActive).toBe(true);
+      // the soft frame consumes the sweep raw
+      expect(stats.reconstructionActive).toBe(false);
     }
   });
 });

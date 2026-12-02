@@ -215,31 +215,31 @@ export interface SurfaceImage {
   data: Uint8ClampedArray<ArrayBuffer>;
 }
 
-/** Renderer options forwarded to the shadow pass (#17/#41/#43). All lengths
- * are in CSS-space units: the DOM layer maps them through the dpr similarity
- * transform before they reach the renderer, so cast shadows are invariant
- * under devicePixelRatio. Invalid values fall back to the defaults
- * (step 0.5 / bias 0.5 CSS px; maxDistance derived from the scene diagonal).
- * `samples` (#41) is a COUNT — it is forwarded UNSCALED. */
+/** Renderer options forwarded to the shadow pass (#17/#41/#43, phase 3-1
+ * sweeps). All lengths are in CSS-space units: the DOM layer maps them
+ * through the dpr similarity transform before they reach the renderer, so
+ * cast shadows are invariant under devicePixelRatio. Invalid values fall
+ * back to the defaults (bias 0.5 CSS px; maxDistance derived from the scene
+ * diagonal). `samples` (#41) is a COUNT — it is forwarded UNSCALED. */
 export interface DomShadowOptions {
+  /**
+   * Deprecated (phase 3-1): accepted and ignored. Shadows are computed by
+   * sweeps that advance one device pixel per step; there is no march step.
+   */
   stepSize?: number;
+  /** Maximum shadow reach along the light (CSS px; default: unbounded). */
   maxDistance?: number;
   bias?: number;
   /**
-   * #41 area-light sample count for soft cast shadows (only effective when
-   * the light carries `angularRadius > 0`). Restricted to the documented
-   * power-of-two candidates so visibility fractions stay exactly
-   * representable; anything else falls back to the renderer default (4).
+   * Area-light sample count for soft cast shadows (only effective when the
+   * light carries `angularRadius > 0`): the number of sweeps across the light
+   * disk, each resolving 4 elevations along the light. Anything else falls
+   * back to the renderer default (4). 1 = hard shadows.
    */
   samples?: 1 | 4 | 8 | 16;
   /**
-   * Shadow raster resolution. Only affects soft shadows (light
-   * `angularRadius > 0` and `samples > 1`): `"half"` (default) computes the
-   * shadow on a half-width, half-height grid and upsamples it to full
-   * resolution; `"full"` restores the previous full-resolution computation.
-   * Hard shadows are always computed at full resolution. With `"half"` the
-   * upsample always runs, even when `reconstruction.enabled` is false.
-   * Any other value falls back to `"half"`. Forwarded unscaled.
+   * Deprecated (phase 3-1): accepted and ignored. The shadow is always
+   * computed at the render resolution.
    */
   resolution?: "half" | "full";
   /**
@@ -253,11 +253,12 @@ export interface DomShadowOptions {
    * renderer's texel cost cap is sized `round(4 * 4)` = 16 texels exactly
    * for this; beyond DPR 4 the cap reduces the effective CSS footprint),
    * and edge preservation does not change with dpr.
-   * `enabled` defaults true. Hard-path frames (angularRadius 0 / samples 1)
-   * do not use the soft bilateral filter; with `enabled` and a non-zero
-   * radius they get a 3x3 edge refinement (hard mode) instead. A zero radius
-   * or `enabled: false` bypasses it (soft frames at half resolution still
-   * run the upsample).
+   * `enabled` defaults true. Since phase 3-1 only hard-path frames
+   * (angularRadius 0 / samples 1) use it: with `enabled` and a non-zero
+   * radius they get a 3x3 edge refinement. Soft sweeps are noise-free and
+   * are consumed as computed (the soft filter no longer runs; the option is
+   * accepted and ignored there). A zero radius or `enabled: false` bypasses
+   * the refinement.
    */
   reconstruction?: { enabled?: boolean; radius?: number; heightGate?: number };
 }

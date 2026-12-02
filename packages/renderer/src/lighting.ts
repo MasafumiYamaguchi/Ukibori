@@ -379,12 +379,9 @@ export function lightScene(scene: Scene, options: LightingOptions = {}): Lightin
   const composed = composeSdfHeightField(scene);
   const needsCasterField = scene.surfaces.some((s) => !s.castsShadow);
   const shadowOptions = options.shadow ?? {};
-  // #43/#53 + half-resolution soft shadows: the shared CPU display chain
-  // (`computeDisplayVisibility`) takes exactly the GPU pipeline's branch —
-  // soft + half -> decimated raw march + mandatory upsample; otherwise the
-  // full-resolution raw field, then the soft value-bilateral reconstruction
-  // (soft) or the hard ring-rule refinement (hard), or the raw field when
-  // reconstruction is disabled.
+  // The shared CPU display chain (`computeDisplayVisibility`) takes exactly
+  // the GPU pipeline's branch: the sweep visibility, then the hard ring-rule
+  // refinement on the hard path when reconstruction is enabled.
   const displayVisibility = computeDisplayVisibility(scene, composed.height, {
     ...shadowOptions,
     objectId: composed.objectId,

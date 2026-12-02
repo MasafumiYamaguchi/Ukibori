@@ -1,7 +1,6 @@
 import { HostBuffer } from "./buffer";
 import { NO_OWNER } from "./compose";
 import { VISIBILITY_SPEC } from "./types";
-import { decimatedExtent } from "./shadow-sampling";
 
 /**
  * #43 edge-aware shadow-visibility reconstruction — the CPU reference for
@@ -80,41 +79,6 @@ import { decimatedExtent } from "./shadow-sampling";
  * lighting/presentation, while the raw field stays available verbatim as
  * the oracle/debug source (pass snapshot + `enabled: false` bypass).
  *
- * ## Upsample mode (half-resolution soft path)
- *
- * With `ShadowOptions.resolution: "half"` (the default) the soft march runs
- * only on the render texels with even x and even y, producing a
- * `ceil(W / 2) x ceil(H / 2)` LOW-resolution raw field whose texel
- * `(lx, ly)` is exactly the full-resolution raw value of render texel
- * `(2lx, 2ly)` (its REPRESENTATIVE texel). `upsampleVisibility` brings it
- * back to the render extent while doing the soft mode's denoising job:
- *
- * - taps: the `(2r+1)^2` low-resolution texels around `(tx >> 1, ty >> 1)`
- *   with `r = upsampleTapRadius(...)` (`max(1, ceil(radiusTexels / 2))`, or
- *   1 when `enabled` is false — the stage cannot be bypassed because the
- *   low-resolution field must be brought back to the render extent), clamped
- *   at the field edges (a clamped duplicate counts again, like the soft
- *   mode's clamped taps);
- * - guidance: every tap reads `height` and `objectId` at its representative
- *   render texel and is gated against the center render texel with the soft
- *   mode's rules (same owner, `|f32(Hc - Hrep)| <= heightGate`);
- * - spatial weight: a separable integer tent over the RENDER-texel distance
- *   to the representative, `(S - |2lx - tx|) * (S - |2ly - ty|)` with
- *   `S = 2r + 2` — every tap of the window keeps a positive integer weight,
- *   so tap sums of the dyadic raw values are exact in f32 on both backends;
- * - value weight: the soft mode's `exp(-dv^2 / (2 sigma^2))` outlier
- *   suppression, where `dv` is measured against the tent-weighted mean of
- *   the gated taps (there is no full-resolution center value to compare
- *   with) and applied in a second pass over the same taps;
- * - staged relaxation: when NO tap passes both gates (a part narrower than
- *   the 2-texel tap spacing, whose own texels are never representatives), the
- *   height gate is dropped and only the ownership gate applies; when no tap
- *   shares the owner either, all taps are used. The owner stage comes first
- *   because ownership is the stronger signal: a thin part should borrow the
- *   shadow of ITS OWN surface across a bevel before it borrows a neighbor's,
- *   and the final ungated stage guarantees every texel a defined value;
- * - the output is clamped into [0, 1].
- *
  * ## Cross-backend parity policy (docs/reports/PARITY_POLICY.md)
  *
  * This module is the SEMANTIC reference for the GPU ReconstructionPass: the
@@ -124,7 +88,7 @@ import { decimatedExtent } from "./shadow-sampling";
  * accumulates in f64 and rounds the quotient to f32 once, while the GPU
  * accumulates and divides in f32 (measured difference ~1e-6). The browser
  * parity harness (`compareReconstructedVisibility`) requires every
- * reconstructed value — soft, #53 hard and the half-resolution upsample — to
+ * reconstructed value — soft and #53 hard — to
  * be finite, inside [0, 1] and within 1/64 of this reference except on
  * budgeted boundary texels, and always reports the max-abs/max-ULP error.
  * The raw visibility field follows the same policy in its own entry.
@@ -442,129 +406,6 @@ export function reconstructVisibility(
       }
       const vis = wsum > 0 ? sum / wsum : centerVis;
       out.set(x, y, 0, Math.min(1, Math.max(0, vis)));
-    }
-  }
-  return out;
-}
-
-/**
- * Upsample tap radius (LOW-resolution texels) of the half-resolution soft
- * path: `max(1, ceil(radiusTexels / 2))` so the low-resolution window covers
- * about the same render-texel footprint as the full-resolution soft kernel,
- * and the minimum 1 when reconstruction is disabled (or its radius is 0) —
- * the upsample itself is mandatory. Shared by the CPU reference, the GPU
- * host packing and the pipeline's partial-band halo.
- */
-export function upsampleTapRadius(effective: ShadowReconstructionEffectiveOptions): number {
-  if (!effective.enabled) {
-    return 1;
-  }
-  return Math.max(1, Math.ceil(effective.radiusTexels / 2));
-}
-
-/**
- * Upsample of the half-resolution raw soft visibility field to the render
- * extent of `height` (CPU reference for the GPU reconstruction pass mode 2;
- * see the module doc "Upsample mode" for the rule). `lowVisibility` must be
- * `ceil(W / 2) x ceil(H / 2)` for the `W x H` `height` field. Tap and weight
- * order mirror the WGSL loop (row-major, dy outer); the first pass sums are
- * exact (integer weights times dyadic values), the second pass accumulates
- * in f64 and is rounded once at the store — the GPU accumulates in f32, so
- * parity uses the documented reconstruction tolerance.
- */
-export function upsampleVisibility(
-  lowVisibility: HostBuffer,
-  height: HostBuffer,
-  options: ReconstructVisibilityOptions = {},
-  reconstruction: ShadowReconstructionOptions = {},
-): HostBuffer {
-  const { width, height: h } = height.spec;
-  const lowWidth = decimatedExtent(width, 2);
-  const lowHeight = decimatedExtent(h, 2);
-  if (lowVisibility.spec.width !== lowWidth || lowVisibility.spec.height !== lowHeight) {
-    throw new Error(
-      `upsample input ${lowVisibility.spec.width}x${lowVisibility.spec.height} != ` +
-        `half-resolution extent ${lowWidth}x${lowHeight} of the ${width}x${h} render field`,
-    );
-  }
-  const effective = sanitizeReconstructionOptions(reconstruction, options.dpr);
-  const r = upsampleTapRadius(effective);
-  const support = 2 * r + 2;
-  const objectId = options.objectId ?? null;
-  const gate = Math.fround(effective.heightGate);
-  const sigma = Math.fround(RECONSTRUCTION_VALUE_SIGMA);
-  const twoSigma2 = Math.fround(2 * sigma * sigma);
-  const out = new HostBuffer(VISIBILITY_SPEC(width, h));
-  for (let ty = 0; ty < h; ty++) {
-    const cy = ty >> 1;
-    for (let tx = 0; tx < width; tx++) {
-      const cx = tx >> 1;
-      const centerH = height.get(tx, ty, 0);
-      const centerOwner = objectId !== null ? objectId.get(tx, ty, 0) : NO_OWNER;
-      // Pass 1: tent-weighted sums for the three relaxation stages
-      // (0 = owner + height gate, 1 = owner only, 2 = ungated).
-      let sumGated = 0;
-      let wGated = 0;
-      let sumOwner = 0;
-      let wOwner = 0;
-      let sumAll = 0;
-      let wAll = 0;
-      for (let dy = -r; dy <= r; dy++) {
-        const ly = Math.min(lowHeight - 1, Math.max(0, cy + dy));
-        const ry = 2 * ly;
-        const wy = support - Math.abs(ry - ty);
-        for (let dx = -r; dx <= r; dx++) {
-          const lx = Math.min(lowWidth - 1, Math.max(0, cx + dx));
-          const rx = 2 * lx;
-          const ws = (support - Math.abs(rx - tx)) * wy;
-          const v = lowVisibility.get(lx, ly, 0);
-          sumAll += ws * v;
-          wAll += ws;
-          if (objectId !== null && objectId.get(rx, ry, 0) !== centerOwner) {
-            continue;
-          }
-          sumOwner += ws * v;
-          wOwner += ws;
-          if (Math.abs(Math.fround(centerH - height.get(rx, ry, 0))) > gate) {
-            continue;
-          }
-          sumGated += ws * v;
-          wGated += ws;
-        }
-      }
-      const stage = wGated > 0 ? 0 : wOwner > 0 ? 1 : 2;
-      const base = Math.fround(
-        stage === 0 ? sumGated / wGated : stage === 1 ? sumOwner / wOwner : sumAll / wAll,
-      );
-      // Pass 2: the same taps of the selected stage, value-weighted against
-      // the stage's tent-weighted mean.
-      let sum = 0;
-      let wsum = 0;
-      for (let dy = -r; dy <= r; dy++) {
-        const ly = Math.min(lowHeight - 1, Math.max(0, cy + dy));
-        const ry = 2 * ly;
-        const wy = support - Math.abs(ry - ty);
-        for (let dx = -r; dx <= r; dx++) {
-          const lx = Math.min(lowWidth - 1, Math.max(0, cx + dx));
-          const rx = 2 * lx;
-          if (stage < 2 && objectId !== null && objectId.get(rx, ry, 0) !== centerOwner) {
-            continue;
-          }
-          if (stage === 0 && Math.abs(Math.fround(centerH - height.get(rx, ry, 0))) > gate) {
-            continue;
-          }
-          const ws = (support - Math.abs(rx - tx)) * wy;
-          const v = lowVisibility.get(lx, ly, 0);
-          const dv = v - base;
-          const w = ws * Math.exp(-(dv * dv) / twoSigma2);
-          sum += w * v;
-          wsum += w;
-        }
-      }
-      // Every selected tap has an integer tent weight >= 1 and |dv| <= 1, so
-      // wsum >= exp(-8) > 0; the fallback only keeps the quotient total.
-      const vis = wsum > 0 ? sum / wsum : base;
-      out.set(tx, ty, 0, Math.min(1, Math.max(0, vis)));
     }
   }
   return out;

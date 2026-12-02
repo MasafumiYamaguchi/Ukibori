@@ -78,7 +78,11 @@ CPU 参照実装 (TypeScript) と WebGPU 実装の結果をどこまで一致さ
 - fixture ごとに上書きできる: catalog の fixture に `parityBudget: { <バッファ名>: { count, fraction } }` を書く
   (`budgetFor(fixture, buffer)` が既定値に重ねる)。バッファ名は `visibility` / `visibility-reconstructed` /
   `visibility-reconstructed-hard` / `lightingColor` / `canvas`。
-- v1 の既定値は、現状の実装 (境界の逸脱 0) では余裕で満たされる初期値。フェーズ 3-1 (影のスイープ化) で実測を見て見直す。
+- v1 の既定値は、現状の実装 (境界の逸脱 0) では余裕で満たされる初期値。フェーズ 3-1 (影のスイープ化) で実測を見て見直した結果、
+  既定値は変えていない (スイープ化後も CPU と GPU の境界の逸脱は 0。下の「フェーズ 3-1 の実測」)。
+- **razor-edge の事前検査も同じ予算を使う** (フェーズ 3-1)。`oracle.stableShadowOracle` は、CPU 参照の hard の判定が
+  高さの ±5e-4 の摂動で入れ替わる texel を、境界画素であり fixture の `visibility` 予算の内なら許す
+  (それ以外は従来どおり fixture を失敗にする)。soft (被覆率の連続値) は事前検査の対象外で、比較は許容誤差と予算で行う。
 
 ## 一致を要求しないもの
 
@@ -95,7 +99,7 @@ CPU 参照実装 (TypeScript) と WebGPU 実装の結果をどこまで一致さ
 | 光だけの近道の画面 = 通常経路の画面 = 作り直したパイプラインの画面 | `frame-values-parity.mjs` |
 | 保持した結果 = 強制的な全体の作り直し (部分描画、マスク、素材、床、再構成) | `parity.mjs` の retained / partial / recon-partial、`base-plane-parity.mjs`、`retained-mask-parity.mjs`、`dynamic-material-parity.mjs` |
 | 保持したフレーム B = 新しいパイプラインのフレーム B (global-change / material-change / light-color) | `parity.mjs` (`exactGpuProblems`)。旧方針では許容誤差つきだったが、v1 で完全一致に揃えた |
-| 復元したパイプライン = 元のフレーム、帯 dispatch の帯の外の行 = 先行する全体の dispatch | `tile-skip-shadow-parity.mjs` (旧方針では CPU 参照と比べていた) |
+| 保持した高さの組 = 作り直した組 = 帯 dispatch (影は常に全体を再計算) | `sweep-shadow-parity.mjs` (フェーズ 3-1 で `tile-skip-shadow-parity.mjs` を置き換え) |
 | 上流のバッファが照明 dispatch で変わらないこと | `parity.mjs` の mutation 検査 |
 | 統合パス (フェーズ 2-2) = 分かれたパスの連鎖 (FinishPass の AO/AA → EmissiveEffectsPass の apply/bloom)、統合パスの照明 = 照明 compute (debug)、`present()` = `render()`、保持した AO 係数・発光の光の項・ブルーム横 = 強制的な全体の作り直し | `composite-parity.mjs` |
 | 同じ seed の grain が同じ画素を再現すること | `dynamic-material-parity.mjs` |
@@ -113,7 +117,7 @@ CPU 参照実装 (TypeScript) と WebGPU 実装の結果をどこまで一致さ
   - どの比較関数も合否と一緒に実測の最大誤差・境界画素数・予算を返す。
 - `test-browser/oracle.mjs` の `compare*` は上の関数への薄い包み (返す形は従来と互換。報告の項目を足した)。
 - `test-browser/catalog.mjs` の `POLICY_TABLE`: `tolerance` は上の定数、`goldenQuantum` は静的 golden の量子化の幅 (下記)。
-  `CATALOG_VERSION` は 13。
+  `CATALOG_VERSION` は 14 (フェーズ 3-1)。
 - 実機一致テスト (`npm run test:webgpu -w ukibori-renderer`) は、結果に `parity policy report (v1 ...)` の行と
   `SUMMARY` の `parityPolicy.measured` (バッファごとの実測最大誤差・境界画素数・最大の境界割合) を出す。
   各サブテスト (base-plane / emissive effects / tile-skip / large-mask SDF / dynamic material / profile) も自分の実測最大値を返す。
@@ -181,8 +185,29 @@ base-plane の保持と作り直し、tile-skip の復元と帯の外) もすべ
 `profile-parity.mjs` と `emissive-parity.mjs` は任意のネイティブ Dawn ランナー (`webgpu` パッケージが必要) からだけ走り、
 このマシンでは未実行 (比較関数は同じヘルパーに切り替え済み)。
 
+## フェーズ 3-1 (影のスイープ化) の実測 (Apple M4 Pro、Metal、Chrome)
+
+`npm run test:webgpu -w ukibori-renderer` (127 fixture、catalog v14)。
+
+| 比較 | 許容誤差 | 実測の最大誤差 | 境界の逸脱 |
+|---|---|---|---|
+| 生の可視性 (87,715 画素、hard と soft のスイープ) | hard 0・soft 1/64 + 予算 | 5.96e-8 | 0 |
+| 再構成した可視性 (hard の 3×3 補正、soft の単体 fixture) | 1/64 + 予算 | 7.2e-7 | 0 |
+| 照明の RGBA8 / キャンバス | 1 段 (境界 2 段) | 0 段 / 0 段 | 0 |
+| `sweep-shadow-parity.mjs` (16 ケース、498,805 画素。全象限・軸・対角、DPR 0.75〜2、窓あり 3 件) | hard 0・soft 1/64 + 予算 | 5.96e-8 | 0 |
+
+soft の値は 1/255 に量子化した被覆率の平均で、GPU は f32 で同じ線・同じ傾き (ホストで f32 に丸めた計画) を歩くため、
+差はほぼ f32 の丸めだけになった。
+
+### 予算の例外 (フェーズ 3-1)
+
+| fixture | バッファ | 予算 | 理由 |
+|---|---|---|---|
+| `lighting-frac-dpr2` | visibility (razor-edge 事前検査) | count 40 (既定 20) | DPR 2・45° の光で、スイープはボタンの左端の列を受け手の 4.5 単位上流の texel 中心で読み、閾値 0 + 0.5 + 1 × 4.5 がボタンの上面 5 とちょうど等しい (dyadic な値の厳密な等号)。端の列 28 texel が厳密比較の上に乗り、±5e-4 の摂動で入れ替わる。GPU は参照と完全に一致している。境界の列だけを許すための上書き |
+
 ## golden の更新記録
 
 | 日付 | 変更 | 変わった fixture / バッファ | 理由 |
 |---|---|---|---|
 | v1 導入 | ヘッダーのみ (`catalogVersion` 12 → 13、`policyTable` に `goldenQuantum` と新しい許容誤差) | なし (digest は不変) | 一致方針 v1 |
+| フェーズ 3-1 | 影のスイープ化。ヘッダー (`catalogVersion` 13 → 14: 半解像度の fixture 8 件を既定のソフトスイープの fixture 6 件に置き換え、`visibility-reconstructed` の説明から半解像度を削除) | `shadow-reconstruction-hard-thin-caster` の visibility / specular / lightingColor (他の 30 fixture は digest 不変) | sampling: 旧レイマーチは 0.5 単位ごとの連続位置で 2 次元の双線形補間を読み、幅 1 texel の遮蔽物の縁の傾斜も拾っていた。スイープは主軸方向に texel 中心だけを読むので、影の先端の列が 1 texel 動いた。旧方式との差: visibility 8/384 texel が 0↔1 (最大 1、平均 0.021)、specular 最大 4.9e-3 (平均 1.0e-4)、lightingColor 24/1536 チャンネル (最大 24 段、平均 0.375 段) |

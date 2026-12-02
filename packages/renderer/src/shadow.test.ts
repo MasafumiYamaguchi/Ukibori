@@ -3,7 +3,6 @@ import { HostBuffer, readElement } from "./buffer";
 import { composeCasterHeightField, composeSdfHeightField } from "./geometry";
 import {
   computeVisibility,
-  isOccludedWithContext,
   marchShadowRay,
   prepareShadowContext,
   sampleHeightAt,
@@ -66,11 +65,15 @@ describe("computeVisibility on the two-level fixture", () => {
     const ctx = prepareShadowContext(sceneWithLight({ x: 0.5, y: 0, z: 0.8660254 }), twoLevelHeight());
     expect(ctx.maxDistance).toBe(Math.fround(Math.hypot(16, 16) / 0.5));
     expect(ctx.bias).toBe(0.5);
-    expect(ctx.stepSize).toBe(0.5);
-    expect(ctx.maxHeight).toBe(6);
+    // one hard sweep whose default window covers the whole walk
+    expect(ctx.plan.sweeps.length).toBe(1);
+    expect(ctx.plan.sweeps[0].window).toBe(0);
     // near-vertical light: no horizontal travel, diagonal is a harmless cap
     const vertical = prepareShadowContext(sceneWithLight({ x: 0, y: 0, z: 1 }), twoLevelHeight());
     expect(vertical.maxDistance).toBe(Math.fround(Math.hypot(16, 16)));
+    // a vertical light has no horizontal travel: no sweep, every sample lit
+    expect(vertical.plan.sweeps.length).toBe(0);
+    expect(vertical.plan.litSamples).toBe(1);
   });
 
   it("canonicalizes the sanitized bias to f32 in the prepared context", () => {
@@ -81,23 +84,13 @@ describe("computeVisibility on the two-level fixture", () => {
     expect(ctx.bias).not.toBe(0.1); // f64 differs; the f32 value matches a WGSL uniform
   });
 
-  it("applies the GPU-equivalent termination cap to custom march options", () => {
+  it("accepts and ignores the deprecated stepSize option", () => {
     const scene = sceneWithLight(LIGHT_FROM_RIGHT);
     const height = twoLevelHeight();
-    const tinyStep = prepareShadowContext(scene, height, {
-      stepSize: 1e-40,
-      maxDistance: 8,
-    });
-    expect(tinyStep.stepSize).toBe(0.5);
-    expect(tinyStep.maxDistance).toBe(8);
-
-    const hugeDistance = prepareShadowContext(scene, height, {
-      maxDistance: 1e30,
-    });
-    expect(hugeDistance.stepSize).toBe(0.5);
-    expect(hugeDistance.maxDistance).toBe(
-      Math.fround(Math.hypot(16, 16) / Math.hypot(LIGHT_FROM_RIGHT.x, LIGHT_FROM_RIGHT.y)),
-    );
+    const base = computeVisibility(scene, height);
+    for (const stepSize of [1e-40, 0.1, 0.5, 3, NaN]) {
+      expect(Array.from(computeVisibility(scene, height, { stepSize }).data)).toEqual(Array.from(base.data));
+    }
   });
 
   it("reaches occluders that require t > the scene diagonal (default maxDistance = diagonal / |L.xy|)", () => {
@@ -167,19 +160,6 @@ describe("computeVisibility on the two-level fixture", () => {
     }
     expect(blocked).toBeGreaterThan(0); // the fixture has both blocked and lit rays
     expect(lit).toBeGreaterThan(0);
-  });
-
-  it("parity: isOccludedWithContext matches the visibility mask per pixel", () => {
-    const scene = sceneWithLight(LIGHT_FROM_RIGHT);
-    const height = twoLevelHeight();
-    const ctx = prepareShadowContext(scene, height);
-    const vis = computeVisibility(scene, height);
-    for (let y = 0; y < 16; y++) {
-      for (let x = 0; x < 16; x++) {
-        const occluded = isOccludedWithContext(ctx, height, x + 0.5, y + 0.5);
-        expect(vis.get(x, y, 0)).toBe(occluded ? 0 : 1);
-      }
-    }
   });
 
   it("occludes pixels between the caster and the light", () => {
@@ -352,20 +332,14 @@ describe("castsShadow / receivesShadow (#18 multi-surface)", () => {
       casterHeight: casterField,
     });
     expect(vis.get(1, 5, 0)).toBe(0); // the lower caster occludes, even under the top
-    // the decisive sample lands INSIDE the overlap: t = 2.5 at x ~ 3.27
-    // (the caster's first texel, fully covered by the top)
-    const ray = traceShadowRay(scene, full.height, 1.5, 5.5, {
-      casterHeight: casterField,
-      maxDistance: 2.5,
-    });
+    // the blocking sample lies INSIDE the overlap and reads the CASTER's
+    // field (at most 4), never the top surface's height of 4.5
+    const ray = traceShadowRay(scene, full.height, 1.5, 5.5, { casterHeight: casterField });
     expect(ray.occluded).toBe(true);
-    expect(ray.t).toBeCloseTo(2.5, 6);
     expect(ray.sampleX).toBeGreaterThan(3);
     expect(ray.sampleX).toBeLessThan(13);
-    // the blocking height is the CASTER's field (on its left-edge bilinear
-    // ramp here), not the top surface's height of 4.5
-    expect(ray.blockingHeight).toBeGreaterThan(2.5);
-    expect(ray.blockingHeight).toBeLessThan(4.5);
+    expect(ray.blockingHeight).toBeGreaterThan(0.5);
+    expect(ray.blockingHeight).toBeLessThanOrEqual(4);
     // with only the non-casting top, rays pass through
     const onlyTop = flatScene(top);
     const fullOnly = composed(onlyTop);
@@ -403,25 +377,26 @@ describe("castsShadow / receivesShadow (#18 multi-surface)", () => {
     expect(casterField.get(7, 5)).toBe(4); // casting texel
     expect(casterField.get(8, 5)).toBe(0); // non-casting texel excluded
     expect(full.height.get(9, 5)).toBe(0); // receiver sits on the adjacent surface
-    // the boundary between the casting texel 7 (center 7.5, height 4) and the
-    // non-casting texel 8 (center 8.5, height 0) interpolates bilinearly
-    expect(sampleHeightAt(casterField, 8.0, 5.5)).toBe(2); // (4 + 0) / 2
-    // A shallow ray from the adjacent receiver (9.5, 5.5) is decided by the
-    // sample at t = 1.5 (x ~ 8.0, between the texel centers): the bilinear
-    // caster height (~1.96) exceeds the f32 threshold and occludes. A
-    // nearest-owner classification would snap to the non-casting texel 8
-    // (height 0) and report lit. The march is bounded so this boundary
-    // sample is the decisive one.
-    const ray = traceShadowRay(scene, full.height, 9.5, 5.5, {
+    // The sweep walks the major axis (x) one texel center per step, so the
+    // receiver at texel 9 sees texel 8 (non-casting, 0) one step upstream
+    // and texel 7 (casting, 4) two steps upstream; the full visible field
+    // (texel 8 at 0 anyway) never occludes. The window of `maxDistance`
+    // decides which of them count: one step -> lit, two -> occluded.
+    const oneStep = computeVisibility(scene, full.height, {
+      objectId: full.objectId,
       casterHeight: casterField,
       maxDistance: 1.5,
     });
-    expect(ray.occluded).toBe(true);
-    expect(ray.t).toBeCloseTo(1.5, 6);
-    expect(ray.sampleX).toBeGreaterThan(8.0);
-    expect(ray.sampleX).toBeLessThan(8.5);
-    expect(ray.blockingHeight).toBeGreaterThan(1.5); // on the ramp, not the texel top
-    expect(ray.blockingHeight).toBeLessThan(4);
+    expect(oneStep.get(9, 5, 0)).toBe(1);
+    const twoSteps = computeVisibility(scene, full.height, {
+      objectId: full.objectId,
+      casterHeight: casterField,
+      maxDistance: 2.5,
+    });
+    expect(twoSteps.get(9, 5, 0)).toBe(0);
+    // with the caster field the adjacent non-casting texel itself is a
+    // receiver in the caster's shadow too
+    expect(twoSteps.get(8, 5, 0)).toBe(0);
   });
 
   it("receivesShadow = false keeps the surface lit inside the shadow", () => {
@@ -603,34 +578,7 @@ describe("DPR-aware render extent sampling (#27)", () => {
   });
 });
 
-describe("explicit f32-multiple march series (#27)", () => {
-  it("marches t = fround(k * stepSize) exactly for a non-dyadic step", () => {
-    // stepSize 0.1 is NOT f32-exact: the CPU series must be the f32-rounded
-    // integer multiples fround(k * f32(0.1)) — the exact series the GPU
-    // shader produces with `f32(stepIndex) * stepSize`. A naive f64
-    // accumulation (t += stepSize, exact k * step) drifts by ~1 ulp per step
-    // and is NOT the reference series.
-    const scene = sceneWithLight(LIGHT_FROM_RIGHT);
-    const height = twoLevelHeight();
-    const samples = marchShadowRay(scene, height, 0.5, 3.5, {
-      stepSize: 0.1,
-      maxDistance: 1.05,
-    });
-    const step = Math.fround(0.1);
-    const expected = [];
-    for (let k = 1; k <= 10; k++) {
-      expected.push(Math.fround(k * step));
-    }
-    expect(samples.map((s) => s.t)).toEqual(expected);
-    // the count is floor(maxDistance / stepSize), matching the shadow pass
-    // stepCount (10 steps for maxDistance 1.05 / step 0.1)
-    expect(samples.length).toBe(10);
-    // the series differs from naive f64 accumulation (regression detection):
-    // t = 0.30000000447034836 (f64 exact) vs fround -> 0.30000001192092896
-    expect(Math.fround(3 * step)).not.toBe(3 * step);
-    expect(samples[2].t).toBe(Math.fround(3 * step));
-  });
-
+describe("f32 threshold semantics", () => {
   it("distinguishes the f32 threshold judgment from a naive f64 comparison", () => {
     // caster top stores f32(0.1 + 0.2) = 0.30000001192092896; with a
     // horizontal light rayZ stays 0 and bias 0.3 gives the f32 threshold

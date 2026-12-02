@@ -1,6 +1,6 @@
 {
   "format": "ukibori-cpu-goldens-v1",
-  "catalogVersion": 13,
+  "catalogVersion": 14,
   "policyTable": [
     {
       "buffer": "encodedHeader",
@@ -42,7 +42,7 @@
       "policy": "visibility-boundary",
       "tolerance": 0.015625,
       "goldenQuantum": 0,
-      "description": "SOFT reconstructed / half-resolution upsampled visibility: finite, inside [0,1], |gpu - cpu| <= 1/64 except on boundary texels within the boundary budget; max abs / max ulp errors are always reported"
+      "description": "SOFT reconstructed visibility: finite, inside [0,1], |gpu - cpu| <= 1/64 except on boundary texels within the boundary budget; max abs / max ulp errors are always reported"
     },
     {
       "buffer": "visibility-reconstructed-hard",
@@ -5111,7 +5111,7 @@
           "policy": "visibility",
           "tolerance": 0,
           "kind": "f32",
-          "digest": "7e8466395511428843f443b31ebcb187298ef1f43ba02535e754acf49e2c8b60",
+          "digest": "102a16f53753d778b07256d39318a1e2924cb720d8e0d165612145b6b7d78c8d",
           "probes": [
             {
               "x": 0,
@@ -5171,7 +5171,7 @@
           "policy": "specular",
           "tolerance": 0.001,
           "kind": "f32",
-          "digest": "c8b90a44d75cd3a779268889e678916776f2bd499886734831db4e9213869834",
+          "digest": "428ff65497bd7d15518c0d08349680edcddb5fa11bae5b1a3face9ab6e135fb7",
           "probes": [
             {
               "x": 0,
@@ -5201,7 +5201,7 @@
           "policy": "lightingColor",
           "tolerance": 1,
           "kind": "u8",
-          "digest": "5f7014e4ee83e9f24fcf740e3ba63615adc0f131f8e3cd3042bedd544d88f0f5",
+          "digest": "f188247607cb1bb6c4d0c597c52bd55a518f6d8a2b93beb8d9aea52728fac883",
           "probes": [
             {
               "x": 0,

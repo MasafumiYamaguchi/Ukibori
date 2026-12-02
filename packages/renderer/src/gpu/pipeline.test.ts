@@ -322,7 +322,7 @@ describe("GpuScenePipeline —full-chain orchestrator", () => {
     expect(stats.upload.allocationCount).toBe(5);
     expect(stats.height.composePasses).toBe(5);
     expect(stats.normal.allocationCount).toBe(2);
-    expect(stats.shadow.allocationCount).toBe(3); // uniform, output, caster tile bounds
+    expect(stats.shadow.allocationCount).toBe(4); // uniform, output, coverage planes, packed height pairs
     // phase 2-2: no lighting compute pass (and no lighting color buffer) by
     // default — the composite render pass shades every pixel
     expect(stats.lighting.allocationCount).toBe(0);
@@ -971,79 +971,36 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
     }
   });
 
-  it("consumes the refined field on hard frames and the reconstructed field on soft frames", () => {
+  it("refines hard frames (mode 1) and consumes soft sweeps raw (phase 3-1)", () => {
     const { pipeline } = setup();
-    // #53: the hard frame runs the ring-rule refinement; the display field
-    // is the refined output (the RAW {0,1} bytes stay the oracle source and
-    // are exposed by the shadow snapshot for debugging/parity).
-    const hard = pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { samples: 8, resolution: "full" } });
+    const hard = pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { samples: 8 } });
     expect(hard.reconstructionActive).toBe(true);
     expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(1);
     const soft = pipeline.render({
       scene: softScene(Math.fround(0.2)),
       dpr: 1,
-      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 2 } },
+      shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 2 } },
     });
     expect(soft.invalidation.reasons).toEqual(["light-angular-radius"]);
-    expect(soft.invalidation.executed).toEqual([
-      "upload",
-      "shadow",
-      "reconstruction",
-      "lighting",
-      "presentation",
-    ]);
-    expect(soft.reconstructionActive).toBe(true);
-    // the reconstruction stage ran and its snapshot is retained
-    const softSnapshot = pipeline.getSnapshot();
-    expect(softSnapshot.reconstructionPass).not.toBeNull();
-    expect(softSnapshot.reconstructionPass!.options.radiusTexels).toBe(2);
-    expect(softSnapshot.reconstructionPass!.lastDispatch.mode).toBe(0);
-    // a reconstruction-only option change (radius) re-runs reconstruction +
-    // lighting + presentation on the SAME retained raw field
-    const reconOnly = pipeline.render({
-      scene: softScene(Math.fround(0.2)),
-      dpr: 1,
-      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 4 } },
-    });
-    expect(reconOnly.invalidation.reasons).toEqual(["reconstruction-options"]);
-    expect(reconOnly.invalidation.executed).toEqual([
-      "reconstruction",
-      "lighting",
-      "presentation",
-    ]);
-    // the raw shadow snapshot is UNCHANGED by the recon-only change
-    expect(
-      pipeline.getSnapshot().shadowPass.lastDispatch.workgroupCountX,
-    ).toBe(softSnapshot.shadowPass.lastDispatch.workgroupCountX);
+    expect(soft.reconstructionActive).toBe(false);
+    expect(pipeline.getSnapshot().reconstructionPass).toBeNull();
+    // back to hard: the refinement re-runs against the CURRENT raw field
+    const hardAgain = pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { samples: 8 } });
+    expect(hardAgain.invalidation.reasons).toEqual(["light-angular-radius"]);
+    expect(hardAgain.reconstructionActive).toBe(true);
+    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(1);
   });
 
-  it("switching hard <-> soft never consumes a stale reconstruction snapshot", () => {
+  it("accepts and ignores the deprecated resolution / stepSize options", () => {
     const { pipeline } = setup();
-    // soft frame first: reconstruction active (soft mode)
-    const soft = pipeline.render({
-      scene: softScene(Math.fround(0.2)),
-      dpr: 1,
-      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 2 } },
-    });
-    expect(soft.reconstructionActive).toBe(true);
-    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(0);
-    // back to hard: the angularRadius change re-runs shadow/reconstruction/
-    // lighting/presentation and MUST re-run the refinement in HARD mode
-    // against the CURRENT raw field (never a stale soft-mode field)
-    const hard = pipeline.render({ scene: sceneA(), dpr: 1, shadowOptions: { samples: 8, resolution: "full" } });
-    expect(hard.invalidation.reasons).toEqual(["light-angular-radius"]);
-    expect(hard.reconstructionActive).toBe(true);
-    expect(pipeline.getSnapshot().reconstructionPass).not.toBeNull();
-    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(1);
-    // soft again: a fresh reconstruction runs against the CURRENT raw field
-    const softAgain = pipeline.render({
-      scene: softScene(Math.fround(0.2)),
-      dpr: 1,
-      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: true, radius: 2 } },
-    });
-    expect(softAgain.reconstructionActive).toBe(true);
-    expect(pipeline.getSnapshot().reconstructionPass).not.toBeNull();
-    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(0);
+    const scene = softScene(Math.fround(0.2));
+    pipeline.render({ scene, dpr: 1, shadowOptions: { samples: 8 } });
+    const half = pipeline.render({ scene, dpr: 1, shadowOptions: { samples: 8, resolution: "half", stepSize: 0.1 } });
+    expect(half.invalidation.reasons).toEqual([]);
+    const snapshot = pipeline.getSnapshot();
+    expect(snapshot.shadowPass.decimation).toBe(1);
+    expect(snapshot.shadowPass.outputWidth).toBe(100);
+    expect(snapshot.shadowPass.options.resolution).toBe("full");
   });
 
   it("disabling reconstruction on a soft frame binds the raw field (no stale recon)", () => {
@@ -1061,56 +1018,6 @@ describe("GpuScenePipeline —#43 reconstruction bypass and binding transitions"
     expect(disabled.invalidation.reasons).toEqual(["reconstruction-options"]);
     expect(disabled.reconstructionActive).toBe(false);
     expect(pipeline.getSnapshot().reconstructionPass).toBeNull();
-  });
-
-  it("half-resolution soft frames (the default) always upsample through mode 2", () => {
-    const softSceneA = softScene(Math.fround(0.2));
-    for (const reconstruction of [undefined, { enabled: false }, { radius: 0 }, { radius: 4 }]) {
-      const { pipeline } = setup();
-      const stats = pipeline.render({ scene: softSceneA, dpr: 1, shadowOptions: { reconstruction } });
-      const name = JSON.stringify(reconstruction);
-      expect(stats.reconstructionActive, name).toBe(true);
-      const snapshot = pipeline.getSnapshot();
-      expect(snapshot.shadowPass.decimation, name).toBe(2);
-      expect(snapshot.shadowPass.options.samples, name).toBe(4);
-      expect(snapshot.shadowPass.outputWidth, name).toBe(50);
-      expect(snapshot.shadowPass.outputHeight, name).toBe(40);
-      expect(snapshot.reconstructionPass!.lastDispatch.mode, name).toBe(2);
-      expect(snapshot.reconstructionPass!.width, name).toBe(100);
-      expect(snapshot.reconstructionPass!.lastDispatch.upsampleRadius, name).toBe(
-        reconstruction?.radius === 4 ? 2 : 1,
-      );
-      // the composite lighting consumes the render-extent upsampled field
-      expect(snapshot.presentationPass.width, name).toBe(100);
-    }
-  });
-
-  it("switching resolution half <-> full re-runs the shadow stage and swaps the kernel", () => {
-    const { pipeline } = setup();
-    const scene = softScene(Math.fround(0.2));
-    pipeline.render({ scene, dpr: 1, shadowOptions: { samples: 8 } });
-    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(2);
-    const full = pipeline.render({ scene, dpr: 1, shadowOptions: { samples: 8, resolution: "full" } });
-    expect(full.invalidation.reasons).toEqual(["shadow-options"]);
-    expect(full.invalidation.executed).toEqual(["shadow", "reconstruction", "lighting", "presentation"]);
-    expect(pipeline.getSnapshot().shadowPass.decimation).toBe(1);
-    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(0);
-    // full + disabled bypasses; switching back to half must re-enable mode 2
-    pipeline.render({
-      scene,
-      dpr: 1,
-      shadowOptions: { samples: 8, resolution: "full", reconstruction: { enabled: false } },
-    });
-    expect(pipeline.getSnapshot().reconstructionPass).toBeNull();
-    const half = pipeline.render({
-      scene,
-      dpr: 1,
-      shadowOptions: { samples: 8, reconstruction: { enabled: false } },
-    });
-    expect(half.invalidation.reasons).toEqual(["shadow-options"]);
-    expect(half.reconstructionActive).toBe(true);
-    expect(pipeline.getSnapshot().shadowPass.decimation).toBe(2);
-    expect(pipeline.getSnapshot().reconstructionPass!.lastDispatch.mode).toBe(2);
   });
 
   it("a resolution change on a hard frame keeps the full-resolution hard path", () => {
@@ -1192,7 +1099,7 @@ describe("debugForceFull benchmark seam (#46)", () => {
     expect(forcedFull.executionForcedFull).toBe(true);
   });
 
-  it("soft-shadow scene: debugForceFull also ACTUALLY dispatches the reconstruction pass", () => {
+  it("soft-shadow scene: debugForceFull runs the full chain (the soft sweep is consumed raw)", () => {
     const { device, pipeline } = setup();
     pipeline.render({
       scene: softShadowScene(),
@@ -1206,8 +1113,9 @@ describe("debugForceFull benchmark seam (#46)", () => {
       shadowOptions: { samples: 8, reconstruction: { enabled: true, radius: 2 } },
       debugForceFull: true,
     });
-    expect(stats.reconstructionActive).toBe(true);
-    expect(stats.reconstruction.workgroupCountX).toBeGreaterThan(0);
+    expect(stats.reconstructionActive).toBe(false);
+    expect(stats.reconstruction.workgroupCountX).toBe(0);
+    expect(stats.shadow.workgroupCountX).toBeGreaterThan(0);
     expect(device.encoders.length).toBeGreaterThan(encodersBefore);
     expect(stats.invalidation.executed).toEqual([
       "upload",

@@ -495,10 +495,16 @@ describe("#43 geometry + global shadow/reconstruction change composition", () =>
     expect(diff.reasons).toContain("light-angular-radius");
   });
 
-  it("keeps shadow-options alongside a geometry change (samples/stepSize/bias/maxDistance)", () => {
+  it("keeps shadow-options alongside a geometry change (samples/bias/maxDistance)", () => {
+    // the deprecated stepSize / resolution options are ignored (phase 3-1)
+    for (const [prevOpts, nextOpts] of [
+      [{ stepSize: 0.5 }, { stepSize: 0.25 }],
+      [{ resolution: "half" }, { resolution: "full" }],
+    ] as const) {
+      expect(diffFrames(base, prevOpts, moved, nextOpts).reasons).not.toContain("shadow-options");
+    }
     for (const [prevOpts, nextOpts] of [
       [{ samples: 4 }, { samples: 16 }],
-      [{ stepSize: 0.5 }, { stepSize: 0.25 }],
       [{ bias: 0.5 }, { bias: 1 }],
       [{ maxDistance: 10 }, { maxDistance: 30 }],
     ] as const) {
